@@ -1,0 +1,43 @@
+[package]
+name = "net_rf_mapper"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Renders RF signal-strength readings as a live 3D voxel map using wgpu and winit."
+readme = "README.md"
+keywords = ["wgpu", "visualization", "rf", "voxel", "gpu"]
+categories = ["visualization", "rendering"]
+
+[lints]
+workspace = true
+
+[dependencies]
+wgpu = { workspace = true }
+winit = { workspace = true }
+bytemuck = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+log = "0.4"
+pollster = "1.0"
+anyhow = "1"
+glam = "0.33"
+thiserror = "2"
+egui = "0.36"
+egui-wgpu = "0.36"
+# Same feature set as egui-winit's own `default`, minus `winit/default`:
+# that would re-enable winit's `wayland-csd-adwaita` (pulling in the
+# unmaintained `ttf-parser`, see the `winit` entry in the root
+# Cargo.toml) regardless of the feature set requested there, since
+# Cargo unifies a dependency's enabled features across every dependent.
+egui-winit = { version = "0.36", default-features = false, features = [
+    "clipboard",
+    "links",
+    "wayland",
+    "x11",
+] }
+
+[dev-dependencies]
+clap = { workspace = true }
+env_logger = { workspace = true }

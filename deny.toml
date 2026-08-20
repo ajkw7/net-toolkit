@@ -1,0 +1,86 @@
+# Config for `cargo deny check` (https://github.com/EmbarkStudios/cargo-deny),
+# run in CI by the `deny` job in `.github/workflows/ci.yml`.
+
+[graph]
+targets = []
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+# Every license actually observed in `cargo metadata` for this workspace's
+# dependency graph, kept to the permissive side of any dual license (e.g.
+# `self_cell`'s "Apache-2.0 OR GPL-2.0-only" is satisfied by Apache-2.0
+# alone) rather than blanket-allowing the copyleft alternative.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+    # This workspace's own crates: the `net toolkit License 1.0` (see
+    # root LICENSE) is MIT-based but adds a commercial-attribution
+    # clause, so it isn't verbatim MIT — askalono's confidence score
+    # against the MIT template lands at 0.54, short of this config's
+    # 0.8 threshold. Declared truthfully via a custom SPDX `LicenseRef`
+    # (see `[[licenses.clarify]]` below) rather than mislabeling the
+    # crates `license = "MIT"`.
+    "LicenseRef-net-toolkit-1.0",
+]
+
+# Every workspace member's `license-file.workspace = true` resolves to
+# the same root LICENSE (see the `LicenseRef-net-toolkit-1.0` note
+# above), hence the identical hash across all six entries.
+[[licenses.clarify]]
+crate = "net_mdns"
+expression = "LicenseRef-net-toolkit-1.0"
+license-files = [{ path = "../LICENSE", hash = 0xc95197f7 }]
+
+[[licenses.clarify]]
+crate = "net_rf_mapper"
+expression = "LicenseRef-net-toolkit-1.0"
+license-files = [{ path = "../LICENSE", hash = 0xc95197f7 }]
+
+[[licenses.clarify]]
+crate = "net_rns_file_transfer"
+expression = "LicenseRef-net-toolkit-1.0"
+license-files = [{ path = "../LICENSE", hash = 0xc95197f7 }]
+
+[[licenses.clarify]]
+crate = "net_sniffer"
+expression = "LicenseRef-net-toolkit-1.0"
+license-files = [{ path = "../LICENSE", hash = 0xc95197f7 }]
+
+[[licenses.clarify]]
+crate = "net_ssh_guard"
+expression = "LicenseRef-net-toolkit-1.0"
+license-files = [{ path = "../LICENSE", hash = 0xc95197f7 }]
+
+[[licenses.clarify]]
+crate = "net_ssh_guard_bpf_sys"
+expression = "LicenseRef-net-toolkit-1.0"
+license-files = [{ path = "../../LICENSE", hash = 0xc95197f7 }]
+
+[[licenses.clarify]]
+crate = "net_wireless"
+expression = "LicenseRef-net-toolkit-1.0"
+license-files = [{ path = "../LICENSE", hash = 0xc95197f7 }]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

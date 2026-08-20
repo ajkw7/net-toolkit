@@ -1,0 +1,35 @@
+# Installs to ~/.local/share/net-tools/{bin,rns_bridge}, and drops a
+# thin wrapper per tool into ~/.local/bin that passes --net-dir
+#
+# Usage: ./scripts/install.sh
+
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."   # -> net/
+
+PREFIX="${NET_TOOLS_PREFIX:-$HOME/.local/share/net-tools}"
+BIN_DIR="${HOME}/.local/bin"
+
+echo "==> building release binaries"
+cargo build --workspace --release
+
+echo "==> installing to $PREFIX"
+mkdir -p "$PREFIX/bin" "$BIN_DIR"
+rm -rf "$PREFIX/rns_bridge"   # cp -r into an existing dir nests instead of replacing
+cp -r rns_bridge "$PREFIX/rns_bridge"
+python3 -m pip install -q -r "$PREFIX/rns_bridge/requirements.txt"
+
+for bin in target/release/*; do
+    [[ -f "$bin" && -x "$bin" ]] || continue
+    name="$(basename "$bin")"
+    cp "$bin" "$PREFIX/bin/$name"
+
+    wrapper="$BIN_DIR/$name"
+    cat > "$wrapper" <<EOF
+#!/usr/bin/env bash
+exec "$PREFIX/bin/$name" --net-dir "$PREFIX" "\$@"
+EOF
+    chmod +x "$wrapper"
+    echo "  installed $name -> $wrapper"
+done
+
+echo "==> done. Make sure $BIN_DIR is on your PATH."

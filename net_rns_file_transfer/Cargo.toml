@@ -1,0 +1,24 @@
+[package]
+name = "net_rns_file_transfer"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "A Reticulum (RNS) file transfer library, driving the RNS Python library over a JSON bridge subprocess."
+readme = "README.md"
+keywords = ["reticulum", "rns", "file-transfer", "mesh", "lora"]
+categories = ["network-programming", "filesystem"]
+
+[lints]
+workspace = true
+
+[lib]
+name = "net_file_transfer"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+log = { workspace = true }

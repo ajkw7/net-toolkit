@@ -1,0 +1,20 @@
+[package]
+name = "net_mdns"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "mDNS (RFC 6762) and DNS-SD (RFC 6763) service discovery: browse for services and advertise your own over real IPv4 multicast."
+readme = "README.md"
+keywords = ["mdns", "dns-sd", "service-discovery", "zeroconf", "network"]
+categories = ["network-programming"]
+
+[lints]
+workspace = true
+
+[dependencies]
+dns-parser = { workspace = true }
+log = { workspace = true }
+socket2 = { workspace = true }
+thiserror = { workspace = true }

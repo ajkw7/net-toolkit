@@ -1,0 +1,101 @@
+[workspace]
+resolver = "3"
+members = [
+    "net_mdns",
+    "net_rf_mapper",
+    "net_rns_file_transfer",
+    "net_sniffer",
+    "net_ssh_guard",
+    "net_ssh_guard/bpf-sys",
+    "net_wireless",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license-file = "LICENSE"
+repository = "https://github.com/ajkw7/net_toolkit"
+# Floor is the toolchain this workspace is actually built and tested
+# with (`rustc --version`), not a bisected minimum — lower may work.
+rust-version = "1.97"
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4.6.6", features = ["derive"] }
+colored = "3.1"
+ctrlc = "3.5"
+etherparse = "0.21"
+pnet = "0.35"
+dns-parser = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2.0.20"
+log = "0.4"
+env_logger = "0.11"
+regex = "1"
+notify = "8.2"
+toml = "1.1"
+maxminddb = "0.30"
+ipnetwork = "0.21"
+wgpu = "30"
+# Default features minus `wayland-csd-adwaita`, plus
+# `wayland-csd-adwaita-notitle` in its place: the default pulls in
+# `ab_glyph` -> `owned_ttf_parser` -> `ttf-parser`, an unmaintained crate
+# (RUSTSEC-2026-0192) used only to draw the title text on Wayland
+# compositor-drawn window decorations (irrelevant on Windows/macOS/X11,
+# and most Wayland compositors — GNOME, KDE — use server-side
+# decorations instead). `-notitle` drops that font-rendering dependency
+# entirely; the decoration border/buttons still draw, just without the
+# title string, only on Wayland compositors without SSD.
+winit = { version = "0.30", default-features = false, features = [
+    "rwh_06",
+    "x11",
+    "wayland",
+    "wayland-dlopen",
+    "wayland-csd-adwaita-notitle",
+] }
+bytemuck = { version = "1.25", features = ["derive"] }
+libbpf-rs = "0.27.0"
+libbpf-cargo = "0.27.0"
+# No default features: a virtual manifest like this one can't carry
+# per-target `[dependencies]` tables (only real package manifests can),
+# so each consuming crate declares exactly the nix features it needs —
+# see net_sniffer's and net_ssh_guard's own Cargo.toml.
+nix = "0.31"
+# Only used for pre-bind SO_REUSEADDR/SO_REUSEPORT (net_mdns needs this to
+# coexist with any other mDNS responder already on port 5353 — Windows'
+# own mDNS support, Bonjour, Avahi, etc. — which `std::net::UdpSocket`
+# can't set before `bind`). Already resolved transitively in this
+# workspace's own lockfile; not a new dependency in practice.
+socket2 = "0.6"
+tokio = { version = "1.53", features = ["rt-multi-thread", "macros"] }
+tempfile = "3"
+proptest = "1.11"
+criterion = "0.8.2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+panic = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+exit = "warn"
+too_many_lines = "warn"
+indexing_slicing = "warn"
+
+[profile.dev]
+# net_rf_mapper's wgpu/voxel rendering is unusably slow at the default
+# opt-level 0; 2 keeps incremental rebuilds of this workspace's own
+# crates fast while making the actual runtime tolerable. Also applies
+# to `cargo test`, which shares the dev profile.
+opt-level = 2
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+strip = true
+panic = "abort"

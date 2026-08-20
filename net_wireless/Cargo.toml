@@ -1,0 +1,33 @@
+[package]
+name = "net_wireless"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Protocol logic and host-driver bindings for fourteen wireless modes: BLE, LoRaWAN, 6LoWPAN, Zigbee/EZSP, Thread, NFC, cellular, Z-Wave, EnOcean, and more."
+readme = "README.md"
+keywords = ["lorawan", "ble", "6lowpan", "zigbee", "wireless"]
+categories = ["embedded", "network-programming", "parser-implementations"]
+
+[lints]
+workspace = true
+
+[dependencies]
+aes = "0.9.2"
+btleplug = "0.12.0"
+cmac = "0.8.0"
+log.workspace = true
+pcsc = "2.9.0"
+serialport = "4.9.0"
+thiserror.workspace = true
+tokio.workspace = true
+uuid = "1.24.0"
+
+[dev-dependencies]
+proptest = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "parsers"
+harness = false

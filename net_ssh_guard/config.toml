@@ -1,0 +1,60 @@
+log_file = "/var/log/auth.log"
+interface = "eth0"
+
+threshold = 5
+window_seconds = 60
+
+# block only the attacking host
+ipv4_mask = 32
+
+# disabled by default
+subnet_threshold = 0
+
+# if enabled:
+# 20 IPs in same /24 triggers subnet block
+subnet_mask = 24
+
+# IPv6 analog of subnet_mask — /48 is the typical single-customer
+# allocation, the rough IPv6 equivalent of an IPv4 /24.
+subnet_mask_v6 = 48
+
+# Optional: path to a MaxMind GeoLite2-City .mmdb file. When set, ban
+# log lines are enriched with the offending host's country. Purely
+# informational — never affects ban decisions.
+geoip_db = ""
+
+# Hosts/networks that are never banned, no matter how many failed
+# attempts they rack up. Bare IPs are treated as a single host.
+allowlist = [
+    # "203.0.113.7",
+    # "10.0.0.0/8",
+]
+
+[ssh]
+# How long a ban lasts before it's automatically lifted. Accepts a
+# plain number of seconds, or a suffix of s/m/h/d (e.g. "15m", "1h").
+# Empty/omitted means bans never expire on their own.
+timeout = "1h"
+
+[nft]
+family = "inet"
+table = "filter"
+set = "ssh_blacklist"
+
+[xdp]
+# Optional in-kernel (XDP/eBPF) SYN-flood auto-ban, alongside the
+# nftables blocking above (which is driven purely by parsing sshd's own
+# log lines). Requires root/CAP_BPF+CAP_NET_ADMIN and Linux; harmless to
+# leave set on platforms/permissions where eBPF is unavailable — it just
+# never engages, and log-parsing + nftables continue as before.
+#
+# 0 = disabled (default).
+syn_threshold = 0
+
+# Sliding window, in seconds, the SYN counter above is measured over.
+# Falls back to 10s if unset/zero while syn_threshold > 0.
+window_seconds = 10
+
+# TCP destination ports to monitor for the counter above. Empty = just
+# port 22.
+ports = [22]

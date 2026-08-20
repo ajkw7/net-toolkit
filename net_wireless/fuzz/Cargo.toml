@@ -1,0 +1,47 @@
+[package]
+name = "net_wireless-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.net_wireless]
+path = ".."
+
+[[bin]]
+name = "sixlowpan_decompress"
+path = "fuzz_targets/sixlowpan_decompress.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sixlowpan_reassemble"
+path = "fuzz_targets/sixlowpan_reassemble.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lorawan_parse_data_message"
+path = "fuzz_targets/lorawan_parse_data_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hdlc_unstuff"
+path = "fuzz_targets/hdlc_unstuff.rs"
+test = false
+doc = false
+bench = false
+
+# Detaches this from the parent workspace: libfuzzer-sys and the
+# sanitizer build flags cargo-fuzz needs have no business affecting
+# how the main workspace resolves or builds.
+[workspace]

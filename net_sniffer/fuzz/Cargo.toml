@@ -1,0 +1,40 @@
+[package]
+name = "net_sniffer-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.net_sniffer]
+path = ".."
+
+[[bin]]
+name = "handle_frame"
+path = "fuzz_targets/handle_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pcap_reader"
+path = "fuzz_targets/pcap_reader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pcapng_reader"
+path = "fuzz_targets/pcapng_reader.rs"
+test = false
+doc = false
+bench = false
+
+# Detaches this from the parent workspace: libfuzzer-sys and the
+# sanitizer build flags cargo-fuzz needs have no business affecting
+# how the main workspace resolves or builds.
+[workspace]

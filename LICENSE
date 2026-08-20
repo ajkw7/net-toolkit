@@ -1,0 +1,53 @@
+# net_toolkit License 1.0
+
+(based on the MIT License, with an added commercial-use attribution clause)
+
+Copyright (c) 2026 the net_toolkit contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the
+"Software"), to use, copy, modify, merge, publish, distribute,
+sublicense, and/or sell copies of the Software, and to permit persons
+to whom the Software is furnished to do so, subject to the following
+conditions:
+
+1. Notice. The above copyright notice and this permission notice shall
+   be included in all copies or substantial portions of the Software.
+
+2. Commercial Attribution. If the Software, in whole or in substantial
+   part, is used in a product or service that is sold, licensed, or
+   otherwise offered for commercial gain ("Commercial Use"), the party
+   engaging in Commercial Use must give reasonably visible credit to
+   the Software, including at minimum its name ("net_toolkit") and a
+   link to its source repository (<https://github.com/ajkw7/net_toolkit>),
+   in a customarily-viewed location such as the product's
+   documentation, an "About," "Credits," or "Open Source Licenses"
+   screen, or equivalent. Purely internal use
+   within an organization — where neither the Software nor a product
+   built on it is distributed or offered to outside customers or the
+   public — is not Commercial Use and carries no obligation beyond
+   Section 1.
+
+3. No Trademark Rights. This License does not grant permission to use
+   the trade names, trademarks, or names of the copyright holders or
+   contributors, except as required by Section 2's attribution.
+
+4. No Warranty. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+   ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+   WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+   BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+   ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+   CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+
+---
+
+Exception — net_ssh_guard's eBPF program:
+`net_ssh_guard/ebpf/ssh_monitor.bpf.c` is licensed GPL-2.0-only, not
+under the terms above. This is not a project choice: Linux kernel eBPF
+programs must declare a GPL-compatible license to call certain GPL-only
+kernel helper functions, and the kernel enforces this at load time.
+That one file, and only that file, is GPL-2.0-only; the Rust code that
+loads and drives it (including the rest of net_ssh_guard) is licensed
+under this License like the rest of the workspace.

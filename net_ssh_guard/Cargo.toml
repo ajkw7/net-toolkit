@@ -1,0 +1,44 @@
+# netSshGuard/Cargo.toml
+
+[package]
+name = "net_ssh_guard"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "An SSH brute-force guard that bans offending IPs via nftables or eBPF/XDP, with GeoIP-aware and subnet-escalation policy."
+readme = "README.md"
+keywords = ["ssh", "fail2ban", "ebpf", "xdp", "firewall"]
+categories = ["network-programming"]
+
+[lints]
+workspace = true
+
+[dependencies]
+notify = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+maxminddb = { workspace = true }
+anyhow = { workspace = true }
+ipnetwork = { workspace = true }
+log = { workspace = true }
+ctrlc = { workspace = true }
+
+# The eBPF/XDP enforcement backend (bpf.rs) only exists as a concept on
+# Linux — there's no macOS/Windows equivalent to stub around the way
+# net_sniffer stubs its capture backend, so these are Linux-only. The
+# generated skeleton for ebpf/ssh_monitor.bpf.c lives in bpf-sys/, its
+# own crate — see that crate's Cargo.toml for why.
+[target.'cfg(target_os = "linux")'.dependencies]
+net_ssh_guard_bpf_sys = { path = "bpf-sys", version = "0.1.0" }
+libbpf-rs = { workspace = true }
+# `net` for `bpf.rs`'s `if_nametoindex`; the workspace-level `nix` entry
+# carries no default features (a virtual manifest can't scope them to
+# Linux-only the way this crate's own `cfg(target_os = "linux")` can).
+nix = { workspace = true, features = ["net"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+proptest = { workspace = true }

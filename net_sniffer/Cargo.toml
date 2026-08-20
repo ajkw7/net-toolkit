@@ -1,0 +1,52 @@
+[package]
+name = "net_sniffer"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "A cross-platform packet sniffer with protocol dissection, flow tracking, and pcap export."
+readme = "README.md"
+keywords = ["sniffer", "pcap", "network", "packet", "protocol"]
+categories = ["network-programming", "parser-implementations"]
+
+[lints]
+workspace = true
+
+[features]
+# Real live packet capture on Windows via Npcap, instead of the default
+# "not supported on this platform" error `CaptureEngine::run` otherwise
+# returns there. Off by default so a plain `cargo build`/`cargo test` on
+# Windows — including this workspace's own CI, which doesn't have the
+# SDK — never needs it. Building with this feature requires the Npcap
+# SDK's `Packet.lib` on the linker's search path (e.g. add its `Lib/x64`
+# directory to the `LIB` environment variable); running the result
+# requires the Npcap runtime actually installed, with "WinPcap
+# API-compatible Mode" enabled during setup — see the README.
+npcap = ["dep:pnet"]
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+etherparse = { workspace = true }
+dns-parser = { workspace = true }
+colored = { workspace = true }
+ctrlc = { workspace = true }
+log = { workspace = true }
+# QUIC Initial-packet decryption (RFC 9001 §5): keys are derived from
+# public material (the client's Destination Connection ID), not a real
+# TLS secret, so this doesn't need — or enable — decrypting anything
+# past the Initial packet number space. See quic_crypto's module doc.
+aes = "0.9.2"
+aes-gcm = "0.11"
+hkdf = "0.13"
+sha2 = "0.11"
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+pnet = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+pnet = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["user"] }

@@ -1,0 +1,27 @@
+[package]
+name = "net_rns_file_transfer-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+
+[dependencies.net_rns_file_transfer]
+path = ".."
+
+[[bin]]
+name = "parse_inbound"
+path = "fuzz_targets/parse_inbound.rs"
+test = false
+doc = false
+bench = false
+
+# Detaches this from the parent workspace: libfuzzer-sys and the
+# sanitizer build flags cargo-fuzz needs have no business affecting
+# how the main workspace resolves or builds.
+[workspace]
