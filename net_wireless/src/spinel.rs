@@ -80,6 +80,16 @@ pub fn unpack_uint(bytes: &[u8]) -> Result<(u32, usize), SerialDriverError> {
                 "Spinel packed integer longer than 5 bytes".into(),
             ));
         }
+        // The 5th byte only has 4 usable value bits before the result
+        // would overflow u32 (4 * 7 + 4 = 32); left unchecked, `<<` would
+        // silently truncate any of its top 3 value bits (mask 0x70)
+        // instead of failing, decoding a corrupted/malicious byte to a
+        // wrong (smaller) value rather than rejecting it.
+        if i == 4 && byte & 0x70 != 0 {
+            return Err(SerialDriverError::Malformed(
+                "Spinel packed integer overflows a u32".into(),
+            ));
+        }
         value |= u32::from(byte & 0x7F) << (i * 7);
         if byte & 0x80 == 0 {
             return Ok((value, i + 1));
@@ -325,6 +335,28 @@ mod tests {
             unpack_uint(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x01]),
             Err(SerialDriverError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn unpack_uint_rejects_a_fifth_byte_that_overflows_u32_instead_of_truncating_it() {
+        // The 5th byte's low 4 bits fit exactly at u32's top; any of its
+        // upper 3 value bits (mask 0x70) would silently fall off the end
+        // of a u32 if left unchecked, decoding to a wrong, smaller value
+        // instead of being rejected.
+        assert!(matches!(
+            unpack_uint(&[0x80, 0x80, 0x80, 0x80, 0x10]),
+            Err(SerialDriverError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn unpack_uint_accepts_a_fifth_byte_using_only_its_low_four_bits() {
+        // The largest legal 5-byte packed integer: u32::MAX, matching
+        // pack_uint(u32::MAX)'s own output (see
+        // pack_uint_round_trips_foundational_and_extended_ids).
+        let (value, consumed) = unpack_uint(&[0xFF, 0xFF, 0xFF, 0xFF, 0x0F]).unwrap();
+        assert_eq!(value, u32::MAX);
+        assert_eq!(consumed, 5);
     }
 
     #[test]

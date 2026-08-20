@@ -1,7 +1,7 @@
-"""Wraps `RNS.Link` establishment. A Link is RNS's encrypted, reliable
-channel between two destinations — this is what `resource.py` sends
-Resources over, replacing the hand-rolled chunk/ack protocol from the
-earlier Rust-only draft of this tool.
+"""Wraps `RNS.Link` establishment — RNS's encrypted, reliable channel
+between two destinations, which `resource.py` sends Resources over,
+replacing the hand-rolled chunk/ack protocol from this tool's earlier
+Rust-only draft.
 """
 
 import threading
@@ -12,26 +12,23 @@ from . import config
 
 
 def open_link(dest_hash_hex, on_established, on_closed, register, timeout=None):
-    """Recalls the peer's identity (must have been seen via an announce
-    already) and opens a Link to it. `on_established(link)` and
-    `on_closed(link)` are invoked from RNS's own thread.
+    """Recalls the peer's identity (must already have announced) and
+    opens a Link to it. `on_established(link)`/`on_closed(link)` are
+    invoked from RNS's own thread.
 
     `register(link)` is called with the freshly-constructed `Link`
-    *before* `on_closed` is wired up to it, and must return the id the
-    caller (`bridge.py`) chose to track it under (having just recorded
-    `link` in `_links` under that id). This ordering matters: if
-    `on_closed` were wired first and the link somehow closed in the gap
-    before the caller got around to recording it, the close event would
-    find nothing to remove and the eventual recording would then insert
-    an already-dead, permanently orphaned entry. Registering first
-    closes that window. Returns `(link_id, link)`.
+    *before* `on_closed` is wired up, and must return the id `bridge.py`
+    tracks it under. This ordering matters: if `on_closed` were wired
+    first and the link closed before the caller recorded it, the close
+    event would find nothing to remove and the later recording would
+    insert an already-dead, orphaned entry. Registering first closes
+    that window. Returns `(link_id, link)`.
 
     If the link hasn't reached RNS.Link.ACTIVE within `timeout` seconds
-    (defaults to config.LINK_ESTABLISH_TIMEOUT), it is torn down here so
-    the caller gets an `on_closed` callback instead of waiting forever on
-    a peer that's unreachable or gone. RNS.Link itself has no bridge-side
-    recovery for this — without the watchdog below, a link to a dead peer
-    just sits in PENDING indefinitely.
+    (default config.LINK_ESTABLISH_TIMEOUT), it's torn down here so the
+    caller gets `on_closed` instead of waiting forever on an unreachable
+    peer — RNS.Link has no such recovery of its own; without this
+    watchdog a link to a dead peer sits in PENDING indefinitely.
     """
     dest_hash = bytes.fromhex(dest_hash_hex)
 
@@ -51,14 +48,34 @@ def open_link(dest_hash_hex, on_established, on_closed, register, timeout=None):
 
     link = RNS.Link(destination)
     link_id = register(link)
-    link.set_link_established_callback(on_established)
+
+    # Guards the establish-vs-timeout race below. `RNS.Link` mutates
+    # `link.status` from its own networking thread with no lock of its
+    # own (see `Link.validate_proof`), so a watchdog that reads
+    # `link.status` and then calls `link.teardown()` has a window between
+    # the two where the link can become ACTIVE — tearing down a link that
+    # just finished establishing. `_state_lock`/`_established` are ours,
+    # so "did establishment happen" and "should the watchdog tear down"
+    # are decided under one lock we fully control, instead of racing
+    # against RNS's own unsynchronized status transition.
+    _state_lock = threading.Lock()
+    _established = [False]
+
+    def _on_established(established_link):
+        with _state_lock:
+            _established[0] = True
+        on_established(established_link)
+
+    link.set_link_established_callback(_on_established)
     link.set_link_closed_callback(on_closed)
 
     effective_timeout = config.LINK_ESTABLISH_TIMEOUT if timeout is None else timeout
     if effective_timeout:
         def _establish_watchdog():
-            if link.status == RNS.Link.PENDING:  # no-op if already ACTIVE/CLOSED
-                link.teardown()
+            with _state_lock:
+                if _established[0]:
+                    return
+            link.teardown()  # no-op if already CLOSED for some other reason
 
         timer = threading.Timer(effective_timeout, _establish_watchdog)
         timer.daemon = True
@@ -69,12 +86,11 @@ def open_link(dest_hash_hex, on_established, on_closed, register, timeout=None):
 
 def listen(server_destination, on_incoming_link, on_closed, register):
     """Registers callbacks on our inbound server destination so incoming
-    Links from peers are accepted automatically (RNS handles the
-    handshake; we just get notified). `register(link) -> link_id` — see
-    `open_link`'s doc comment for why this has to happen before
-    `on_closed` is wired up. `on_incoming_link(link_id, link)` fires
-    once per accepted incoming link, for the life of this bridge
-    process — not just once at startup.
+    Links are accepted automatically (RNS handles the handshake; we just
+    get notified). `register(link) -> link_id` — see `open_link`'s
+    docstring for why this must happen before `on_closed` is wired up.
+    `on_incoming_link(link_id, link)` fires once per accepted link, for
+    the life of this bridge process, not just at startup.
     """
     server_destination.set_link_established_callback(
         lambda link: _on_incoming(link, on_incoming_link, on_closed, register)

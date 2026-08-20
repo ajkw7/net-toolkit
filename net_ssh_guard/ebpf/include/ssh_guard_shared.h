@@ -5,12 +5,9 @@
 #define DEFAULT_SSH_PORT 22
 
 /*
- * IPv4 stored as an IPv4-mapped IPv6 address:
- *
- *   ::ffff:a.b.c.d
- *
- * This keeps the key size fixed at 16 bytes while allowing an easy
- * migration to native IPv6 support later without redesigning every map.
+ * IPv4 stored as an IPv4-mapped IPv6 address (::ffff:a.b.c.d): keeps the
+ * key size fixed at 16 bytes and leaves room for native IPv6 later
+ * without redesigning every map.
  */
 struct ip_key {
     __u8 addr[16];
@@ -22,27 +19,20 @@ struct attempt_info {
 };
 
 struct guard_config {
-    /* Rolling window in nanoseconds. */
+    /* Rolling window, ns. */
     __u64 window_ns;
 
-    /* TCP ports to monitor. */
     __u16 ports[MAX_MONITORED_PORTS];
 
-    /* Number of valid entries in ports[]. */
+    /* Valid entries in ports[]. */
     __u8 port_count;
 
-    /*
-     * Reserved for future expansion.
-     *
-     * This deliberately pads the structure to an 8-byte boundary,
-     * making future additions less likely to require ABI changes.
-     */
+    /* Reserved for future expansion; pads the struct to an 8-byte
+     * boundary so future additions are less likely to need ABI changes. */
     __u8 reserved[7];
 };
 
-/*--------------------------------------------------------------------*/
-/* Compile-time ABI verification                                      */
-/*--------------------------------------------------------------------*/
+/* Compile-time ABI verification. */
 
 _Static_assert(sizeof(struct ip_key) == 16,
                "ip_key ABI changed");

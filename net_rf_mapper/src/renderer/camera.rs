@@ -35,9 +35,7 @@ impl AspectRatio {
 
     /// The clamped `width / height` ratio.
     pub fn value(self) -> f32 {
-        // Checks the "always positive and finite" guarantee in this
-        // type's doc actually holds at the point every caller reads it,
-        // not just in `new`.
+        // Re-verify the "always positive and finite" guarantee at point of use.
         debug_assert!(
             self.0.is_finite() && self.0 > 0.0,
             "AspectRatio invariant violated: {} is not positive and finite",
@@ -88,11 +86,9 @@ impl LookAt {
 
     /// The right-handed view matrix for this eye/target pair.
     pub fn view_matrix(self, up: Vec3) -> Mat4 {
-        // `LookAt::new` is the only constructor and always nudges a
-        // coincident position/target apart (see the struct doc); check
-        // that guarantee still holds right before the one place it
-        // actually matters — `look_at_rh` produces a NaN-filled matrix
-        // if it doesn't.
+        // `LookAt::new` always nudges a coincident position/target apart
+        // (see struct doc); re-check right before the one place it
+        // matters — a coincident pair produces a NaN-filled matrix below.
         debug_assert!(
             (self.position - self.target).length() >= Self::MIN_DISTANCE,
             "LookAt invariant violated: position and target have collapsed to the same point"
@@ -124,8 +120,8 @@ impl Default for CameraConfig {
             initial_target: Vec3::new(0.0, 0.0, 0.0),
             fovy: 45.0,
             znear: 0.1,
-            // Clears Camera::MAX_ORBIT_RADIUS with margin, so zooming out
-            // to the orbit limit doesn't clip the scene past the far plane.
+            // Margin over MAX_ORBIT_RADIUS so zooming to the orbit limit
+            // doesn't clip the scene past the far plane.
             zfar: Camera::MAX_ORBIT_RADIUS * 1.1,
         }
     }
@@ -216,9 +212,9 @@ impl Camera {
         let distance = (radius * 2.5).max(1.0);
         let direction = Vec3::new(1.0, 1.0, 1.0).normalize();
 
-        // Fixed defaults don't scale with the data: a bounding box whose
-        // radius pushes `distance` past CameraConfig::default's zfar
-        // clips the whole scene out of view instead of framing it.
+        // Fixed defaults don't scale with the data: a large-radius bbox
+        // could push `distance` past CameraConfig::default's zfar and
+        // clip the scene instead of framing it.
         let zfar = (distance + radius * 2.0).max(Self::MAX_ORBIT_RADIUS) * 1.1;
         let znear = (distance * 1e-4).clamp(1e-3, 0.1);
 
@@ -235,11 +231,9 @@ impl Camera {
     }
 
     fn update(&mut self) {
-        // `with_config` is the only place znear/zfar are set, and its
-        // doc promises they're "guarded into a valid, non-empty clip
-        // range" — check that promise at the point it's actually relied
-        // on, since `perspective` below silently produces a degenerate
-        // projection matrix if it doesn't hold.
+        // `with_config` guards znear/zfar into a valid clip range;
+        // re-check here since `perspective` below silently produces a
+        // degenerate matrix if it doesn't hold.
         debug_assert!(
             self.znear > 0.0 && self.zfar > self.znear,
             "Camera invariant violated: znear/zfar is not a valid clip range ({}, {})",
@@ -249,11 +243,14 @@ impl Camera {
 
         let view = self.look_at.view_matrix(self.up);
 
-        // `camera::rh::proj::opengl` (not wgpu's own -0..1 NDC convention)
-        // matches what cgmath's `perspective` used to produce, so
-        // swapping the math library here doesn't also change the depth
-        // range this feeds into the pipeline's depth buffer.
-        let projection = glam::camera::rh::proj::opengl::perspective(
+        // wgpu's clip volume is 0 <= z <= w (the DirectX/WebGPU NDC
+        // convention, Z in [0, 1]) — `rh::proj::opengl` produces OpenGL's
+        // [-1, 1] instead, which clips away geometry within roughly
+        // [znear, 2*znear] of the camera (the hardware depth-clip test
+        // rejects `clip.z < 0` before the vertex ever reaches the
+        // rasterizer). `rh::proj::directx` is glam's own `#[doc(alias =
+        // "webgpu")]` variant for exactly this target.
+        let projection = glam::camera::rh::proj::directx::perspective(
             self.fovy.to_radians(),
             self.aspect.value(),
             self.znear,
@@ -359,8 +356,8 @@ impl Camera {
         let forward_dir = -spherical_unit(yaw, pitch);
 
         // Falls back to world-X rather than a NaN cross product when
-        // looking exactly straight up/down (a caller-supplied initial
-        // config could start there; `look`'s clamp prevents it otherwise).
+        // looking straight up/down (possible via a caller-supplied
+        // initial config; `look`'s clamp prevents it otherwise).
         let horizontal_cross = forward_dir.cross(self.up);
         let right_dir = if horizontal_cross.length() < 1e-4 {
             Vec3::X
@@ -370,8 +367,8 @@ impl Camera {
 
         let new_eye = eye + forward_dir * forward + right_dir * right + self.up * up;
 
-        // One LookAt/update(), not set_position then set_target, which
-        // would each rebuild the view/projection matrix separately.
+        // One LookAt/update(), not set_position + set_target, which
+        // would rebuild the view/projection matrix twice.
         self.look_at = LookAt::new(new_eye, new_eye + forward_dir);
         self.update();
     }
@@ -381,6 +378,36 @@ impl Camera {
 mod tests {
     use super::*;
     use crate::voxel::VoxelCoord;
+
+    #[test]
+    fn camera_projection_uses_the_wgpu_zero_to_one_ndc_convention() {
+        let znear = 0.5;
+        let camera = Camera::with_config(
+            AspectRatio::new(16.0, 9.0),
+            CameraConfig {
+                initial_position: Vec3::new(0.0, 0.0, 5.0),
+                initial_target: Vec3::new(0.0, 0.0, 0.0),
+                fovy: 45.0,
+                znear,
+                zfar: 100.0,
+            },
+        );
+
+        // A world-space point exactly on the near plane, directly ahead
+        // of the eye along this axis-aligned sightline — its view-space
+        // coordinates are exactly (0, 0, -znear).
+        let near_point_world = glam::Vec4::new(0.0, 0.0, 5.0 - znear, 1.0);
+        let view_proj = Mat4::from_cols_array_2d(&camera.uniform().view_proj);
+        let clip = view_proj * near_point_world;
+        let ndc_z = clip.z / clip.w;
+
+        assert!(
+            ndc_z.abs() < 1e-4,
+            "wgpu's clip volume requires near-plane NDC Z == 0, got {ndc_z} — using \
+             glam's OpenGL projection convention (Z in [-1, 1]) instead of its \
+             DirectX/WebGPU one (Z in [0, 1]) clips geometry near the camera",
+        );
+    }
 
     #[test]
     fn look_at_rejects_coincident_position_and_target() {
@@ -479,12 +506,11 @@ mod tests {
 
     #[test]
     fn orbit_with_positive_yaw_moves_screen_content_toward_the_right() {
-        // Regression test for an app.rs sign bug where dragging the mouse
-        // right moved the model left on screen instead of right (the
-        // standard trackball/orbit convention). `app.rs::orbit_delta_deg`
-        // passes a positive `dx` straight through as a positive
-        // `delta_yaw_deg`, so this locks in that positive yaw must move
-        // screen content rightward, not leftward.
+        // Regression test for an app.rs sign bug where drag-right moved
+        // the model left instead of right (the standard trackball
+        // convention). `orbit_delta_deg` passes positive `dx` straight
+        // through as positive `delta_yaw_deg`, so this locks in that
+        // positive yaw must move content rightward.
         let target = Vec3::new(0.0, 0.0, 0.0);
         let mut camera = Camera::with_config(
             AspectRatio::new(1.0, 1.0),
@@ -527,8 +553,7 @@ mod tests {
     fn orbit_clamps_pitch_short_of_the_poles() {
         let mut camera = Camera::new(AspectRatio::new(1.0, 1.0));
 
-        // A huge pitch delta should clamp rather than flip the camera
-        // past vertical.
+        // Huge pitch delta should clamp, not flip past vertical.
         camera.orbit(0.0, 10_000.0);
 
         let target = camera.look_at.target();

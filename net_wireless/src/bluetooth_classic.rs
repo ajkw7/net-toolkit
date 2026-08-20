@@ -1,8 +1,10 @@
 //! Classic Bluetooth (discovery/connection setup) via a real
-//! [`HciController`] over a UART-attached
-//! controller. Covers the HCI command layer only — not a full
-//! L2CAP/RFCOMM/profile stack, the same kind of documented scope limit as
-//! [`cellular`](crate::cellular) not implementing a PPP/IP stack. For
+//! [`HciController`] over a UART-attached controller. This trait covers
+//! the minimal, mockable command/event surface only (`HCI_Reset` plus
+//! raw command/event passthrough) — ACL connection management,
+//! [`crate::l2cap`], and [`crate::rfcomm`] build directly on the
+//! concrete [`HciController`] instead, since they need its ACL
+//! data-transfer methods, which sit outside this trait's scope. For
 //! GATT/BLE, see [`ble`](crate::ble) instead, which uses the host OS's own
 //! Bluetooth stack rather than raw HCI.
 

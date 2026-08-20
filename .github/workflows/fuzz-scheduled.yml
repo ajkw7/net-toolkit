@@ -1,0 +1,63 @@
+name: Scheduled fuzzing
+
+# `ci.yml`'s `fuzz-build` job only checks these targets still compile
+# ("catches fuzz-harness rot"). This actually runs them, for real wall-clock
+# time, against the untrusted-input boundaries they cover (wire-format
+# parsers, `.pcap`/`.pcapng` files, the JSON bridge protocol).
+
+on:
+  schedule:
+    - cron: "17 5 * * 0" # weekly, Sunday
+  workflow_dispatch:
+    inputs:
+      seconds_per_target:
+        description: "Seconds to fuzz each target"
+        default: "300"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - crate: net_wireless
+            target: hdlc_unstuff
+          - crate: net_wireless
+            target: lorawan_parse_data_message
+          - crate: net_wireless
+            target: sixlowpan_decompress
+          - crate: net_wireless
+            target: sixlowpan_reassemble
+          - crate: net_sniffer
+            target: handle_frame
+          - crate: net_sniffer
+            target: pcap_reader
+          - crate: net_sniffer
+            target: pcapng_reader
+          - crate: net_rns_file_transfer
+            target: parse_inbound
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libelf-dev zlib1g-dev libpcsclite-dev libdbus-1-dev pkg-config libudev-dev
+      - run: cargo install cargo-fuzz --locked
+      - name: Fuzz ${{ matrix.crate }}/${{ matrix.target }}
+        working-directory: ${{ matrix.crate }}
+        run: |
+          cargo +nightly fuzz run ${{ matrix.target }} -- \
+            -max_total_time=${{ github.event.inputs.seconds_per_target || 300 }}
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-${{ matrix.crate }}-${{ matrix.target }}
+          path: ${{ matrix.crate }}/fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore

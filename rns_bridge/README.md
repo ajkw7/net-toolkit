@@ -21,8 +21,10 @@ the protocol schema itself.
 
 ## Running
 
+From the repository root (`rns_bridge.bridge` must be importable as a package):
+
 ```bash
-pip install -r requirements.txt
+pip install -r rns_bridge/requirements.txt
 python3 -m rns_bridge.bridge
 ```
 
@@ -31,9 +33,11 @@ Normally launched as a subprocess by `net_rns_file_transfer`'s
 
 ## Testing
 
+From the repository root:
+
 ```bash
-pip install -e ".[dev]"
-ruff check .
-mypy .
-pytest -q
+pip install -e "rns_bridge[dev]"
+ruff check rns_bridge
+mypy --config-file rns_bridge/pyproject.toml rns_bridge
+pytest rns_bridge -q
 ```

@@ -4,9 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static COLORS_ENABLED: AtomicBool = AtomicBool::new(true);
 
-/// Disable ANSI colors globally
-/// Called once from:
-///     --no-color
+/// Disables ANSI colors globally (used by `--no-color`).
 pub fn disable() {
     COLORS_ENABLED.store(false, Ordering::Relaxed);
 }

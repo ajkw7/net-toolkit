@@ -19,6 +19,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 echo "==> cargo test --workspace"
 cargo test --workspace
 
+# Not covered by build/clippy/test/fmt: a rustdoc intra-doc link
+# (`` [`item`] ``) pointing at something private/renamed/removed only
+# surfaces here.
+echo "==> cargo doc --workspace --no-deps"
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+
 if command -v python3 &>/dev/null; then
     echo "==> pytest rns_bridge/tests"
     python3 -m pytest rns_bridge/tests -q

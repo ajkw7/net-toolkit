@@ -27,12 +27,10 @@ pub fn handle_ipv4(
         return;
     }
 
-    // `&packet[header_len..]` alone would include any link-layer
-    // padding the NIC/driver added to pad short frames up to the
-    // Ethernet minimum, which isn't part of the IP payload — clamp to
-    // the header's declared total length instead (falling back to
-    // whatever was actually captured if that field looks bogus, or if
-    // a truncated capture has fewer bytes than it declares).
+    // `&packet[header_len..]` would include NIC padding added to reach
+    // the Ethernet minimum, not part of the IP payload — clamp to the
+    // header's declared total length instead (falling back to what was
+    // actually captured if that field looks bogus or truncated).
     let available = packet.len() - header_len;
     let declared = header
         .payload_len()
@@ -56,8 +54,8 @@ pub fn handle_ipv4(
         return;
     }
 
-    // Non-first fragments carry no transport header; parsing them as one
-    // fabricates bogus packets/flows from raw payload bytes.
+    // Non-first fragments have no transport header; parsing them as one
+    // would fabricate bogus packets/flows from raw payload bytes.
     if header.fragments_offset().value() != 0 {
         if args.verbose {
             println!(

@@ -21,10 +21,8 @@ use crate::voxel::VoxelMap;
 use super::config::RenderConfig;
 use super::state::State;
 
-/// Degrees the camera turns per pixel of raw mouse motion, whether
-/// that's an orbit drag (button held) or free-fly mouse look (button
-/// up, cursor grabbed). Shared so switching modes doesn't change how
-/// sensitive the view feels.
+/// Degrees the camera turns per pixel of raw mouse motion — shared by
+/// orbit drag and free-fly look so switching modes doesn't change feel.
 const LOOK_SENSITIVITY_DEG_PER_PX: f32 = 0.3;
 
 /// Fraction the camera zooms per "line" of scroll input, in orbit mode.
@@ -33,9 +31,8 @@ const ZOOM_SENSITIVITY: f32 = 0.1;
 /// Default free-fly movement speed, in world units per second.
 const DEFAULT_FLY_SPEED: f32 = 5.0;
 
-/// Free-fly speed is clamped to this range so scroll input can't zero
-/// it out (leaving movement keys with no visible effect) or send it
-/// high enough to be uncontrollable.
+/// Free-fly speed is clamped to this range so scroll can't zero it out
+/// (movement keys would have no visible effect) or make it uncontrollable.
 const MIN_FLY_SPEED: f32 = 0.25;
 const MAX_FLY_SPEED: f32 = 200.0;
 
@@ -43,11 +40,10 @@ const MAX_FLY_SPEED: f32 = 200.0;
 /// mirroring how `ZOOM_SENSITIVITY` scales orbit zoom.
 const FLY_SPEED_SCROLL_FACTOR: f32 = 1.1;
 
-/// Configuration for polling a live [`Sensor`] while the renderer
-/// runs, passed to [`run_with_sensor`]. Only the poll interval is
-/// configurable here — `run_with_sensor` tracks when the last poll
-/// happened internally, so callers can't construct one with a stale
-/// or nonsensical starting timestamp.
+/// Configuration for polling a live [`Sensor`] while the renderer runs,
+/// passed to [`run_with_sensor`]. Only the poll interval is exposed —
+/// the last-poll timestamp is tracked internally, so callers can't
+/// construct one with a stale starting time.
 pub struct LiveSensorConfig {
     /// The sensor to poll for new readings.
     pub sensor: Box<dyn Sensor>,
@@ -56,12 +52,10 @@ pub struct LiveSensorConfig {
 }
 
 /// Opens a window and runs the renderer until it's closed. Equivalent
-/// to [`run_with_sensor`] with `live_sensor: None` — the map passed in
-/// is the only data shown, with no live updates.
+/// to [`run_with_sensor`] with `live_sensor: None` — no live updates.
 ///
-/// `render_config` controls rendering settings such as clear color
-/// and antialiasing; pass [`RenderConfig::default`] for sane
-/// defaults.
+/// `render_config` controls clear color and antialiasing; pass
+/// [`RenderConfig::default`] for sane defaults.
 pub fn run(
     map: VoxelMap,
     window_title: &str,
@@ -72,13 +66,12 @@ pub fn run(
 
 /// Opens a window and runs the renderer until it's closed, optionally
 /// re-polling a live [`Sensor`] at a fixed interval and pushing fresh
-/// readings to the GPU as they arrive. `map` is shown immediately;
-/// `live_sensor` (if given) starts being polled once the window is up.
+/// readings to the GPU. `map` shows immediately; `live_sensor` (if
+/// given) starts polling once the window is up.
 ///
-/// A [`SensorError::Unavailable`] from a poll is treated the same way
-/// [`NullSensor`](crate::sensor::NullSensor) is everywhere else in
-/// this crate — as "nothing to show yet," silently skipped rather
-/// than logged. Other sensor errors are logged and polling continues.
+/// A [`SensorError::Unavailable`] poll result is silently skipped, same
+/// as [`NullSensor`](crate::sensor::NullSensor) elsewhere in this
+/// crate. Other sensor errors are logged and polling continues.
 pub fn run_with_sensor(
     map: VoxelMap,
     window_title: &str,
@@ -107,15 +100,15 @@ pub fn run_with_sensor(
     Ok(())
 }
 
-/// A window paired with its renderer state; one `Option`, not two, since
+/// A window paired with its renderer state, as one `Option` since
 /// neither is meaningful without the other.
 struct Running {
     window: Arc<Window>,
     state: State,
 }
 
-/// [`LiveSensorConfig`] plus the "last polled" timestamp, always
-/// initialized to "now" by `LiveSensorPoll::new`.
+/// [`LiveSensorConfig`] plus a "last polled" timestamp, initialized to
+/// "now" by `LiveSensorPoll::new`.
 struct LiveSensorPoll {
     sensor: Box<dyn Sensor>,
     poll_interval: Duration,
@@ -170,12 +163,11 @@ fn poll_is_due(last_poll: Instant, interval: Duration, now: Instant) -> bool {
 }
 
 /// Converts an orbit drag's raw cursor delta into `Camera::orbit`'s
-/// `(delta_yaw_deg, delta_pitch_deg)`. Both axes keep `dx`/`dy`'s own sign
-/// (no negation) so the dragged content tracks the cursor — drag right,
-/// the model turns right with it; drag down, it tips down — the standard
-/// trackball/orbit feel used by most 3D viewers. Free-fly mouse-look uses
-/// the opposite convention deliberately (see `device_event`); orbit and
-/// look are different controls and are not expected to share a sign.
+/// `(delta_yaw_deg, delta_pitch_deg)`. Both axes keep `dx`/`dy`'s own
+/// sign (no negation) so content tracks the cursor — drag right, the
+/// model turns right — the standard trackball feel. Free-fly mouse-look
+/// deliberately uses the opposite convention (see `device_event`); the
+/// two controls aren't expected to share a sign.
 fn orbit_delta_deg(dx: f32, dy: f32) -> (f32, f32) {
     (
         dx * LOOK_SENSITIVITY_DEG_PER_PX,
@@ -184,9 +176,9 @@ fn orbit_delta_deg(dx: f32, dy: f32) -> (f32, f32) {
 }
 
 /// Clears input that would otherwise get stuck on focus loss (e.g.
-/// Alt-Tab) mid-drag or mid-flight. `pressed_keys` always clears, since a
-/// free-fly key's eventual key-up goes to whichever window regains focus,
-/// not this one. Orbit's drag state only clears in `CameraMode::Orbit`.
+/// Alt-Tab) mid-drag or mid-flight. `pressed_keys` always clears, since
+/// a free-fly key's eventual key-up goes to whichever window regains
+/// focus, not this one. Orbit's drag state clears only in `Orbit` mode.
 fn clear_stuck_input_on_focus_loss(
     pressed_keys: &mut HashSet<KeyCode>,
     camera_mode: CameraMode,
@@ -201,8 +193,8 @@ fn clear_stuck_input_on_focus_loss(
     }
 }
 
-/// Snaps the cursor back to center, for the `Confined` grab-mode fallback
-/// where (unlike `Locked`) it can still hit the window edge and clamp.
+/// Snaps the cursor back to center — for the `Confined` grab-mode
+/// fallback, which (unlike `Locked`) can still hit the window edge.
 fn recenter_cursor(window: &Window) {
     let size = window.inner_size();
     let center = PhysicalPosition::new(size.width as f64 / 2.0, size.height as f64 / 2.0);
@@ -251,7 +243,7 @@ impl App {
         match self.camera_mode {
             CameraMode::FreeFly => {
                 // Locked gives unbounded relative motion; fall back to
-                // Confined (needs recentering) where unsupported.
+                // Confined (needs recentering) if unsupported.
                 let locked = window.set_cursor_grab(CursorGrabMode::Locked).is_ok();
                 self.cursor_confined =
                     !locked && window.set_cursor_grab(CursorGrabMode::Confined).is_ok();
@@ -302,10 +294,9 @@ impl App {
             Err(err) => log::warn!("live sensor read failed: {err}"),
         }
 
-        // Measured from completion, not the pre-scan `now`: a scan that
-        // takes longer than `poll_interval` would otherwise schedule an
-        // already-past wake-up, and the loop would rescan back-to-back
-        // instead of waiting.
+        // Measured from completion, not the pre-scan `now`: a scan
+        // longer than `poll_interval` would otherwise schedule an
+        // already-past wake-up and rescan back-to-back instead of waiting.
         let finished = Instant::now();
         live.last_poll = finished;
         event_loop.set_control_flow(ControlFlow::WaitUntil(finished + live.poll_interval));
@@ -355,9 +346,8 @@ impl ApplicationHandler for App {
             return;
         }
 
-        // The legend overlay has nothing interactive to click, so its
-        // `consumed` result is never acted on — but egui still needs
-        // every event to track DPI/focus/modifier state correctly.
+        // The legend has nothing interactive, so `consumed` is unused —
+        // but egui still needs every event for DPI/focus/modifier state.
         let _ = running.state.handle_egui_event(&event);
 
         match event {
@@ -381,8 +371,8 @@ impl ApplicationHandler for App {
 
             WindowEvent::CursorLeft { .. } if self.camera_mode == CameraMode::Orbit => {
                 // No MouseInput release is guaranteed once the cursor
-                // leaves mid-drag; without this, the camera would snap on
-                // return against a stale `last_cursor`.
+                // leaves mid-drag; without this, the camera would snap
+                // on return against a stale `last_cursor`.
                 self.dragging = false;
                 self.last_cursor = None;
             }
@@ -440,7 +430,7 @@ impl ApplicationHandler for App {
                     && event.physical_key == PhysicalKey::Code(KeyCode::KeyF)
                 {
                     // Clone releases the borrow of self.running before a
-                    // call that needs &mut self as a whole.
+                    // call needing &mut self as a whole.
                     let window = running.window.clone();
                     self.toggle_camera_mode(&window);
                     return;
@@ -450,7 +440,7 @@ impl ApplicationHandler for App {
                     && !event.repeat
                     && event.physical_key == PhysicalKey::Code(KeyCode::KeyR)
                 {
-                    // Free-fly has no bounds; this reframes on the data
+                    // Free-fly has no bounds; reframes on the data
                     // (same as initial load) without changing mode.
                     running.state.reset_camera(&self.map);
                     running.window.request_redraw();
@@ -468,7 +458,7 @@ impl ApplicationHandler for App {
                     }
 
                     // Kicks off the per-frame redraw loop; RedrawRequested
-                    // keeps re-requesting while a key stays held.
+                    // re-requests while a key stays held.
                     if self.camera_mode == CameraMode::FreeFly {
                         running.window.request_redraw();
                     }
@@ -477,15 +467,14 @@ impl ApplicationHandler for App {
 
             WindowEvent::RedrawRequested => {
                 let now = Instant::now();
-                // Redraws are event-driven, not a fixed-rate loop: after
-                // any idle stretch (no keys held, so no redraw requested)
-                // this would otherwise be one huge dt, teleporting the
-                // free-fly camera on the first frame back.
+                // Redraws are event-driven, not fixed-rate: after any idle
+                // stretch this would otherwise be one huge dt, teleporting
+                // the free-fly camera on the first frame back.
                 let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
                 self.last_frame = now;
 
-                // Every other change requests its own redraw at the point
-                // it happens; only continuous movement re-requests here.
+                // Every other change requests its own redraw when it
+                // happens; only continuous movement re-requests here.
                 let mut moving = false;
 
                 if self.camera_mode == CameraMode::FreeFly {
@@ -535,8 +524,8 @@ impl ApplicationHandler for App {
         };
 
         // No extra negation on dy: Camera::look's pitch is inverted from
-        // the usual "positive looks up" convention, which happens to
-        // cancel screen-space dy's own sign (+y down).
+        // the usual "positive looks up" convention, cancelling
+        // screen-space dy's own sign (+y down).
         running.state.look_camera(
             dx as f32 * LOOK_SENSITIVITY_DEG_PER_PX,
             dy as f32 * LOOK_SENSITIVITY_DEG_PER_PX,
@@ -615,10 +604,9 @@ mod tests {
 
     #[test]
     fn orbit_delta_deg_keeps_dx_dy_sign_unnegated() {
-        // Regression test: a drag-right (dx > 0) must produce a positive
-        // delta_yaw, matching drag-down (dy > 0) already producing a
-        // positive delta_pitch — both axes must agree on "content follows
-        // the cursor." A prior bug negated dx here, flipping left/right.
+        // Regression test: drag-right (dx > 0) must produce positive
+        // delta_yaw, matching drag-down (dy > 0) producing positive
+        // delta_pitch. A prior bug negated dx, flipping left/right.
         let (delta_yaw, delta_pitch) = orbit_delta_deg(3.0, 3.0);
         assert!(delta_yaw > 0.0);
         assert!(delta_pitch > 0.0);
@@ -630,9 +618,8 @@ mod tests {
 
     #[test]
     fn focus_loss_in_free_fly_clears_stuck_movement_keys() {
-        // Regression test: before this fix, pressed_keys was only
-        // cleared in CameraMode::Orbit, so a key held during a
-        // FreeFly-mode Alt-Tab stayed "pressed" forever.
+        // Regression test: pressed_keys used to clear only in Orbit
+        // mode, so a key held during a FreeFly Alt-Tab stuck forever.
         let mut pressed = HashSet::new();
         pressed.insert(KeyCode::KeyW);
         let mut dragging = false;
@@ -669,9 +656,8 @@ mod tests {
 
     #[test]
     fn focus_loss_in_free_fly_leaves_drag_state_untouched() {
-        // FreeFly never sets `dragging`/`last_cursor` in the first
-        // place, but this pins down that the helper doesn't touch them
-        // for that mode regardless.
+        // Pins down that the helper doesn't touch dragging/last_cursor
+        // in FreeFly mode, even though it never sets them either.
         let mut pressed = HashSet::new();
         let mut dragging = true;
         let mut last_cursor = Some(PhysicalPosition::new(1.0, 2.0));

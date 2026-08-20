@@ -1,10 +1,10 @@
 //! Receiving is entirely event-driven: `bridge.py` already accepts
 //! incoming Links automatically and hands us `resource.incoming` /
-//! `resource.progress` / `resource.concluded` events. This module's job
-//! is applying the accept policy — relaying that decision to the
-//! bridge via `resource.accept`/`resource.reject` so a declined
-//! transfer is actually rejected before the bridge writes it to disk,
-//! not just suppressed in our own reporting — and reporting outcomes.
+//! `resource.progress` / `resource.concluded` events. This module
+//! applies the accept policy — relaying the decision via
+//! `resource.accept`/`resource.reject` so a declined transfer is
+//! actually rejected before the bridge writes it to disk, not just
+//! suppressed in our own reporting — and reports outcomes.
 
 use crate::bridge_client::BridgeClient;
 use crate::progress::ProgressBar;
@@ -13,26 +13,25 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::time::Duration;
 
-// Must exceed the bridge's own `RESOURCE_ACCEPT_TIMEOUT` (10s — see the
-// comment in `handle_incoming`) with margin, the same way sender.rs's
-// `LINK_TIMEOUT` (20s) exceeds the bridge's `LINK_ESTABLISH_TIMEOUT`
-// (15s). Otherwise this call can time out — and get tracked as
-// declined below — while the decision it carried still lands inside
-// the bridge's own window and gets accepted: `_resource_decide`
-// (bridge.py) sets its event and returns immediately, but that `{}`
-// response has to travel back through the same stdout reader that
-// dispatches every other event, including a flood of `resource.progress`
-// lines from an unrelated concurrent transfer — so the ack can lag well
-// behind the decision actually taking effect. The bridge then delivers a
-// real `resource.concluded` for a resource_id this side already wrote
-// off, and `handle_concluded` silently drops it instead of reporting
-// the saved file's path.
+// Must exceed the bridge's `RESOURCE_ACCEPT_TIMEOUT` (10s — see
+// `handle_incoming`) with margin, same as sender.rs's `LINK_TIMEOUT`
+// (20s) vs. the bridge's `LINK_ESTABLISH_TIMEOUT` (15s). Otherwise this
+// call can time out — tracked as declined below — while the decision
+// still lands inside the bridge's window and gets accepted:
+// `_resource_decide` (bridge.py) sets its event and returns immediately,
+// but the `{}` ack has to travel back through the same stdout reader
+// that dispatches every other event, including a flood of
+// `resource.progress` lines from an unrelated transfer, so it can lag
+// well behind the decision taking effect. The bridge then delivers a
+// real `resource.concluded` for a resource_id we already wrote off, and
+// `handle_concluded` silently drops it instead of reporting the saved
+// file's path.
 const DECISION_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Caps `Receiver::declined` so a long-lived receive session against a
-/// peer that repeatedly offers files the user declines can't grow it
-/// without bound — declining never gets a terminal event back from the
-/// bridge (see `handle_incoming`), so nothing else prunes it.
+/// Caps `Receiver::declined` so a peer that repeatedly offers files the
+/// user declines can't grow it without bound — declining never gets a
+/// terminal event back from the bridge (see `handle_incoming`), so
+/// nothing else prunes it.
 const MAX_DECLINED_TRACKED: usize = 1024;
 
 /// Decides whether an incoming file offer should be accepted, given its
@@ -95,10 +94,10 @@ impl Receiver {
         }
     }
 
-    /// Marks every active transfer failed and clears all tracked state —
-    /// called by [`crate::Session::reconnect`] after the bridge
-    /// subprocess was replaced, since the RNS Links and Resources this
-    /// receiver was tracking only ever existed inside the old process.
+    /// Marks every active transfer failed and clears all tracked state.
+    /// For use after the bridge subprocess is replaced, since the RNS
+    /// Links and Resources this receiver was tracking only existed
+    /// inside the old process.
     pub fn mark_disconnected(&mut self) {
         for (_, bar) in self.active.drain() {
             bar.finish_with_message("bridge connection lost; transfer must be restarted");
@@ -135,13 +134,10 @@ impl Receiver {
         file_name: Option<&str>,
         size: u64,
     ) {
-        // RNS only hands the bridge a `ResourceAdvertisement` at this
-        // point (see rns_bridge/resource.py's `listen_for_incoming` doc
-        // comment) — no filename is known yet, only the transfer size.
-        // The accept policy still gets a say based on size alone; the
-        // real name (if the sender attached one via metadata) only
-        // becomes known once `resource.concluded` reports the path it
-        // was actually written to.
+        // The sender's real filename, declared in its `file_offer`
+        // request (see `protocol::Event::ResourceIncoming`'s doc comment)
+        // — `file_name` is only `None` as a hedge against a peer bridge
+        // that omits it, not something this crate's own bridge produces.
         let display_name = file_name.unwrap_or("(name unknown until received)");
 
         self.resource_links
@@ -149,15 +145,14 @@ impl Receiver {
         let accepted = (self.accept_policy)(display_name, size);
 
         // `Bridge._on_resource_advertised` (rns_bridge/bridge.py) blocks
-        // RNS's own resource-started callback for up to
+        // RNS's resource-started callback for up to
         // config.RESOURCE_ACCEPT_TIMEOUT (10s) waiting for exactly this
-        // call, so the transfer is actually rejected at the RNS layer
-        // before any bytes are written — not just suppressed in our own
-        // reporting. Its own timeout fails *closed* (rejects), so if
-        // this call arrives too late or fails outright, the bridge has
-        // already rejected the transfer and no further event for
-        // `resource_id` will ever arrive — tracking it as accepted here
-        // would leave `active`'s entry stuck forever.
+        // call, so rejection happens at the RNS layer before any bytes
+        // are written, not just in our own reporting. That timeout fails
+        // *closed* (rejects): if this call arrives too late or fails, the
+        // bridge has already rejected the transfer and no further event
+        // for `resource_id` will ever arrive — tracking it as accepted
+        // here would leave `active`'s entry stuck forever.
         let cmd = if accepted {
             cmd::RESOURCE_ACCEPT
         } else {

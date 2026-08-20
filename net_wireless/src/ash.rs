@@ -1,11 +1,11 @@
-//! ASH (Asynchronous Serial Host): the real link-reliability layer EZSP-
-//! over-UART runs beneath the EZSP frame format itself (see [`crate::ezsp`]).
-//! Unlike the plain flag/escape byte-stuffing [`crate::hdlc`] provides for
-//! [`crate::spinel`] and (previously) this crate's EZSP transport, this is
-//! actual ASH: `DATA`/`ACK`/`NAK`/`RST`/`RSTACK`/`ERROR` control-byte framing,
-//! ASH's own 8-bit LFSR data randomization, byte-stuffing over ASH's full
-//! six-byte reserved set (not just flag/escape), and a sequence-numbered
-//! send/receive path that resends a `DATA` frame on `NAK` or timeout.
+//! ASH (Asynchronous Serial Host): the real link-reliability layer beneath
+//! EZSP-over-UART's frame format (see [`crate::ezsp`]). Unlike the plain
+//! flag/escape byte-stuffing [`crate::hdlc`] provides for [`crate::spinel`]
+//! and (previously) this crate's EZSP transport, this is actual ASH:
+//! `DATA`/`ACK`/`NAK`/`RST`/`RSTACK`/`ERROR` control-byte framing, ASH's own
+//! 8-bit LFSR data randomization, byte-stuffing over ASH's full six-byte
+//! reserved set (not just flag/escape), and a sequence-numbered send/receive
+//! path that resends a `DATA` frame on `NAK` or timeout.
 //!
 //! Reference: Silicon Labs UG101 (UART Gateway Protocol Reference: ASH),
 //! cross-checked against the `zigpy/bellows` reference implementation for
@@ -15,24 +15,21 @@
 //! on receipt — derandomization happens only after the CRC check passes).
 //!
 //! [`AshHost::connect`] defaults to a window size of one (stop-and-wait
-//! ARQ), matching this crate's own EZSP usage — inherently request/
-//! response, so there's never more than one unacknowledged frame in
-//! flight to pipeline — and matching real EZSP NCPs in practice too: the
-//! `zigpy/bellows` reference implementation hardcodes its own window to 1
-//! with a comment that raising it crashes real NCP firmware. The
-//! mechanism itself isn't limited to that default, though: ASH's actual
-//! sliding window (UG101's "txK" parameter) is implemented and available
-//! via [`AshHost::connect_with_window`]/[`AshHost::send_batch`] for a
-//! caller who knows their NCP can take it — several `DATA` frames
-//! pipelined at once, a single cumulative `ACK` releasing all of them,
-//! and a `NAK` or timeout triggering Go-Back-N retransmission of every
-//! frame still outstanding (verified against `bellows`'
+//! ARQ): this crate's own EZSP usage is inherently request/response, so
+//! there's never more than one unacknowledged frame to pipeline, and real
+//! EZSP NCPs agree — `zigpy/bellows` hardcodes its window to 1 with a
+//! comment that raising it crashes real NCP firmware. The mechanism isn't
+//! limited to that default: ASH's real sliding window (UG101's "txK") is
+//! available via [`AshHost::connect_with_window`]/[`AshHost::send_batch`]
+//! for a caller whose NCP can take it — several `DATA` frames pipelined at
+//! once, a single cumulative `ACK` releasing all of them, and a `NAK` or
+//! timeout triggering Go-Back-N retransmission of everything still
+//! outstanding (verified against `bellows`'
 //! `_handle_ack`/`nak_frame_received`, not just this module's own
-//! encode/decode). Software flow control (XON/XOFF) is acted on now too
-//! — a `DATA` send blocks (boundedly) while paused by an `XOFF` byte
-//! until an `XON` clears it — though real NCPs essentially never
-//! exercise this either (`bellows` recognizes both bytes but explicitly
-//! doesn't act on them).
+//! encode/decode). Software flow control (XON/XOFF) is acted on too — a
+//! `DATA` send blocks (boundedly) while paused by an `XOFF` byte until an
+//! `XON` clears it — though real NCPs essentially never exercise this
+//! either (`bellows` recognizes both bytes but doesn't act on them).
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -126,6 +123,14 @@ const MAX_FRAME_LEN: u32 = 8192;
 /// failure mode `hdlc::MAX_LEADING_FLAGS` bounds for plain HDLC framing.
 const MAX_RESYNCS: u32 = 1024;
 
+/// Bounds how many consecutive flag-padding/`XOFF`/`XON` bytes
+/// `read_frame`'s inner loop will skip before giving up. None of those
+/// three grow `frame` or advance [`MAX_RESYNCS`]' own counter, so without
+/// this bound a peer or noisy UART that never stops emitting some mix of
+/// them — without ever sending real frame content or a `CANCEL`/
+/// `SUBSTITUTE` byte — would hang this call forever.
+const MAX_IDLE_BYTES: u32 = 65536;
+
 /// Reads one ASH frame's stuffed body (flags stripped, `ESCAPE` sequences
 /// still packed) off `io`, ready for [`unstuff`]. Honors ASH's own
 /// resynchronization signals per UG101: a `CANCEL` or `SUBSTITUTE` byte
@@ -142,54 +147,81 @@ pub(crate) fn read_frame<T: Read>(
     flow_paused: &mut bool,
 ) -> Result<Vec<u8>, SerialDriverError> {
     for _ in 0..MAX_RESYNCS {
-        let mut frame = Vec::new();
-        let mut escaped = false;
-        loop {
-            let byte = read_byte(io)?;
-            if escaped {
-                frame.push(byte);
-                escaped = false;
-                if frame.len() as u32 > MAX_FRAME_LEN {
-                    return Err(SerialDriverError::Malformed(
-                        "ASH frame exceeded maximum length".into(),
-                    ));
-                }
-                continue;
-            }
-            match byte {
-                FLAG => {
-                    if frame.is_empty() {
-                        continue; // inter-frame padding
-                    }
-                    return Ok(frame);
-                }
-                CANCEL | SUBSTITUTE => break, // resync: outer loop restarts
-                XOFF => {
-                    *flow_paused = true;
-                    continue;
-                }
-                XON => {
-                    *flow_paused = false;
-                    continue;
-                }
-                ESCAPE => {
-                    frame.push(byte);
-                    escaped = true;
-                }
-                _ => {
-                    frame.push(byte);
-                    if frame.len() as u32 > MAX_FRAME_LEN {
-                        return Err(SerialDriverError::Malformed(
-                            "ASH frame exceeded maximum length".into(),
-                        ));
-                    }
-                }
-            }
+        if let Some(frame) = read_frame_attempt(io, flow_paused)? {
+            return Ok(frame);
         }
     }
     Err(SerialDriverError::Malformed(
         "too many ASH CANCEL/SUBSTITUTE resyncs".into(),
     ))
+}
+
+/// One resync attempt at reading a frame: `Ok(Some(frame))` on success,
+/// `Ok(None)` if a `CANCEL`/`SUBSTITUTE` byte means the caller should
+/// restart scanning for the next frame.
+fn read_frame_attempt<T: Read>(
+    io: &mut T,
+    flow_paused: &mut bool,
+) -> Result<Option<Vec<u8>>, SerialDriverError> {
+    let mut frame = Vec::new();
+    let mut escaped = false;
+    let mut idle_bytes: u32 = 0;
+    loop {
+        let byte = read_byte(io)?;
+        if escaped {
+            push_frame_byte(&mut frame, byte)?;
+            escaped = false;
+            continue;
+        }
+        match byte {
+            FLAG => {
+                if frame.is_empty() {
+                    bump_idle_bytes(&mut idle_bytes)?;
+                    continue; // inter-frame padding
+                }
+                return Ok(Some(frame));
+            }
+            CANCEL | SUBSTITUTE => return Ok(None), // resync: caller restarts
+            XOFF => {
+                *flow_paused = true;
+                bump_idle_bytes(&mut idle_bytes)?;
+            }
+            XON => {
+                *flow_paused = false;
+                bump_idle_bytes(&mut idle_bytes)?;
+            }
+            ESCAPE => {
+                frame.push(byte);
+                escaped = true;
+            }
+            _ => push_frame_byte(&mut frame, byte)?,
+        }
+    }
+}
+
+/// Counts one more inter-frame padding byte (`FLAG`/`XOFF`/`XON` seen with
+/// no frame content yet), rejecting the read once [`MAX_IDLE_BYTES`] is
+/// exceeded.
+fn bump_idle_bytes(idle_bytes: &mut u32) -> Result<(), SerialDriverError> {
+    *idle_bytes += 1;
+    if *idle_bytes > MAX_IDLE_BYTES {
+        return Err(SerialDriverError::Malformed(
+            "too many ASH flag/XOFF/XON bytes with no frame content".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Appends one byte to `frame`, rejecting it once [`MAX_FRAME_LEN`] is
+/// exceeded.
+fn push_frame_byte(frame: &mut Vec<u8>, byte: u8) -> Result<(), SerialDriverError> {
+    frame.push(byte);
+    if frame.len() as u32 > MAX_FRAME_LEN {
+        return Err(SerialDriverError::Malformed(
+            "ASH frame exceeded maximum length".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// A decoded ASH frame. See the module docs for the control-byte layout
@@ -290,36 +322,17 @@ impl Frame {
     /// Decodes a frame from `stuffed`, the still-stuffed body `read_frame`
     /// returned (flags already stripped).
     pub fn decode(stuffed: &[u8]) -> Result<Frame, SerialDriverError> {
-        let body = unstuff(stuffed)?;
-        if body.len() < 3 {
-            return Err(SerialDriverError::Malformed(
-                "ASH frame shorter than control+CRC".into(),
-            ));
-        }
-        let (head, crc_bytes) = body.split_at(body.len() - 2);
-        let &[c0, c1] = crc_bytes else {
-            unreachable!("body.len() >= 3 checked above, so crc_bytes.len() == 2")
-        };
-        if crc16_ccitt(head) != u16::from_be_bytes([c0, c1]) {
-            return Err(SerialDriverError::Malformed("ASH CRC mismatch".into()));
-        }
-        let &control = head
-            .first()
-            .expect("head.len() >= 1, since body.len() >= 3 and crc took 2");
-        let data = head
-            .get(1..)
-            .expect("head.len() >= 1, since body.len() >= 3 and crc took 2");
-
+        let (control, data) = decode_header(stuffed)?;
         match control {
             c if c & 0x80 == 0 => Ok(Frame::Data {
                 frm_num: (c >> 4) & 0x7,
                 retransmit: (c >> 3) & 0x1 == 1,
                 ack_num: c & 0x7,
-                payload: randomize(data), // derandomize: same self-inverse XOR stream
+                payload: randomize(&data), // derandomize: same self-inverse XOR stream
             }),
             0xC0 => Ok(Frame::Rst),
             0xC1 => {
-                let &[version, reset_code] = data else {
+                let &[version, reset_code] = data.as_slice() else {
                     return Err(SerialDriverError::Malformed(
                         "malformed ASH RSTACK payload".into(),
                     ));
@@ -330,7 +343,7 @@ impl Frame {
                 })
             }
             0xC2 => {
-                let &[version, error_code] = data else {
+                let &[version, error_code] = data.as_slice() else {
                     return Err(SerialDriverError::Malformed(
                         "malformed ASH ERROR payload".into(),
                     ));
@@ -347,6 +360,32 @@ impl Frame {
             ))),
         }
     }
+}
+
+/// Unstuffs `stuffed`, verifies its CRC, and splits the body into its
+/// control byte and data (`read_frame` already stripped the flags).
+fn decode_header(stuffed: &[u8]) -> Result<(u8, Vec<u8>), SerialDriverError> {
+    let body = unstuff(stuffed)?;
+    if body.len() < 3 {
+        return Err(SerialDriverError::Malformed(
+            "ASH frame shorter than control+CRC".into(),
+        ));
+    }
+    let (head, crc_bytes) = body.split_at(body.len() - 2);
+    let &[c0, c1] = crc_bytes else {
+        unreachable!("body.len() >= 3 checked above, so crc_bytes.len() == 2")
+    };
+    if crc16_ccitt(head) != u16::from_be_bytes([c0, c1]) {
+        return Err(SerialDriverError::Malformed("ASH CRC mismatch".into()));
+    }
+    let &control = head
+        .first()
+        .expect("head.len() >= 1, since body.len() >= 3 and crc took 2");
+    let data = head
+        .get(1..)
+        .expect("head.len() >= 1, since body.len() >= 3 and crc took 2")
+        .to_vec();
+    Ok((control, data))
 }
 
 /// Bounds how many retransmission rounds [`AshHost::send_data`]/
@@ -827,6 +866,34 @@ mod tests {
     }
 
     #[test]
+    fn read_frame_rejects_endless_flag_padding_instead_of_hanging_forever() {
+        let stream = vec![FLAG; MAX_IDLE_BYTES as usize + 1];
+        let mut cursor = std::io::Cursor::new(stream);
+        let mut flow_paused = false;
+
+        assert!(matches!(
+            read_frame(&mut cursor, &mut flow_paused),
+            Err(SerialDriverError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn read_frame_rejects_an_endless_xoff_xon_flood_instead_of_hanging_forever() {
+        let stream: Vec<u8> = [XOFF, XON]
+            .into_iter()
+            .cycle()
+            .take(MAX_IDLE_BYTES as usize + 1)
+            .collect();
+        let mut cursor = std::io::Cursor::new(stream);
+        let mut flow_paused = false;
+
+        assert!(matches!(
+            read_frame(&mut cursor, &mut flow_paused),
+            Err(SerialDriverError::Malformed(_))
+        ));
+    }
+
+    #[test]
     fn read_frame_sets_flow_paused_on_xoff_and_clears_it_on_xon() {
         let mut stream = vec![XOFF];
         stream.extend(Frame::Ack { ack_num: 0 }.encode());
@@ -942,11 +1009,9 @@ mod tests {
 
     #[test]
     fn send_batch_pipelines_and_a_cumulative_ack_frees_window_capacity() {
-        // window_size=2, 3 payloads: only 2 can be outstanding at once, so
-        // the 3rd can't go out until the first cumulative ACK frees a
-        // slot. Exactly 2 ACKs are queued (not 3) — if `send_batch` had
-        // regressed to stop-and-wait (needing one ACK per frame), it
-        // would time out reading a 3rd that was never sent.
+        // window_size=2, 3 payloads: 3rd can't send until the first
+        // cumulative ACK frees a slot. Only 2 ACKs are queued — a
+        // regression to stop-and-wait would time out reading a 3rd.
         let mut inbound = rstack_bytes();
         inbound.extend(Frame::Ack { ack_num: 1 }.encode()); // acks frm 0 only
         inbound.extend(Frame::Ack { ack_num: 3 }.encode()); // acks frm 1 and 2
@@ -1036,18 +1101,16 @@ mod tests {
         let mut transport = MockTransport::new(&inbound);
         let mut host = AshHost::connect_with_window(&mut transport, 1).unwrap();
 
-        // Only one ACK is consumed per payload with a window of 1, same
-        // as `send_data` — proving `window_size` actually gates it.
+        // One ACK per payload, same as `send_data` — proves `window_size` gates it.
         host.send_batch(&[&[1], &[2]]).unwrap();
     }
 
     #[test]
     fn write_data_frame_blocks_while_flow_paused_then_resumes_on_xon() {
         let mut inbound = rstack_bytes();
-        // XOFF arrives while the first send_data is waiting for its ACK
-        // — read_frame consumes it (and updates flow_paused) as part of
-        // scanning for that ACK's own closing flag, leaving the link
-        // paused once that first send_data call returns.
+        // XOFF arrives while the first send_data waits for its ACK; read_frame
+        // consumes it (updating flow_paused) while scanning for that ACK's
+        // closing flag, so the link is still paused once send_data returns.
         inbound.push(XOFF);
         inbound.extend(Frame::Ack { ack_num: 1 }.encode());
         inbound.push(XON);
@@ -1058,10 +1121,8 @@ mod tests {
         host.send_data(&[1]).unwrap();
         assert!(host.flow_paused);
 
-        // The second send's write_data_frame must wait out the pause —
-        // it only resolves once wait_while_flow_paused reads past XON,
-        // which also stashes the ACK it reads along the way rather than
-        // losing it, so this call still succeeds.
+        // The second send waits out the pause until wait_while_flow_paused
+        // reads past XON, stashing (not losing) the ACK read along the way.
         host.send_data(&[2]).unwrap();
         assert!(!host.flow_paused);
     }
@@ -1140,9 +1201,8 @@ mod tests {
     #[test]
     fn send_data_accepts_a_piggybacked_ack_on_a_peer_data_frame() {
         let mut inbound = rstack_bytes();
-        // Instead of a plain ACK, the peer's own DATA frame (an
-        // unsolicited notification) carries ack_num=1, acknowledging our
-        // frm_num 0 by piggyback.
+        // Instead of a plain ACK, the peer's own (unsolicited) DATA frame
+        // carries ack_num=1, acknowledging our frm_num 0 by piggyback.
         inbound.extend(
             Frame::Data {
                 frm_num: 0,

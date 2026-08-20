@@ -43,13 +43,12 @@ pub fn handle_udp(
     }
 
     // `udp.length()` is UDP's own declared length (header + payload,
-    // per RFC 768) — clamp to it so trailing bytes left over in the
-    // already-IP-clamped payload (e.g. a malformed/padded datagram)
-    // don't get printed/hex-dumped/counted as if they belonged to this
-    // UDP packet. `saturating_sub` + `.min(available)` handle a
-    // declared length that's implausibly short (shorter than the
-    // 8-byte header) or longer than what's actually left in the
-    // buffer (truncated capture) without panicking.
+    // RFC 768) — clamp to it so trailing bytes left in the already
+    // IP-clamped payload (e.g. a malformed/padded datagram) aren't
+    // printed/hex-dumped/counted as this UDP packet's own.
+    // `saturating_sub` + `.min(available)` handle a declared length
+    // shorter than the 8-byte header or longer than the buffer
+    // (truncated capture) without panicking.
     let available = packet.len() - header_len;
     let declared = (udp.length() as usize).saturating_sub(header_len);
     let clamped = declared.min(available);

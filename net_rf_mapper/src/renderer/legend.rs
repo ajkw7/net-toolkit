@@ -8,9 +8,8 @@ const BAR_WIDTH: f32 = 18.0;
 const BAR_HEIGHT: f32 = 140.0;
 const STEPS: usize = 64;
 
-/// The same mapping `shaders/voxel.wgsl`'s `fs_main` applies to a voxel's
-/// normalized strength, so the legend's gradient always matches what's
-/// actually rendered.
+/// The same mapping `shaders/voxel.wgsl`'s `fs_main` applies, so the
+/// legend's gradient always matches what's actually rendered.
 fn strength_color(s: f32) -> egui::Color32 {
     let s = s.clamp(0.0, 1.0);
     egui::Color32::from_rgb(

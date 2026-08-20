@@ -7,8 +7,7 @@ use crate::{
     util::sanitize_for_terminal,
 };
 
-/// Parse a plaintext HTTP payload
-/// Returns true if the payload appears to be valid HTTP
+/// Parses a plaintext HTTP payload; returns true if it appears to be HTTP.
 pub fn handle_http(
     src: IpAddr,
     dst: IpAddr,

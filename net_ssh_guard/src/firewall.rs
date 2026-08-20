@@ -64,10 +64,10 @@ impl Nft {
     }
 }
 
-/// Wraps `cidr` in nft's set-element braces, rejecting anything that isn't
-/// plain CIDR syntax first — every current caller only ever passes
-/// `IpNetwork::to_string()`, but this keeps a future caller from being
-/// able to splice extra elements/syntax into the live set.
+/// Wraps `cidr` in nft's set-element braces, first rejecting anything
+/// that isn't plain CIDR syntax — every caller today only ever passes
+/// `IpNetwork::to_string()`, but this stops a future caller from
+/// splicing extra elements/syntax into the live set.
 fn element(cidr: &str) -> Result<String> {
     if !cidr
         .chars()
@@ -78,10 +78,9 @@ fn element(cidr: &str) -> Result<String> {
     Ok(format!("{{ {cidr} }}"))
 }
 
-/// Runs `cmd`, killing it and returning an error if it hasn't exited
-/// within `timeout` — `Command::status()` blocks forever, and `nft` can
-/// stall on netlink lock contention, so without this a stuck `nft` call
-/// hangs the ban/sweep loop with no way for an operator to notice.
+/// Runs `cmd`, killing it and erroring out if it hasn't exited within
+/// `timeout` — `nft` can stall on netlink lock contention, and without
+/// this a stuck call would hang the ban/sweep loop indefinitely.
 fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<std::process::ExitStatus> {
     let mut child = cmd.spawn().context("spawning nft")?;
     let deadline = Instant::now() + timeout;

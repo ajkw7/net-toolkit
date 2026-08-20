@@ -9,8 +9,8 @@ use net_rf_mapper::{
 };
 
 /// How often to re-poll the sensor once the renderer is running. Only
-/// matters once [`NullSensor`] below is swapped for a real driver —
-/// against `NullSensor` itself, every poll is a harmless no-op.
+/// matters once [`NullSensor`] is swapped for a real driver — against
+/// `NullSensor` itself, every poll is a harmless no-op.
 const SENSOR_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Demo viewer for `net_rf_mapper`. Shows a live sensor reading if one's
@@ -27,10 +27,9 @@ struct Args {
 
     /// Treat this CSV file as a live sensor: an external scanning
     /// process is expected to append/rewrite rows to it, and this
-    /// viewer re-reads it every `SENSOR_POLL_INTERVAL` for an updating
-    /// view — see `net_rf_mapper::FileTailSensor`. Without this flag,
-    /// there's no real driver wired in, so the viewer falls back to
-    /// `--samples` (a one-shot snapshot) or synthetic demo data.
+    /// viewer re-reads it every `SENSOR_POLL_INTERVAL` — see
+    /// `net_rf_mapper::FileTailSensor`. Without this flag, the viewer
+    /// falls back to `--samples` or synthetic demo data.
     #[arg(long, value_name = "FILE")]
     sensor_file: Option<PathBuf>,
 }
@@ -65,8 +64,8 @@ fn main() -> anyhow::Result<()> {
 }
 
 /// Chooses what data to show first: a live sensor reading, else recorded
-/// samples at `data/samples.csv`, else a synthetic demo sphere. Returns
-/// the map alongside a window title that keeps demo mode visibly obvious.
+/// samples, else a synthetic demo sphere. Returns the map alongside a
+/// window title that keeps demo mode visibly obvious.
 fn load_map(sensor: &mut dyn Sensor, samples_path: &Path) -> anyhow::Result<(VoxelMap, String)> {
     match sensor.scan() {
         Ok(map) => {
@@ -79,8 +78,8 @@ fn load_map(sensor: &mut dyn Sensor, samples_path: &Path) -> anyhow::Result<(Vox
 
     if file_is_non_empty(samples_path) {
         println!("loading recorded samples: {}", samples_path.display());
-        // `--samples` is expected to follow save_to_csv's own convention
-        // of always writing a header, so it's known present, not guessed.
+        // `--samples` follows save_to_csv's convention of always writing
+        // a header, so it's known present, not guessed.
         let map = VoxelMap::load_from_csv_with_header(samples_path, CsvHeader::Present)?;
         return Ok((map, "Net RF Mapper — Recorded Data".to_owned()));
     }
@@ -106,8 +105,7 @@ fn print_demo_banner() {
 }
 
 /// A sphere of synthetic readings falling off with distance from the
-/// origin, used only when there's no sensor and no recorded data
-/// available.
+/// origin, used when there's no sensor and no recorded data.
 fn synthetic_demo_map() -> VoxelMap {
     let mut map = VoxelMap::new();
 

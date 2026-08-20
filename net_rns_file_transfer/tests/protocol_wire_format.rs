@@ -1,9 +1,9 @@
 //! Guards the line-delimited JSON contract against `rns_bridge/bridge.py`
-//! drifting out of sync with `protocol.rs` on either side. Fixtures here
-//! are copied from the exact shapes `bridge.py`'s `_respond`/`_event`
-//! helpers emit (see bridge.py's `_respond`/`_event`), not reconstructed
-//! from `protocol.rs` itself — a round trip through `Inbound`'s own
-//! `Serialize` impl (which it doesn't have) couldn't catch a mismatch.
+//! drifting out of sync with `protocol.rs`. Fixtures are copied from the
+//! exact shapes `bridge.py`'s `_respond`/`_event` helpers emit, not
+//! reconstructed from `protocol.rs` itself — a round trip through
+//! `Inbound`'s own `Serialize` impl (which it doesn't have) couldn't
+//! catch a mismatch.
 
 use net_file_transfer::Event;
 use net_file_transfer::protocol::{Inbound, Request, cmd};
@@ -44,11 +44,11 @@ fn a_failed_response_carries_the_error_string_and_no_result() {
     assert_eq!(error.as_deref(), Some("boom"));
 }
 
-/// `bridge.py` sends `id: null` for exactly one case: a request line it
-/// couldn't parse enough to even read an id from. `Inbound::Response.id`
-/// must stay `Option<u64>`, not `u64`, or this line fails to deserialize
-/// entirely and the reader thread logs it as unparseable instead of
-/// surfacing the bridge's own error message.
+/// `bridge.py` sends `id: null` when a request line couldn't be parsed
+/// enough to read an id from. `Inbound::Response.id` must stay
+/// `Option<u64>`, not `u64`, or this line fails to deserialize and the
+/// reader thread logs it as unparseable instead of surfacing the
+/// bridge's own error message.
 #[test]
 fn a_response_to_an_unparseable_request_has_a_null_id() {
     let line = json!({

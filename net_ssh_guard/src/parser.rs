@@ -11,24 +11,19 @@ pub struct FailedLogin {
 }
 
 fn login_regex() -> Option<&'static Regex> {
-    // The username portion (logged verbatim from client input for
-    // "invalid user" attempts) is attacker-controlled and can itself
-    // contain the substring " from <ip>". Matching it lazily would let
-    // a crafted username like "x from 1.2.3.4" hijack the capture and
-    // misattribute the attempt to a forged IP instead of the real
-    // source. A greedy `.*` plus anchoring on the literal " port <n>
-    // ssh2" suffix that sshd always appends forces the match to the
-    // rightmost, real "from <ip>" — the one immediately preceding that
-    // fixed suffix — regardless of what the username contains.
+    // The username (logged verbatim for "invalid user" attempts) is
+    // attacker-controlled and can itself contain " from <ip>" — e.g.
+    // "x from 1.2.3.4" would hijack a lazy match and misattribute the
+    // attempt to a forged IP. The greedy `.*` anchored on sshd's fixed
+    // " port <n> ssh2" suffix forces the match to the rightmost, real
+    // "from <ip>" regardless of username content.
     match LOGIN_RE.get_or_init(|| {
         Regex::new(r"Failed password(?: for .*)? from ([0-9a-fA-F:.]+) port \d+ ssh2")
     }) {
         Ok(regex) => {
-            // Checks the anti-spoofing invariant the comment above
-            // describes: the pattern must still end in the fixed,
-            // attacker-uncontrollable anchor (rather than, say, someone
-            // editing this regex later and dropping the suffix), or a
-            // crafted username could hijack the IP capture again.
+            // Guards the anti-spoofing invariant above: the pattern must
+            // stay anchored on the fixed suffix, or a future edit could
+            // reopen the username-spoofing hole.
             debug_assert!(
                 regex.as_str().ends_with(r"port \d+ ssh2"),
                 "login regex must stay anchored on the literal port/ssh2 suffix"

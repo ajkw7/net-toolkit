@@ -46,12 +46,11 @@ mod linux {
             .expect("failed to build ssh_monitor skeleton");
     }
 
-    /// Debian/Ubuntu-style multiarch header directory for the build host's
-    /// architecture, if it exists. A hardcoded `x86_64-linux-gnu` path only
-    /// helped x86_64 hosts and silently pointed at the wrong (nonexistent)
-    /// directory on aarch64/arm; existence-checking here means an unknown
-    /// or non-multiarch host (Fedora, Arch, ...) just omits the flag
-    /// instead of passing a guaranteed-wrong one.
+    /// Debian/Ubuntu-style multiarch header dir for the build host's arch,
+    /// if it exists. A hardcoded `x86_64-linux-gnu` path silently pointed
+    /// at a nonexistent dir on aarch64/arm; checking existence means an
+    /// unknown/non-multiarch host just omits the flag instead of passing
+    /// a guaranteed-wrong one.
     fn multiarch_include_dir() -> Option<String> {
         let arch = env::var("CARGO_CFG_TARGET_ARCH").ok()?;
         let triple = match arch.as_str() {
@@ -67,8 +66,8 @@ mod linux {
 }
 
 // Build scripts compile for the host, not the target — so on a non-Linux
-// host, `libbpf_cargo` (a Linux-only build-dependency) must not be
-// referenced by this module at all, not just unreachable at runtime.
+// host, `libbpf_cargo` (Linux-only) must not be referenced here at all,
+// not just unreachable at runtime.
 #[cfg(not(target_os = "linux"))]
 mod linux {
     pub fn build() {

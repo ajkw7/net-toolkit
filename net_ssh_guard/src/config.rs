@@ -103,7 +103,6 @@ pub struct Config {
     #[serde(default = "default_subnet_mask_v6")]
     pub subnet_mask_v6: u8,
 
-    // Flat nft values used by guard.rs
     /// Effective nftables family, merged from `[nft].family`.
     #[serde(default)]
     pub nft_family: String,
@@ -116,21 +115,16 @@ pub struct Config {
     #[serde(default)]
     pub nft_set: String,
 
-    // How long a ban lasts before guard.rs automatically lifts it, in
-    // seconds. Parsed from `ssh.timeout` (see `merge_nested`); `0`
-    // (the default) means bans never expire on their own, matching
-    // the tool's original behavior for anyone who hasn't set it.
-    /// How long a ban lasts before it's auto-lifted, in seconds; `0` means it never expires.
+    /// How long a ban lasts before it's auto-lifted, in seconds; parsed
+    /// from `ssh.timeout` via `merge_nested`. `0` means never, preserving
+    /// pre-`ssh.timeout` behavior.
     #[serde(default)]
     pub ban_seconds: u64,
 
-    // Hosts/networks that are never banned, regardless of how many
-    // failed attempts they rack up — e.g. an admin's own static IP, a
-    // monitoring probe, or a jump box that legitimately retries logins.
-    // CIDR strings (a bare IP is parsed as a /32 or /128). Validated
-    // (and parsed into `IpNetwork`) once at load time in
-    // `parsed_allowlist`, rather than re-parsed on every ban decision.
-    /// Hosts/networks that are never banned (CIDR strings, or a bare IP for a single host).
+    /// Hosts/networks that are never banned — CIDR, or a bare IP for a
+    /// single host (e.g. an admin IP or monitoring probe). Parsed into
+    /// `IpNetwork` once at load time by `parsed_allowlist`, not re-parsed
+    /// per ban decision.
     #[serde(default)]
     pub allowlist: Vec<String>,
 
@@ -147,16 +141,14 @@ pub struct Config {
     pub xdp: XdpConfig,
 }
 
-/// Must match `MAX_MONITORED_PORTS` in `bpf.rs`/`ssh_monitor.bpf.c`; kept
-/// as a separate constant here since this file has to stay buildable on
-/// every platform, including ones where `bpf.rs`'s Linux-only module
-/// (which owns the real constant) isn't compiled at all.
+/// Mirrors `MAX_MONITORED_PORTS` in `bpf.rs`/`ssh_monitor.bpf.c`; kept
+/// separate because this file must build even where `bpf.rs`'s Linux-only
+/// module (which owns the real constant) isn't compiled.
 const MAX_XDP_PORTS: usize = 16;
 
-// Enforces the doc comment above at compile time (on Linux, the only
-// platform where `bpf::MAX_MONITORED_PORTS` — the constant this must
-// track — actually exists): a future edit to one constant without the
-// other now fails the build instead of silently letting `xdp.ports`
+// Enforces the doc comment above at compile time, on Linux (the only
+// platform where `bpf::MAX_MONITORED_PORTS` exists): editing one constant
+// without the other now fails the build instead of letting `xdp.ports`
 // validate against a limit `encode_guard_config` won't actually honor.
 #[cfg(target_os = "linux")]
 const _: () = assert!(
@@ -176,14 +168,12 @@ fn default_subnet_mask() -> u8 {
     24
 }
 
-/// Fallback used by `merge_nested` when neither the top-level nor the
-/// nested `ssh.threshold` set anything (both are `0`, serde's default
-/// for a missing `usize`). Kept as a named constant, rather than
-/// relying on `Config::default()` (which `Config::load` never calls —
-/// `toml::from_str` fills gaps via each field's own `#[serde(default)]`
-/// instead), so a config file that omits `threshold` entirely doesn't
-/// silently end up with a `0` that makes every single failed login an
-/// instant ban.
+/// Fallback for `merge_nested` when neither top-level nor nested
+/// `ssh.threshold` is set (both `0`, serde's default). A named constant
+/// rather than `Config::default()` (never called by `Config::load`,
+/// which fills gaps via each field's own `#[serde(default)]`) — a config
+/// omitting `threshold` must not silently land on `0`, which would
+/// instant-ban every failed login.
 fn default_threshold() -> usize {
     5
 }
@@ -193,10 +183,9 @@ fn default_window_seconds() -> u64 {
 }
 
 fn default_subnet_mask_v6() -> u8 {
-    // /48 is the typical single-customer allocation size for IPv6 (RFC
-    // 6177), the rough IPv6 analog of "one attacking host's /24" for
-    // IPv4 above — narrow enough to contain collateral damage to
-    // roughly one subscriber's worth of address space.
+    // /48 is the typical single-customer IPv6 allocation (RFC 6177) —
+    // the IPv6 analog of "one attacking host's /24" above, narrow enough
+    // to contain collateral damage to roughly one subscriber.
     48
 }
 
@@ -261,12 +250,10 @@ fn parse_duration_seconds(text: &str) -> Option<u64> {
 }
 
 impl Config {
-    /// Loads and validates a config file. Fails fast (before the
-    /// watcher/nft/eBPF setup in `guard::run` ever starts) on anything
-    /// that would otherwise surface as a much more confusing runtime
-    /// error later — e.g. an unparseable `allowlist` entry that would
-    /// silently never match anything, or a subnet mask wider than the
-    /// address family allows.
+    /// Loads and validates a config file, failing fast — before
+    /// `guard::run`'s watcher/nft/eBPF setup starts — on anything that
+    /// would otherwise surface as a confusing runtime error later (e.g.
+    /// an unparseable `allowlist` entry, or an out-of-range subnet mask).
     pub fn load(path: &str) -> Result<Self> {
         let data =
             fs::read_to_string(path).with_context(|| format!("reading config file {path}"))?;
@@ -285,10 +272,9 @@ impl Config {
             anyhow::bail!("`log_file` must be set");
         }
 
-        // Floors, not just address-family ceilings: an unintended mask of 0
-        // (e.g. a typo, or a field left at serde's zero default) would ban
-        // 0.0.0.0/0 or ::/0 on the very first offender — a mass lockout of
-        // every legitimate user, not just the attacker.
+        // Floors, not just ceilings: an unintended mask of 0 (a typo, or
+        // serde's zero default) would ban 0.0.0.0/0 or ::/0 on the first
+        // offender — a mass lockout, not just an attacker block.
         const MIN_IPV4_MASK: u8 = 8;
         const MIN_IPV6_MASK: u8 = 32;
 
@@ -333,12 +319,12 @@ impl Config {
             );
         }
 
-        // Parsing errors surface here, at load time, rather than the
-        // first time a matching ban decision silently no-ops later.
+        // Surface parse errors at load time, not on the first ban
+        // decision that would otherwise silently no-op.
         self.parsed_allowlist()?;
 
-        // An unparseable (as opposed to unset) timeout must not silently
-        // fall back to "bans never expire" — the more dangerous default.
+        // Unparseable (vs. unset) must not silently fall back to "never
+        // expires" — the more dangerous default.
         if !self.ssh.timeout.trim().is_empty()
             && parse_duration_seconds(&self.ssh.timeout).is_none()
         {
@@ -351,11 +337,10 @@ impl Config {
         Ok(())
     }
 
-    /// Parses `allowlist` into `IpNetwork`s once. Called from
-    /// `validate` (so a bad entry fails at startup) and again by
-    /// `guard::run` to get the actual list to check bans against —
-    /// cheap to redo since it only runs once per process, not per
-    /// packet/ban decision.
+    /// Parses `allowlist` into `IpNetwork`s. Called from `validate` (so a
+    /// bad entry fails at startup) and again by `guard::run` for the
+    /// actual check list — cheap to redo since it's once per process, not
+    /// per ban decision.
     pub fn parsed_allowlist(&self) -> Result<Vec<IpNetwork>> {
         self.allowlist
             .iter()
@@ -399,12 +384,9 @@ impl Config {
             self.ban_seconds = seconds;
         }
 
-        // The whole point of the two fallback chains above: a config that
-        // omits threshold/window entirely must land on `default_threshold`/
-        // `default_window_seconds`, never leave serde's zero default in
-        // place (see `default_threshold`'s doc comment for why a 0
-        // threshold — instant-ban on the very first failed login — would
-        // be dangerous rather than merely wrong).
+        // The point of the fallback chains above: omitting threshold/window
+        // must land on the defaults, never serde's zero (see
+        // `default_threshold`'s doc for why 0 is dangerous, not just wrong).
         debug_assert_ne!(
             self.threshold, 0,
             "merge_nested must not leave threshold at 0"
@@ -440,10 +422,9 @@ mod tests {
 
     #[test]
     fn merge_nested_falls_back_to_sane_defaults_instead_of_zero() {
-        // Regression test: a config that specifies neither top-level
-        // nor `ssh.*` threshold/window used to leave both at serde's
-        // `0` default, which turns every single failed login into an
-        // instant ban (see default_threshold's doc comment).
+        // Regression: omitting both top-level and `ssh.*` threshold/window
+        // used to leave both at 0, instant-banning every failed login
+        // (see default_threshold's doc comment).
         let mut config = Config {
             threshold: 0,
             window_seconds: 0,

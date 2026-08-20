@@ -15,10 +15,10 @@ type PendingMap = Arc<Mutex<HashMap<u64, Sender<std::result::Result<Value, Strin
 /// Owns the `rns_bridge` Python subprocess and the request/response
 /// correlation built on top of its stdin/stdout.
 ///
-/// `call` takes `&self`, not `&mut self`: responses are routed back by
-/// id regardless of arrival order, so unrelated calls never wait on each
-/// other — only `stdin`/`next_id`, the state a concurrent `call` actually
-/// touches, need synchronizing.
+/// `call` takes `&self`: responses route back by id regardless of
+/// arrival order, so unrelated calls never wait on each other — only
+/// `stdin`/`next_id`, the state a concurrent `call` actually touches,
+/// need synchronizing.
 pub struct BridgeClient {
     child: Arc<Mutex<Child>>,
     stdin: Mutex<ChildStdin>,
@@ -30,14 +30,13 @@ pub struct BridgeClient {
 
 impl BridgeClient {
     /// Spawns `python3 -m rns_bridge.bridge` with cwd set to `net/`
-    /// (the parent of both `rns_bridge/` and `net_rns_file_transfer/`) so the
+    /// (parent of `rns_bridge/` and `net_rns_file_transfer/`) so the
     /// module import resolves.
     pub fn spawn(net_dir: &std::path::Path) -> Result<Self> {
         let mut child = spawn_python(net_dir).map_err(FtError::Io)?;
 
-        // `Child::drop` doesn't kill the process, only closes our pipe
-        // handles — an early return here must kill it explicitly or it's
-        // orphaned.
+        // `Child::drop` only closes our pipe handles, it doesn't kill the
+        // process — an early return here must kill it explicitly or it leaks.
         let stdin = match child.stdin.take() {
             Some(stdin) => stdin,
             None => {
@@ -75,10 +74,23 @@ impl BridgeClient {
     }
 
     /// Sends a request and blocks until its response arrives or `timeout`
-    /// elapses. Safe to call concurrently from multiple threads against
-    /// the same `BridgeClient` — each call only ever waits on its own
-    /// response, never on another in-flight call's.
+    /// elapses. Safe to call concurrently from multiple threads against the
+    /// same `BridgeClient` — see the struct docs for why. Ties up the
+    /// calling thread for the whole round trip; a caller juggling several
+    /// requests at once from one thread wants [`BridgeClient::call_async`]
+    /// instead.
     pub fn call(&self, cmd: &'static str, params: Value, timeout: Duration) -> Result<Value> {
+        self.call_async(cmd, params)?.wait(timeout)
+    }
+
+    /// Sends a request without blocking for its response — pairs with
+    /// [`PendingCall::wait`]/[`PendingCall::try_wait`]. [`BridgeClient::call`]
+    /// is `call_async(..).wait(timeout)` for the common case; use this
+    /// split form to have several requests in flight without dedicating
+    /// one thread to each (e.g. polling `try_wait` on each of them from a
+    /// single event loop, rather than blocking a thread per concurrent
+    /// transfer).
+    pub fn call_async(&self, cmd: &'static str, params: Value) -> Result<PendingCall> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
 
         let (tx, rx) = channel();
@@ -87,8 +99,8 @@ impl BridgeClient {
             .map_err(|err| FtError::Protocol(format!("bridge pending map poisoned: {err}")))?
             .insert(id, tx);
 
-        // A write failure must still remove the `pending` entry, or it
-        // leaks (nothing else will ever call recv() on its Receiver).
+        // A write failure must still remove the `pending` entry, or it leaks:
+        // nothing else will ever call recv() on its Receiver.
         if let Err(err) = self.write_request(&Request { id, cmd, params }) {
             if let Ok(mut pending) = self.pending.lock() {
                 pending.remove(&id);
@@ -96,17 +108,12 @@ impl BridgeClient {
             return Err(err);
         }
 
-        match rx.recv_timeout(timeout) {
-            Ok(Ok(result)) => Ok(result),
-            Ok(Err(msg)) => Err(FtError::Protocol(format!("bridge error for {cmd}: {msg}"))),
-            Err(_) => {
-                let mut pending = self.pending.lock().map_err(|err| {
-                    FtError::Protocol(format!("bridge pending map poisoned: {err}"))
-                })?;
-                pending.remove(&id);
-                Err(FtError::Timeout(cmd))
-            }
-        }
+        Ok(PendingCall {
+            id,
+            cmd,
+            rx,
+            pending: self.pending.clone(),
+        })
     }
 
     fn write_request(&self, req: &Request) -> Result<()> {
@@ -127,6 +134,74 @@ impl BridgeClient {
             let _ = child.kill();
             let _ = child.wait();
         }
+        fail_all_pending(&self.pending, "bridge process was shut down");
+    }
+}
+
+/// A request already sent to the bridge, not yet waited on —
+/// [`BridgeClient::call_async`]'s result. Dropping one without calling
+/// [`PendingCall::wait`]/[`PendingCall::try_wait`] leaves its entry in
+/// `BridgeClient`'s pending map until the response eventually arrives
+/// (harmless — [`BridgeClient::call_async`]'s `PendingMap` insert is the
+/// only thing keeping it alive, and the response is then just dropped on
+/// the floor) or the bridge shuts down (`fail_all_pending` drains it).
+pub struct PendingCall {
+    id: u64,
+    cmd: &'static str,
+    rx: Receiver<std::result::Result<Value, String>>,
+    pending: PendingMap,
+}
+
+impl PendingCall {
+    /// Blocks until the response arrives or `timeout` elapses — same
+    /// semantics as [`BridgeClient::call`]'s all-in-one blocking wait.
+    pub fn wait(self, timeout: Duration) -> Result<Value> {
+        match self.rx.recv_timeout(timeout) {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(msg)) => Err(FtError::Protocol(format!(
+                "bridge error for {}: {msg}",
+                self.cmd
+            ))),
+            Err(_) => {
+                if let Ok(mut pending) = self.pending.lock() {
+                    pending.remove(&self.id);
+                }
+                Err(FtError::Timeout(self.cmd))
+            }
+        }
+    }
+
+    /// Non-blocking: `Ok(None)` if the response hasn't arrived yet, so a
+    /// caller can poll several `PendingCall`s from one thread instead of
+    /// dedicating a thread to each one's [`PendingCall::wait`].
+    pub fn try_wait(&self) -> Result<Option<Value>> {
+        match self.rx.try_recv() {
+            Ok(Ok(result)) => Ok(Some(result)),
+            Ok(Err(msg)) => Err(FtError::Protocol(format!(
+                "bridge error for {}: {msg}",
+                self.cmd
+            ))),
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(FtError::Protocol(format!(
+                "bridge dropped the pending response channel for {}",
+                self.cmd
+            ))),
+        }
+    }
+}
+
+/// Sends `message` as an error to every request still waiting on a
+/// response, and forgets it. Without this, a thread blocked in `call`'s
+/// `recv_timeout` at the moment the bridge is killed or crashes has no
+/// way to learn the transport is already gone, and simply waits out the
+/// rest of its timeout (10-20s) before erroring, even though the outcome
+/// was already decided.
+fn fail_all_pending(pending: &PendingMap, message: &str) {
+    let Ok(mut pending) = pending.lock() else {
+        return;
+    };
+    for (_, tx) in pending.drain() {
+        let _ = tx.send(Err(message.to_string()));
     }
 }
 
@@ -174,44 +249,12 @@ fn spawn_reader_thread(
             if line.trim().is_empty() {
                 continue;
             }
-            match serde_json::from_str::<Inbound>(&line) {
-                Ok(Inbound::Response {
-                    id,
-                    ok,
-                    result,
-                    error,
-                }) => {
-                    let Some(id) = id else {
-                        if !ok {
-                            log::warn!(
-                                "bridge rejected an unparseable request: {}",
-                                error.unwrap_or_default()
-                            );
-                        }
-                        continue;
-                    };
-                    let mut pending = match pending.lock() {
-                        Ok(pending) => pending,
-                        Err(err) => {
-                            log::warn!("bridge pending map was poisoned: {err}");
-                            return;
-                        }
-                    };
-                    if let Some(tx) = pending.remove(&id) {
-                        let _ = tx.send(if ok {
-                            Ok(result)
-                        } else {
-                            Err(error.unwrap_or_default())
-                        });
-                    }
-                }
-                Ok(Inbound::Event(ev)) => {
-                    let _ = events.send(ev);
-                }
-                Err(e) => log::warn!("bridge: unparseable line ({e}): {line}"),
+            if !handle_bridge_line(&line, &pending, &events) {
+                return; // pending map poisoned; no point continuing
             }
         }
         log::warn!("bridge stdout closed; process likely exited");
+        fail_all_pending(&pending, "bridge process exited unexpectedly");
         // Reap now rather than leaving a zombie until `BridgeClient` is
         // eventually dropped — non-blocking, since the process may not
         // have fully exited the instant stdout closed.
@@ -219,4 +262,145 @@ fn spawn_reader_thread(
             let _ = child.try_wait();
         }
     });
+}
+
+/// Parses and dispatches one line of the bridge's stdout. Returns `false`
+/// if the pending-request map was poisoned, telling the caller to stop
+/// reading rather than process further lines against a dead map.
+fn handle_bridge_line(line: &str, pending: &PendingMap, events: &Sender<Event>) -> bool {
+    match serde_json::from_str::<Inbound>(line) {
+        Ok(Inbound::Response {
+            id,
+            ok,
+            result,
+            error,
+        }) => {
+            let Some(id) = id else {
+                if !ok {
+                    log::warn!(
+                        "bridge rejected an unparseable request: {}",
+                        error.unwrap_or_default()
+                    );
+                }
+                return true;
+            };
+            let mut pending = match pending.lock() {
+                Ok(pending) => pending,
+                Err(err) => {
+                    log::warn!("bridge pending map was poisoned: {err}");
+                    return false;
+                }
+            };
+            if let Some(tx) = pending.remove(&id) {
+                let _ = tx.send(if ok {
+                    Ok(result)
+                } else {
+                    Err(error.unwrap_or_default())
+                });
+            }
+        }
+        Ok(Inbound::Event(ev)) => {
+            let _ = events.send(ev);
+        }
+        Err(e) => log::warn!("bridge: unparseable line ({e}): {line}"),
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fail_all_pending_notifies_every_waiter_and_empties_the_map() {
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let (tx1, rx1) = channel();
+        let (tx2, rx2) = channel();
+        pending.lock().unwrap().insert(1, tx1);
+        pending.lock().unwrap().insert(2, tx2);
+
+        fail_all_pending(&pending, "bridge process exited unexpectedly");
+
+        assert_eq!(
+            rx1.recv().unwrap(),
+            Err("bridge process exited unexpectedly".to_string())
+        );
+        assert_eq!(
+            rx2.recv().unwrap(),
+            Err("bridge process exited unexpectedly".to_string())
+        );
+        assert!(
+            pending.lock().unwrap().is_empty(),
+            "a notified request must not still be tracked as pending"
+        );
+    }
+
+    #[test]
+    fn fail_all_pending_on_an_empty_map_is_a_no_op() {
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        fail_all_pending(&pending, "unused");
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    fn pending_call_with(id: u64) -> (PendingCall, Sender<std::result::Result<Value, String>>) {
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = channel();
+        pending.lock().unwrap().insert(id, tx.clone());
+        (
+            PendingCall {
+                id,
+                cmd: "test.cmd",
+                rx,
+                pending,
+            },
+            tx,
+        )
+    }
+
+    #[test]
+    fn try_wait_returns_none_until_the_response_arrives() {
+        let (call, tx) = pending_call_with(1);
+
+        assert_eq!(call.try_wait().unwrap(), None);
+
+        tx.send(Ok(serde_json::json!({"ok": true}))).unwrap();
+        assert_eq!(
+            call.try_wait().unwrap(),
+            Some(serde_json::json!({"ok": true}))
+        );
+    }
+
+    #[test]
+    fn try_wait_surfaces_a_bridge_error() {
+        let (call, tx) = pending_call_with(1);
+        tx.send(Err("boom".to_string())).unwrap();
+
+        let err = call.try_wait().unwrap_err();
+        assert!(matches!(err, FtError::Protocol(msg) if msg.contains("boom")));
+    }
+
+    #[test]
+    fn wait_times_out_and_removes_itself_from_the_pending_map() {
+        let (call, _tx) = pending_call_with(1);
+        let pending = call.pending.clone();
+
+        let err = call.wait(Duration::from_millis(10));
+
+        assert!(matches!(err, Err(FtError::Timeout("test.cmd"))));
+        assert!(
+            !pending.lock().unwrap().contains_key(&1),
+            "a timed-out call must not linger in the pending map"
+        );
+    }
+
+    #[test]
+    fn wait_returns_the_response_once_sent() {
+        let (call, tx) = pending_call_with(1);
+        tx.send(Ok(serde_json::json!(42))).unwrap();
+
+        assert_eq!(
+            call.wait(Duration::from_secs(1)).unwrap(),
+            serde_json::json!(42)
+        );
+    }
 }

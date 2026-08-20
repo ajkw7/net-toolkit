@@ -1,24 +1,25 @@
 """Wires `RNS.Link`'s resource callbacks to `Bridge`'s handlers.
 `RNS.Resource` (RNS's built-in mechanism for sending a payload over a
-`Link` with automatic segmentation, progress tracking, and integrity
+Link, with automatic segmentation, progress tracking, and integrity
 verification) still does the actual per-transfer work — this module
-just registers the callback quartet a `Link` needs to receive one, and
+just registers the callback quartet a Link needs to receive one, and
 insulates RNS's own callback thread from an unhandled exception in any
 of them. See `chunked_transfer.py` for what's built on top: splitting
-one logical file into several `RNS.Resource`s so a bridge-process crash
-mid-transfer only costs whichever one was in flight, not the whole file.
+one logical file into several Resources so a bridge-process crash
+mid-transfer costs only the one slice in flight, not the whole file.
 """
 
 import RNS
 
 
 def listen_for_incoming(link, on_advertised, on_started, on_progress, on_concluded):
-    """Registers callbacks on `link` so any Resource the peer sends over it
-    is surfaced to us. `on_advertised(advertisement)` is the accept/reject
-    gate, called synchronously with an `RNS.ResourceAdvertisement` (no
-    application metadata yet — RNS hasn't constructed a `Resource` at
-    this point). `on_started(resource)` fires once an accepted resource
-    starts transferring, the first point the real object exists.
+    """Registers callbacks on `link` so any Resource the peer sends over
+    it is surfaced to us. `on_advertised(advertisement)` is the
+    accept/reject gate, called synchronously with an
+    `RNS.ResourceAdvertisement` — no application metadata yet (e.g. no
+    file name), since RNS hasn't constructed a `Resource` at this point.
+    `on_started(resource)` fires once an accepted resource starts
+    transferring, the first point the real object exists.
     """
 
     def _advertised(advertisement):
@@ -43,10 +44,9 @@ def listen_for_incoming(link, on_advertised, on_started, on_progress, on_conclud
 
 
 def _handle_concluded(resource, on_progress, on_concluded):
-    # `on_progress` and `on_concluded` must not share a try/except: if
-    # `on_progress` raised, an exception there would skip `on_concluded`
-    # entirely, leaving the transfer's bookkeeping (and the Rust side
-    # waiting on a terminal event) stuck forever.
+    # Must not share a try/except: if on_progress raised, on_concluded
+    # would never run, leaving the transfer's bookkeeping (and the Rust
+    # side awaiting a terminal event) stuck forever.
     try:
         progress = 1.0 if resource.status == RNS.Resource.COMPLETE else resource.get_progress()
         on_progress(resource, progress)

@@ -1,25 +1,23 @@
 //! Multicast UDP socket setup for mDNS: bind `5353` with `SO_REUSEADDR`
-//! set before binding (`std::net::UdpSocket` alone can't do this —
-//! there's no way to set a socket option before `bind` through its API
-//! — so this crate's one real dependency beyond `dns-parser` is
-//! `socket2`, purely for that pre-bind option), join the well-known
-//! multicast group(s), and provide send/recv against them.
+//! set before binding (`std::net::UdpSocket` can't do that — no way to
+//! set a socket option before `bind` through its API — so `socket2` is
+//! this crate's one real dependency beyond `dns-parser`, purely for that
+//! pre-bind option), join the well-known multicast group(s), and provide
+//! send/recv against them.
 //!
 //! `SO_REUSEADDR` matters because port 5353 is almost always already
-//! occupied on a real machine — Windows' own mDNS support, Bonjour,
-//! Avahi, browsers, and any other mDNS-aware process all bind it too.
-//! Without setting this first, `bind` would fail with "address already
-//! in use" on the overwhelmingly common case, not an edge case.
+//! occupied on a real machine — Windows' mDNS support, Bonjour, Avahi,
+//! browsers, and other mDNS-aware processes all bind it too. Without
+//! setting this first, `bind` would fail with "address already in use"
+//! on the common case, not an edge case.
 //!
 //! Dual-stack: [`MdnsSocket::bind`] always joins IPv4's `224.0.0.251`,
 //! and best-effort also joins IPv6's `ff02::fb` — best-effort because a
-//! host with IPv6 disabled or unconfigured is a normal, unremarkable
-//! case (unlike the IPv4 group, which this crate treats as a hard
-//! requirement), so that failure is logged and [`MdnsSocket`] silently
-//! carries on IPv4-only rather than failing every mDNS operation over
-//! it. [`MdnsSocket::send`]/[`MdnsSocket::recv`] hide the two-socket
-//! reality from callers: `send` writes to both groups when both are
-//! joined, and `recv` transparently polls both.
+//! host with IPv6 disabled is normal (unlike IPv4, a hard requirement
+//! here), so that failure is logged and [`MdnsSocket`] carries on
+//! IPv4-only. [`MdnsSocket::send`]/[`MdnsSocket::recv`] hide the
+//! two-socket reality: `send` writes to both groups when both are
+//! joined, `recv` transparently polls both.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 use std::time::{Duration, Instant};
@@ -37,11 +35,9 @@ pub const MULTICAST_ADDR_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 
 pub const PORT: u16 = 5353;
 
 /// How long one internal poll of a single address family blocks before
-/// [`MdnsSocket::recv`] (when dual-stack) switches to the other and
-/// tries again — bounds how stale the alternation can make either
-/// family's turn without needing a real multiplexer (`select`/`poll`)
-/// or a second thread for what's a low-traffic, latency-insensitive
-/// protocol.
+/// [`MdnsSocket::recv`] (dual-stack) switches to the other — bounds
+/// alternation staleness without needing a real multiplexer or second
+/// thread for this low-traffic, latency-insensitive protocol.
 const RECV_SLICE: Duration = Duration::from_millis(50);
 
 /// A UDP socket bound and joined for mDNS traffic: always IPv4, and
@@ -68,11 +64,10 @@ impl MdnsSocket {
         Ok(Self { v4, v6 })
     }
 
-    /// Sends `message` to the mDNS multicast group(s) — both IPv4 and
-    /// IPv6 when this socket joined both. A send failure on the IPv6
-    /// side is logged, not propagated: the IPv4 send already carries
-    /// the message to every IPv4-reachable listener, so one transport
-    /// having trouble shouldn't fail the whole call.
+    /// Sends `message` to the mDNS multicast group(s) — IPv4 and IPv6
+    /// when both joined. An IPv6 send failure is logged, not propagated:
+    /// IPv4 already reaches every IPv4 listener, so one transport's
+    /// trouble shouldn't fail the whole call.
     pub fn send(&self, message: &[u8]) -> Result<(), MdnsError> {
         let dest = SocketAddrV4::new(MULTICAST_ADDR, PORT);
         self.v4
@@ -89,12 +84,11 @@ impl MdnsSocket {
     }
 
     /// Sends `message` directly to `dest` instead of the multicast group —
-    /// for answering a query whose QU (unicast-response-requested) bit
-    /// asked for this (RFC 6762 §5.4), so only that one querier gets the
-    /// reply instead of the whole segment. `dest`'s address family picks
-    /// which underlying socket sends it; an IPv6 `dest` when this socket
-    /// never joined IPv6 is an internal-logic error, since `dest` only
-    /// ever comes from the peer address of a datagram this same socket
+    /// for a query whose QU (unicast-response-requested) bit asked for
+    /// this (RFC 6762 §5.4), so only that querier gets the reply. `dest`'s
+    /// address family picks which underlying socket sends it; an IPv6
+    /// `dest` when this socket never joined IPv6 is an internal-logic
+    /// error, since `dest` only ever comes from a datagram this socket
     /// already received.
     pub fn send_to(&self, message: &[u8], dest: SocketAddr) -> Result<(), MdnsError> {
         match dest {
@@ -186,8 +180,8 @@ fn bind_v4(interface: Ipv4Addr) -> Result<UdpSocket, MdnsError> {
     socket
         .join_multicast_v4(&MULTICAST_ADDR, &interface)
         .map_err(MdnsError::SocketSetup)?;
-    // So traffic this process sends also loops back to any other
-    // socket on this host that joined the group (e.g. in tests).
+    // So traffic this process sends also loops back to any other socket on this host that
+    // joined the group (e.g. in tests).
     socket
         .set_multicast_loop_v4(true)
         .map_err(MdnsError::SocketSetup)?;
@@ -199,22 +193,19 @@ fn bind_v4(interface: Ipv4Addr) -> Result<UdpSocket, MdnsError> {
     Ok(socket.into())
 }
 
-/// Mirrors [`bind_v4`] for IPv6. Interface selection has no
-/// [`bind_v4`]-style parameter — `join_multicast_v6`'s interface is an
-/// index, not an address, and every caller in this crate already only
-/// ever passes `Ipv4Addr::UNSPECIFIED` (let the OS pick) on the IPv4
-/// side, so index `0` (the OS's own "let it pick" value) is the direct
-/// IPv6 equivalent of what's actually used today, not a cut corner.
+/// Mirrors [`bind_v4`] for IPv6. No [`bind_v4`]-style interface
+/// parameter — `join_multicast_v6`'s interface is an index, not an
+/// address, and every caller here already passes
+/// `Ipv4Addr::UNSPECIFIED` (let the OS pick) on IPv4, so index `0` is
+/// the direct IPv6 equivalent, not a cut corner.
 fn bind_v6() -> Result<UdpSocket, MdnsError> {
     let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))
         .map_err(MdnsError::SocketSetup)?;
     socket
         .set_reuse_address(true)
         .map_err(MdnsError::SocketSetup)?;
-    // Platforms disagree on the default (Windows: on since Vista;
-    // Linux: off) — pin it explicitly so this socket only ever competes
-    // with other IPv6 sockets for the port, never with bind_v4's IPv4
-    // one bound to the same 5353.
+    // Platforms disagree on the default (Windows: on since Vista; Linux: off) — pin it so this
+    // socket only ever competes with other IPv6 sockets, never bind_v4's IPv4 one on the same 5353.
     socket.set_only_v6(true).map_err(MdnsError::SocketSetup)?;
 
     let bind_addr: SocketAddr = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, PORT, 0, 0).into();
@@ -228,8 +219,7 @@ fn bind_v6() -> Result<UdpSocket, MdnsError> {
     socket
         .set_multicast_loop_v6(true)
         .map_err(MdnsError::SocketSetup)?;
-    // RFC 6762 §11: always 255 (IPv6's hop limit is IPv4 TTL's
-    // equivalent); guards against off-link spoofing.
+    // RFC 6762 §11: always 255 (IPv6 hop limit is IPv4 TTL's equivalent); guards against spoofing.
     socket
         .set_multicast_hops_v6(255)
         .map_err(MdnsError::SocketSetup)?;

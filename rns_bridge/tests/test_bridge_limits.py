@@ -1,8 +1,7 @@
 """Tests for bridge.py's size cap, concurrent-link cap, fail-closed accept
 timeout, chunk-gate, and identity file permissions. No live Reticulum
-network needed: the methods under test don't touch `self` on these
-paths, so they're called unbound with `None` in place of a real
-`Bridge`."""
+network needed: the methods under test don't touch `self`, so they're
+called unbound with `None` in place of a real `Bridge`."""
 
 import hashlib
 import io

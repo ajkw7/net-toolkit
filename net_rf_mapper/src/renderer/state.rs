@@ -18,12 +18,11 @@ use super::{
 };
 
 /// Builds the instance buffer from `instances`, padding with one zeroed
-/// dummy instance when empty (an empty/just-loaded map, or a live sensor
-/// scan with zero readings) — a zero-length buffer is invalid on some wgpu
-/// backends. The dummy is never drawn: `instance_count` is set from the
-/// real (possibly zero) length, not the padded buffer size. `COPY_DST` lets
-/// [`State::update_voxels`] reuse this buffer via `write_buffer` instead of
-/// reallocating every update. Returns the buffer's capacity in elements.
+/// dummy instance when empty (a zero-length buffer is invalid on some
+/// wgpu backends). The dummy is never drawn: `instance_count` uses the
+/// real (possibly zero) length, not the padded buffer size. `COPY_DST`
+/// lets [`State::update_voxels`] reuse this buffer via `write_buffer`
+/// instead of reallocating every update. Returns capacity in elements.
 fn create_instance_buffer(device: &wgpu::Device, instances: &[Instance]) -> (wgpu::Buffer, usize) {
     let dummy = Instance {
         position: [0.0; 3],
@@ -44,18 +43,14 @@ fn create_instance_buffer(device: &wgpu::Device, instances: &[Instance]) -> (wgp
     (buffer, contents.len())
 }
 
-/// Picks a present mode by preference rather than trusting whatever
-/// order the driver happens to report `caps.present_modes` in — that
-/// order carries no guarantee about which mode is "best" and varies
-/// by GPU/OS/backend.
+/// Picks a present mode by preference rather than trusting the driver's
+/// `caps.present_modes` order, which carries no "best first" guarantee
+/// and varies by GPU/OS/backend.
 ///
-/// `Fifo` (standard vsync) is preferred: it's the only mode every
-/// wgpu backend is required to support, it caps GPU/CPU work to the
-/// display's refresh rate, and it has no tearing. For a scene that
-/// doesn't need uncapped framerate, that's the right default. If a
-/// future caller wants to opt into low-latency tearing (`Immediate`)
-/// or tear-free triple buffering (`Mailbox`), that should be an
-/// explicit choice, not a side effect of driver enumeration order.
+/// `Fifo` (standard vsync) is preferred: the only mode every wgpu
+/// backend must support, caps GPU/CPU work to refresh rate, no tearing.
+/// Opting into `Immediate`/`Mailbox` should be an explicit future
+/// choice, not a side effect of enumeration order.
 fn select_present_mode(supported: &[wgpu::PresentMode]) -> Option<wgpu::PresentMode> {
     const PREFERENCE: [wgpu::PresentMode; 4] = [
         wgpu::PresentMode::Fifo,
@@ -71,10 +66,9 @@ fn select_present_mode(supported: &[wgpu::PresentMode]) -> Option<wgpu::PresentM
 }
 
 /// Converts a setup step's failure into a [`RendererError`] variant,
-/// with its full `anyhow` context chain rendered into the message.
-/// `anyhow` is used here only as an internal formatting convenience —
-/// it never appears in the resulting error's type, so callers don't
-/// need it as a dependency to handle the result.
+/// rendering its full `anyhow` context chain into the message. `anyhow`
+/// is only an internal formatting convenience — it never appears in
+/// the resulting type, so callers don't need it as a dependency.
 fn gpu_step<T>(
     result: anyhow::Result<T>,
     variant: impl FnOnce(String) -> RendererError,
@@ -108,7 +102,7 @@ pub struct State {
     index_buffer: wgpu::Buffer,
 
     instance_buffer: wgpu::Buffer,
-    instance_capacity: usize, // instances instance_buffer has room for, in elements
+    instance_capacity: usize, // capacity of instance_buffer, in elements
 
     index_count: u32,
 
@@ -137,8 +131,7 @@ impl State {
 
     /// Initializes GPU resources. Returns an error rather than panicking
     /// on adapter/device acquisition failure, since "no compatible GPU"
-    /// is an expected, recoverable-by-the-caller condition, not a
-    /// violated internal invariant.
+    /// is expected and recoverable, not a violated invariant.
     #[allow(clippy::too_many_lines)]
     pub async fn with_config(
         window: Arc<Window>,
@@ -234,8 +227,8 @@ impl State {
 
         let aspect = AspectRatio::new(config.width as f32, config.height as f32);
 
-        // Frame the camera to the actual data on load rather than a
-        // fixed distance, so it fits whatever's loaded.
+        // Frame to the actual data on load, not a fixed distance, so
+        // it fits whatever's loaded.
         let camera = match map.bounding_box() {
             Some(bbox) => Camera::framing(aspect, bbox),
             None => Camera::new(aspect),
@@ -402,11 +395,11 @@ impl State {
     }
 
     /// Re-uploads the GPU instance buffer from an updated voxel map.
-    /// Call this whenever new samples arrive — the buffer built at
-    /// construction only ever reflects a single snapshot otherwise.
-    /// Reuses the existing buffer via `write_buffer` when it's already
-    /// big enough (the common case for repeated live-sensor polls),
-    /// only reallocating when the voxel count grows past capacity.
+    /// Call whenever new samples arrive — the buffer otherwise only
+    /// ever reflects the construction-time snapshot. Reuses the
+    /// existing buffer via `write_buffer` when already big enough (the
+    /// common case for live-sensor polls), reallocating only when the
+    /// voxel count grows past capacity.
     pub fn update_voxels(&mut self, map: &VoxelMap) {
         let instances = build_instances(map);
 
@@ -439,8 +432,7 @@ impl State {
     /// Feeds `event` to egui so it tracks window/input state (DPI,
     /// focus, modifiers) correctly, even though the current UI (the
     /// signal legend) has nothing interactive to click. Returns whether
-    /// egui claimed the event for itself, so callers can skip acting on
-    /// it further (e.g. a click egui already used for a widget).
+    /// egui claimed the event, so callers can skip acting on it further.
     pub fn handle_egui_event(&mut self, event: &WindowEvent) -> bool {
         self.egui_winit
             .on_window_event(&self.window, event)
@@ -473,8 +465,8 @@ impl State {
 
     /// Rebuilds the camera framed on `map`'s data, at the current
     /// viewport aspect ratio. Free-fly has no bounds on how far the
-    /// eye can wander, so this is the way back — same framing logic
-    /// used on initial load, just re-run on demand.
+    /// eye can wander, so this is the way back — the same framing
+    /// logic from initial load, re-run on demand.
     pub fn reset_camera(&mut self, map: &VoxelMap) {
         let aspect = self.camera.aspect();
 
@@ -485,9 +477,9 @@ impl State {
     }
 
     /// Renders a frame. Returns `Ok(())` on success or on a transient
-    /// surface condition (lost/outdated/timeout/occluded) — those request
-    /// another redraw themselves rather than leaving it to the caller, so
-    /// a dropped frame gets retried instead of silently vanishing.
+    /// surface condition (lost/outdated/timeout/occluded) — those
+    /// request their own redraw so a dropped frame is retried instead
+    /// of silently vanishing.
     pub fn render(&mut self) -> Result<(), RendererError> {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
@@ -516,9 +508,8 @@ impl State {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        // When MSAA is enabled, render into the offscreen multisampled
-        // target and resolve into the swap chain texture; otherwise
-        // render straight to the swap chain texture.
+        // With MSAA, render into the offscreen target and resolve into
+        // the swap chain texture; otherwise render straight to it.
         let (color_view, resolve_target) = match &self.msaa.view {
             Some(msaa_view) => (msaa_view, Some(&surface_view)),
             None => (&surface_view, None),
@@ -584,25 +575,22 @@ impl State {
 
         self.queue.submit(Some(encoder.finish()));
 
-        // `wgpu::SurfaceTexture` has no `present()` of its own in this
-        // wgpu version — presenting is `Queue::present`. Just dropping
-        // `frame` instead (as this used to) hits `SurfaceTexture`'s
-        // `Drop` impl, which discards the texture rather than
-        // presenting it whenever `presented` wasn't already set to
-        // `true` — so every frame was rendered and then thrown away
-        // instead of shown, and repeatedly acquiring-without-presenting
-        // can exhaust the swapchain's small image pool, after which
-        // `get_current_texture()` starts timing out (silently handled
-        // above) and rendering stalls entirely.
+        // Presenting is `Queue::present` in this wgpu version, not a
+        // method on `SurfaceTexture`. Just dropping `frame` (as this
+        // used to) hits `SurfaceTexture::drop`, which discards the
+        // texture instead of presenting it — every frame rendered then
+        // thrown away, and repeated acquire-without-present exhausts
+        // the swapchain's image pool, after which `get_current_texture`
+        // times out (handled above) and rendering stalls.
         self.queue.present(frame);
 
         Ok(())
     }
 
     /// Runs one egui frame (currently just the signal legend) and draws
-    /// it into `view` on top of whatever's already there — a separate
-    /// pass with `LoadOp::Load`, after the 3D scene, so the overlay is
-    /// always on top regardless of the voxels' depth.
+    /// it into `view` over whatever's already there — a separate pass
+    /// with `LoadOp::Load`, after the 3D scene, so the overlay stays on
+    /// top regardless of voxel depth.
     fn render_egui(&mut self, view: &wgpu::TextureView, encoder: &mut wgpu::CommandEncoder) {
         let raw_input = self.egui_winit.take_egui_input(&self.window);
         self.egui_ctx.begin_pass(raw_input);
@@ -663,9 +651,9 @@ impl State {
                 multiview_mask: None,
             });
 
-            // `Renderer::render` requires a `'static` pass; sound here since
-            // this whole pass is scoped to this function call and never
-            // outlives `encoder`.
+            // `Renderer::render` requires a `'static` pass; sound here
+            // since this pass is scoped to this call and never outlives
+            // `encoder`.
             let mut pass = pass.forget_lifetime();
             self.egui_renderer
                 .render(&mut pass, &paint_jobs, &screen_descriptor);
@@ -675,7 +663,7 @@ impl State {
             self.egui_renderer.free_texture(id);
         }
         // `TexturesDelta::drop` asserts it was fully handled; the loops
-        // above only borrowed it, so it must be told explicitly.
+        // above only borrowed it, so it needs telling explicitly.
         full_output.textures_delta.clear();
 
         if !user_cmd_bufs.is_empty() {
@@ -708,8 +696,8 @@ mod tests {
 
     #[test]
     fn falls_back_to_whatever_is_reported_if_nothing_preferred_matches() {
-        // AutoVsync/AutoNoVsync aren't in our preference list, but if
-        // that's all a backend reports, we shouldn't fail outright.
+        // Not in our preference list, but shouldn't fail outright if
+        // it's all a backend reports.
         let supported = [wgpu::PresentMode::AutoVsync];
         assert_eq!(
             select_present_mode(&supported),

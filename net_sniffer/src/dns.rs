@@ -35,15 +35,13 @@ pub fn handle_dns(
     true
 }
 
-/// Parses and logs an mDNS (RFC 6762) payload the same way as
-/// [`handle_dns`] — mDNS reuses the standard DNS message format, just
-/// over multicast on port 5353, so the same parser applies unchanged.
-/// Unlike plain DNS, mDNS gives the cache-flush bit (top bit of a
-/// resource record's class) and the QU/unicast-response-desired bit
-/// (top bit of a question's class) real meaning, so those are surfaced
-/// here — `dns_parser` already exposes both
-/// ([`ResourceRecord::multicast_unique`], [`dns_parser::Question::prefer_unicast`]),
-/// this just prints them. Returns true if it was recognized.
+/// Parses and logs an mDNS (RFC 6762) payload like [`handle_dns`] — mDNS
+/// reuses the standard DNS wire format over multicast port 5353, so the
+/// same parser applies unchanged. Unlike plain DNS, the cache-flush bit
+/// (top bit of a resource record's class) and QU bit (top bit of a
+/// question's class) carry real meaning here; `dns_parser` exposes both
+/// ([`ResourceRecord::multicast_unique`], [`dns_parser::Question::prefer_unicast`])
+/// and this just prints them. Returns true if recognized.
 pub fn handle_mdns(
     src: IpAddr,
     dst: IpAddr,
@@ -69,9 +67,9 @@ pub fn handle_mdns(
     true
 }
 
-/// Parses `payload` as a DNS-format message, rejecting one with no
-/// questions — nothing would be printed for it, so the caller should
-/// fall through to its generic line instead of counting an invisible packet.
+/// Parses `payload` as DNS, rejecting messages with no questions —
+/// nothing would be printed for one, so the caller should fall through
+/// to its generic line instead of counting an invisible packet.
 fn parse_with_questions(payload: &[u8]) -> Option<Packet<'_>> {
     let packet = Packet::parse(payload).ok()?;
 
@@ -105,7 +103,7 @@ fn print_packet(packet: &Packet, src: IpAddr, dst: IpAddr, tag: String, mdns: bo
     }
 
     // Cache-flush only carries meaning in mDNS (RFC 6762 §10.2); plain
-    // DNS answers aren't printed at all today.
+    // DNS answers aren't printed today.
     if mdns {
         for record in packet
             .answers
@@ -193,7 +191,7 @@ mod tests {
 
     #[test]
     fn rdata_type_maps_a_record() {
-        // An IN A response for example.com, straight off the wire.
+        // An IN A response for example.com.
         let response: &[u8] = b"\x06%\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00\
                      \x07example\x03com\x00\x00\x01\x00\x01\
                      \xc0\x0c\x00\x01\x00\x01\x00\x00\x04\xf8\

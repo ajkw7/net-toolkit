@@ -9,17 +9,15 @@ use crate::error::VoxelMapError;
 
 /// The dBm range the visualizer maps onto full black (`MIN_DBM`) through
 /// full signal (`MAX_DBM`). Kept in sync by hand with the normalization
-/// formula in `shaders/voxel.wgsl`, since WGSL can't share Rust
-/// constants directly.
+/// formula in `shaders/voxel.wgsl` — WGSL can't share Rust constants.
 pub const MIN_DBM: f32 = -100.0;
 /// The upper bound of the clamped dBm range; see [`MIN_DBM`].
 pub const MAX_DBM: f32 = -30.0;
 
 /// Sanity caps on CSV input, checked before it's allocated/parsed.
 /// `load_from_csv*` is on `FileTailSensor`'s hot path (re-read on every
-/// poll of an external, untrusted file), so a corrupted or
-/// runaway-growing file must not be able to force an unbounded
-/// allocation or an unbounded parse loop.
+/// poll of an untrusted external file), so a corrupted or
+/// runaway-growing file can't force unbounded allocation or parsing.
 const MAX_CSV_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_CSV_ROWS: usize = 1_000_000;
 
@@ -34,10 +32,9 @@ pub struct SignalStrength(f32);
 
 impl From<f32> for SignalStrength {
     fn from(dbm: f32) -> Self {
-        // `f32::clamp` passes NaN through unchanged rather than
-        // bounding it, so a malformed `dbm` (e.g. a "NaN" field parsed
-        // from a CSV row) would otherwise defeat the "always valid"
-        // guarantee this type exists to provide.
+        // `f32::clamp` passes NaN through unchanged rather than bounding
+        // it, so a malformed `dbm` (e.g. from a CSV row) would otherwise
+        // defeat this type's "always valid" guarantee.
         if dbm.is_nan() {
             return Self(MIN_DBM);
         }
@@ -54,10 +51,7 @@ impl From<SignalStrength> for f32 {
 impl SignalStrength {
     /// The clamped dBm value.
     pub fn dbm(self) -> f32 {
-        // The "always within [MIN_DBM, MAX_DBM]" guarantee this type
-        // exists to provide (see the struct doc) is only ever enforced
-        // in `From<f32>`; check it holds here too, at the point every
-        // caller actually reads the value.
+        // Enforced only in `From<f32>`; re-check here at the point of use.
         debug_assert!(
             (MIN_DBM..=MAX_DBM).contains(&self.0),
             "SignalStrength invariant violated: {} outside [{MIN_DBM}, {MAX_DBM}]",
@@ -88,9 +82,7 @@ impl Intensity {
 
     /// The clamped `[0.0, 1.0]` value.
     pub fn value(self) -> f32 {
-        // See `Intensity`'s struct doc: this type's whole point is that
-        // callers never need to re-clamp, so verify that guarantee
-        // actually holds at the point of use, not just in `new`.
+        // Re-verify the "never needs re-clamping" guarantee at point of use.
         debug_assert!(
             (0.0..=1.0).contains(&self.0),
             "Intensity invariant violated: {} outside [0.0, 1.0]",
@@ -121,20 +113,17 @@ impl VoxelCoord {
     /// The Euclidean distance from `(0, 0, 0)`.
     pub fn distance_from_origin(self) -> f32 {
         // Convert to f64 *before* squaring: coordinates can come from
-        // an untrusted CSV/sensor source (see `parse_csv_row`) and can
-        // each be near `i32::MAX`, where squaring in `i32` overflows —
-        // and even widening to `i64` first isn't enough headroom (three
-        // `i32::MAX`-sized squares can exceed `i64::MAX`). Squaring in
-        // `f64` has no integer-overflow failure mode, at the cost of
-        // the usual float precision limits, which are irrelevant here
-        // since the result is immediately narrowed to `f32` anyway.
+        // untrusted CSV/sensor input (see `parse_csv_row`) and be near
+        // `i32::MAX`, where squaring in `i32` overflows — even `i64`
+        // isn't enough headroom (three `i32::MAX` squares can exceed
+        // `i64::MAX`). `f64` squaring can't overflow, and the precision
+        // loss is irrelevant since the result narrows to `f32` anyway.
         let x = self.x as f64;
         let y = self.y as f64;
         let z = self.z as f64;
         let distance = (x * x + y * y + z * z).sqrt() as f32;
 
-        // Checks the very overflow-avoidance the comment above
-        // describes actually worked, rather than trusting it silently.
+        // Verifies the overflow-avoidance above actually worked.
         debug_assert!(
             distance.is_finite(),
             "distance_from_origin overflowed to a non-finite value for {self:?}"
@@ -190,16 +179,15 @@ impl BoundingBox {
     /// The midpoint between [`BoundingBox::min`] and [`BoundingBox::max`].
     pub fn center(self) -> [f32; 3] {
         // Widen to i64 before adding: `min`/`max` are user-supplied
-        // (e.g. parsed straight from a CSV file) and can each be near
-        // `i32::MAX`/`MIN`, where the sum would overflow `i32`.
+        // (e.g. from a CSV file) and can each be near `i32::MAX`/`MIN`,
+        // where the sum would overflow `i32`.
         let center = [
             (self.min.x as i64 + self.max.x as i64) as f32 / 2.0,
             (self.min.y as i64 + self.max.y as i64) as f32 / 2.0,
             (self.min.z as i64 + self.max.z as i64) as f32 / 2.0,
         ];
 
-        // Checks the i64-widening above actually avoided the i32
-        // overflow it's meant to.
+        // Verifies the i64-widening above avoided i32 overflow.
         debug_assert!(
             center.iter().all(|c| c.is_finite()),
             "BoundingBox::center overflowed to a non-finite value for {self:?}"
@@ -217,8 +205,7 @@ impl BoundingBox {
 
         let radius = (dx * dx + dy * dy + dz * dz).sqrt() / 2.0;
 
-        // Checks the i64-widening above actually avoided the i32
-        // overflow it's meant to.
+        // Verifies the i64-widening above avoided i32 overflow.
         debug_assert!(
             radius.is_finite(),
             "BoundingBox::radius overflowed to a non-finite value for {self:?}"
@@ -229,9 +216,8 @@ impl BoundingBox {
 }
 
 /// A sparse map of measured voxels, keyed by coordinate: pushing a
-/// second reading at the same coordinate overwrites the first rather
-/// than creating a duplicate, so "one voxel per location" is enforced
-/// by the data structure itself.
+/// second reading at the same coordinate overwrites the first, so
+/// "one voxel per location" is enforced by the structure itself.
 #[derive(Clone, Debug, Default)]
 pub struct VoxelMap {
     voxels: HashMap<VoxelCoord, SignalStrength>,
@@ -298,14 +284,11 @@ impl VoxelMap {
         let file = File::create(path)?;
         let mut writer = BufWriter::new(file);
         serde_json::to_writer_pretty(&mut writer, self).map_err(VoxelMapError::Encode)?;
-        // `to_writer_pretty` returning `Ok` only means every write
-        // call succeeded against the `BufWriter`, not that the bytes
-        // reached disk — they may still be sitting in its internal
-        // buffer. `BufWriter::drop` does try to flush, but silently
-        // discards any error from doing so (a well-known std
-        // footgun), which would turn a real write failure (e.g. disk
-        // full) into a falsely-successful `Ok(())` here. Flushing
-        // explicitly surfaces that error instead of losing it.
+        // `Ok` from `to_writer_pretty` only means the writes reached the
+        // `BufWriter`, not disk. `BufWriter::drop` flushes but silently
+        // discards any error (a well-known std footgun), which would
+        // turn a real write failure into a false `Ok(())`. Flush
+        // explicitly to surface it.
         writer.flush()?;
         Ok(())
     }
@@ -321,25 +304,22 @@ impl VoxelMap {
     /// Reads voxels from a CSV file with columns `x,y,z,strength_dbm`
     /// (one voxel per row). Equivalent to
     /// [`VoxelMap::load_from_csv_with_header`] with [`CsvHeader::Auto`]
-    /// — see that method if you know up front whether the file has a
-    /// header row, since `Auto` can't always tell a header apart from
-    /// a malformed data row.
+    /// — prefer that method directly if the header's presence is known,
+    /// since `Auto` can't always tell a header apart from a malformed row.
     pub fn load_from_csv(path: impl AsRef<Path>) -> Result<Self, VoxelMapError> {
         Self::load_from_csv_with_header(path, CsvHeader::Auto)
     }
 
     /// Reads voxels from a CSV file with columns `x,y,z,strength_dbm`
-    /// (one voxel per row). This is the interchange format a scanning
-    /// process is expected to write: it captures data independently
-    /// of any running viewer, so a scan can be replayed, inspected
-    /// offline, or opened later without the process that captured it
-    /// still running. Duplicate coordinates collapse to their last
-    /// occurrence, same as [`VoxelMap::push`].
+    /// (one voxel per row) — the interchange format a scanning process
+    /// writes, so a scan can be replayed or inspected without that
+    /// process still running. Duplicate coordinates collapse to their
+    /// last occurrence, same as [`VoxelMap::push`].
     ///
     /// `header` controls how the first line is treated — see
-    /// [`CsvHeader`]. Prefer [`CsvHeader::Present`] or
-    /// [`CsvHeader::Absent`] over `Auto` whenever the caller knows the
-    /// file's shape, since `Auto`'s guess is ambiguous by nature.
+    /// [`CsvHeader`]. Prefer [`CsvHeader::Present`]/[`CsvHeader::Absent`]
+    /// over `Auto` whenever the file's shape is known, since `Auto`'s
+    /// guess is inherently ambiguous.
     pub fn load_from_csv_with_header(
         path: impl AsRef<Path>,
         header: CsvHeader,
@@ -415,13 +395,12 @@ impl VoxelMap {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CsvHeader {
     /// Guess from content: if the first line's first field doesn't
-    /// parse as an `i32` `x` coordinate — missing, non-numeric, *or*
-    /// out of `i32` range — treat it as a header and skip it. This is
-    /// inherently ambiguous: a genuinely malformed first *data* row
-    /// looks identical to a header under this rule, and will be
-    /// silently skipped instead of reported as a parse error. Prefer
-    /// [`CsvHeader::Present`] or [`CsvHeader::Absent`] when the file's
-    /// shape is known, so a malformed row fails loudly instead.
+    /// parse as an `i32` `x` coordinate — missing, non-numeric, or out
+    /// of range — treat it as a header and skip it. Inherently
+    /// ambiguous: a malformed first *data* row looks identical to a
+    /// header and is silently skipped rather than reported as an
+    /// error. Prefer [`CsvHeader::Present`]/[`CsvHeader::Absent`] when
+    /// the file's shape is known, so a malformed row fails loudly.
     #[default]
     Auto,
     /// The first line is always a header; skip it unconditionally,
@@ -476,11 +455,10 @@ fn parse_csv_row(line: &str) -> Result<Voxel, String> {
     Ok(Voxel::new(VoxelCoord::new(x, y, z), strength))
 }
 
-// `VoxelMap` is (de)serialized as a flat JSON array of `Voxel`s rather
-// than deriving directly from the internal `HashMap`, for two reasons:
-// serde_json can't serialize a map keyed by a struct (only string-like
-// keys), and keeping the on-disk shape as a plain array means the
-// internal storage can change later without breaking saved files.
+// `VoxelMap` (de)serializes as a flat JSON array of `Voxel`s, not the
+// internal `HashMap` directly: serde_json can't serialize a struct-keyed
+// map, and a plain array lets internal storage change without breaking
+// saved files.
 impl Serialize for VoxelMap {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let voxels: Vec<Voxel> = self.iter().collect();

@@ -21,16 +21,15 @@ impl ProgressBar {
         }
     }
 
-    /// Redraws the line only when the percentage actually changes, to
-    /// avoid flooding slow/serial terminals with redundant writes.
+    /// Redraws only when the percentage actually changes, to avoid
+    /// flooding slow/serial terminals with redundant writes.
     ///
     /// `done` isn't trusted to stay within `0..=total` — it's derived
-    /// from a `progress: f64` the bridge process reports over its own
-    /// wire format (see `protocol.rs`), and nothing upstream clamps
-    /// that to `0.0..=1.0`. An out-of-range `pct` here used to
-    /// underflow `20 - filled` below and panic (or, in release,
-    /// allocate a near-`usize::MAX` string), so `done` is clamped to
-    /// `total` before any of that math runs.
+    /// from a `progress: f64` the bridge reports over its own wire
+    /// format (see `protocol.rs`), and nothing upstream clamps that to
+    /// `0.0..=1.0`. An out-of-range `pct` here used to underflow
+    /// `20 - filled` below and panic (or, in release, allocate a
+    /// near-`usize::MAX` string), so `done` is clamped to `total` first.
     pub fn update(&mut self, done: u32) {
         if self.total == 0 {
             return;
@@ -43,9 +42,9 @@ impl ProgressBar {
         self.last_printed = pct;
 
         let filled = (pct / 5) as usize;
-        // `done.min(self.total)` above is what actually keeps `pct` (and
-        // therefore `filled`) in range; this just checks that clamp still
-        // holds right where the underflow it exists to prevent would happen.
+        // The clamp above is what actually keeps `pct`/`filled` in range;
+        // this just double-checks it, right where the underflow it
+        // prevents would otherwise happen.
         debug_assert!(filled <= 20, "pct {pct} out of 0..=100 despite done clamp");
         let bar: String = "#".repeat(filled) + &"-".repeat(20 - filled);
         print!(

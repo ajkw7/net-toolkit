@@ -1,14 +1,13 @@
-# net-file-transfer
+# net_rns_file_transfer
 
-## Files
-
-**Rust (`netFileTransfer/src/`)** — `lib.rs` is the public API surface;
-everything under `bin/netft/` is CLI-only and not compiled when this
-crate is used as a library dependency.
+A Reticulum (RNS) file transfer client library (crate name
+`net_file_transfer`). Ships as a library only — no CLI binary is built
+from this repo; a caller embeds `Session`/`Sender`/`Receiver` directly.
 
 ## Protocol
 
-Every line on stdin/stdout is one JSON object.
+Every line on stdin/stdout between this crate and `rns_bridge` is one
+JSON object.
 
 **Request** (Rust → Python): `{"id": 1, "cmd": "link.open", "dest_hash": "..."}`
 
@@ -21,41 +20,53 @@ Commands: `ping`, `link.open`, `resource.send`, `resource.accept`,
 Events: `ready`, `announce.received`, `link.established`, `link.closed`,
 `resource.incoming`, `resource.progress`, `resource.concluded`.
 
-`resource.incoming`'s `file_name` is `null`, not a string: RNS only
-hands the bridge a `ResourceAdvertisement` (transfer size and hashes)
-at the point a peer offers a resource, not the sender's filename — see
-`rns_bridge/resource.py`'s `listen_for_incoming` doc comment. The real
-name (if the sender attached one, which `send_file` does via RNS's
-`metadata` mechanism) only becomes known once `resource.concluded`
-reports the path the file was actually written under.
+`resource.incoming`'s `file_name` carries the sender's real filename
+(basename only), declared upfront in a `file_offer` request — see
+`rns_bridge/chunked_transfer.py`'s module doc. It's `Option<String>` on
+the Rust side only as a hedge against a peer bridge that omits it.
 
 ## Running
 
 ```bash
 pip install -r rns_bridge/requirements.txt
-
-# terminal 1
-cd netFileTransfer && cargo run --bin netft -- receive
-
-# terminal 2 (after receiver prints its destination hash)
-cd netFileTransfer && cargo run --bin netft -- send <dest_hash> ./somefile.txt
-
-# multiple files (and/or directories, expanded recursively), sent
-# sequentially over one reused link:
-cd netFileTransfer && cargo run --bin netft -- send <dest_hash> ./a.txt ./b.txt ./some_dir
 ```
 
-## Known gaps
+```rust,no_run
+// receiver
+let mut session = net_file_transfer::Session::start(net_dir)?;
+session.attach_receiver(net_file_transfer::Receiver::new(accept_policy))?;
+session.run(false, running)?;
 
-- `bridge.py` implements `resource.accept`/`resource.reject`, and
-  `receiver.rs::handle_incoming` calls one of them for every
-  `resource.incoming` event, so a declined transfer is rejected at the
-  RNS layer before any bytes are written — not just hidden from the
-  CLI's own reporting.
-- `BridgeClient::call` polls with `recv_timeout` rather than a true
-  async wait; fine for a CLI tool, not ideal if reused in a long-lived
-  service with many concurrent transfers.
-- If the bridge process dies mid-transfer, `Session::run`/`Session::start`
-  surface that as an error (rather than hanging or busy-spinning), but
-  there's still no automatic reconnect/retry — the in-flight transfer
-  has to be restarted by hand.
+// sender (after the receiver prints its destination hash)
+let mut session = net_file_transfer::Session::start(net_dir)?;
+let mut sender = net_file_transfer::Sender::new();
+sender.send(session.bridge_mut(), dest_hash, file_path)?;
+session.attach_sender(sender)?;
+session.run(true, running)?;
+```
+
+`Session::run_with_reconnect` respawns the bridge subprocess instead of
+returning an error if it dies mid-transfer (opt-in — see its doc
+comment for why it isn't `run`'s default). `BridgeClient::call_async`
+sends a request without blocking, for a caller juggling several
+requests from one thread via `PendingCall::try_wait`; `call` is the
+blocking `call_async(..).wait(timeout)` shorthand.
+
+## Testing
+
+```sh
+cargo test -p net_rns_file_transfer
+```
+
+See `fuzz/README.md` for the `cargo-fuzz` target on the JSON wire parser.
+
+## Design notes
+
+- A declined transfer (`resource.reject`) is rejected at the RNS layer
+  before any bytes are written, not just hidden from the caller's own
+  reporting.
+- `Session::run_with_reconnect` respawns the bridge on an unexpected
+  exit, but the transfer in flight at that moment is still lost — the
+  old Link/Resource only existed inside the dead process (RNS has no
+  cross-process handoff for either). A caller has to restart that one
+  transfer by hand; only the connection itself recovers automatically.

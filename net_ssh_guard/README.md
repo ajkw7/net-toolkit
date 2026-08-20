@@ -1,59 +1,46 @@
-# netSshGuard
+# net_ssh_guard
 
-## To setup blacklist
+Watches an sshd auth log and bans offending IPs (or, on repeat offenses
+from the same one, whole subnets) via nftables, with an optional
+in-kernel eBPF/XDP SYN-flood auto-ban on Linux. See `config.toml` for
+every setting.
 
-    1. Create nftables table
-    $ sudo nft add table inet filter
+This crate ships as a library only — no `net_ssh_guard` binary is built
+from this repo; `guard::run(config_path, dry_run)` is the entry point an
+embedding binary would call.
 
-    2. Create blacklist set
-    $ sudo nft 'add set inet filter ssh_blacklist { type ipv4_addr; flags interval,timeout; timeout 24h; }'
+## nftables setup
 
-    3. Create input chain
-    $ sudo nft 'add chain inet filter input { type filter hook input priority 0; }'
+One-time setup for the table/set/rule bans are added to and removed
+from (name these to match `config.toml`'s `[nft]` section):
 
-    4. Attach blacklist set to firewall rule
-    $ sudo nft add rule inet filter input ip saddr @ssh_blacklist drop
+```sh
+sudo nft add table inet filter
+sudo nft 'add set inet filter ssh_blacklist { type ipv4_addr; flags interval,timeout; timeout 24h; }'
+sudo nft 'add chain inet filter input { type filter hook input priority 0; }'
+sudo nft add rule inet filter input ip saddr @ssh_blacklist drop
+```
 
-    5. Rust configuration
-    Nft {
-        family: "inet",
-        table: "filter",
-        set: "ssh_blacklist",
-    }
+The set's own `timeout 24h` is a safety-net expiry inside nftables
+itself; `config.toml`'s `[ssh] timeout` is what actually controls ban
+duration during normal operation (`guard.rs` proactively removes an
+entry once it elapses) — set both to the same value to avoid surprises
+if the guard process is ever down. `firewall.rs` adds/removes bare
+elements (`nft add element <family> <table> <set> { <cidr> }`); no
+per-element timeout is ever passed.
 
-    nft.rs runs:
-    $ sudo nft add element inet filter ssh_blacklist { 192.168.1.20 timeout 24h }
+In-kernel XDP/eBPF enforcement (`bpf.rs`) only exists on Linux and needs
+root/`CAP_BPF`. If it can't attach, a warning is logged and nftables
+blocking from log parsing continues in degraded mode.
 
-## Running
+## Testing
 
-    Build:
+```sh
+cargo test -p net_ssh_guard
+```
 
-    $ cargo build -p net_ssh_guard --release
+To verify a ban landed after a threshold trip:
 
-    Run (reads config.toml in the current directory by default; requires
-    root for nftables and, on Linux, for attaching the XDP program):
-
-    $ sudo ./target/release/net_ssh_guard --config config.toml
-
-    Set RUST_LOG=info (or debug) for verbose output. Ctrl+C stops the
-    watcher cleanly.
-
-    In-kernel XDP/eBPF enforcement (bpf.rs) only exists on Linux, and
-    even there needs root/CAP_BPF. If it can't attach, a warning is
-    logged and the watcher continues in degraded mode: nftables
-    blocking driven purely by parsing the sshd log still runs.
-    
-## For testing
-
-    sudo nft list ruleset
-
-    should show:
-
-    set ssh_blacklist {
-        type ipv4_addr
-        flags interval,timeout
-    }
-
-    Then after a failed SSH threshold:
-
-    sudo nft list set inet filter ssh_blacklist
+```sh
+sudo nft list set inet filter ssh_blacklist
+```

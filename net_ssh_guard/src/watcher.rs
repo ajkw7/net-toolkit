@@ -11,13 +11,12 @@ use std::{
 };
 
 /// Watches `path` and invokes `callback` on every change, until
-/// `running` is cleared (e.g. by a Ctrl+C handler) — at which point
-/// this returns `Ok(())` instead of blocking forever. `callback` is
-/// also invoked on every 1-second idle tick (not just on file
-/// changes), so time-based housekeeping a caller folds into it (e.g.
-/// sweeping expired bans) keeps running even while the file is quiet;
-/// callbacks driven purely by new file content should be cheap no-ops
-/// when nothing new has been appended.
+/// `running` is cleared (e.g. by Ctrl+C) — then returns `Ok(())` instead
+/// of blocking forever. Also fires `callback` on every 1-second idle
+/// tick, not just on file changes, so time-based housekeeping (e.g.
+/// sweeping expired bans) keeps running while the file is quiet;
+/// content-driven callbacks should no-op cheaply when nothing was
+/// appended.
 pub fn watch_file<F>(path: &str, running: Arc<AtomicBool>, mut callback: F) -> Result<()>
 where
     F: FnMut(),
