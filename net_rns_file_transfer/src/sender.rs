@@ -1,7 +1,6 @@
 //! Sends one file to a peer. All the actual work — link handshake,
 //! chunking, acking, integrity — happens in `bridge.py`/RNS.Resource;
-//! this just issues the two commands and reports progress as events
-//! arrive.
+//! this just issues the two commands and reports progress.
 
 use crate::bridge_client::BridgeClient;
 use crate::error::{FtError, Result};
@@ -67,15 +66,14 @@ impl Sender {
         self.done
     }
 
-    /// Marks an in-flight transfer failed and forgets this sender's link
-    /// — called by [`crate::Session::reconnect`] after the bridge
-    /// subprocess was replaced, since the RNS Link and Resource this
-    /// sender was tracking only ever existed inside the old process.
-    /// A no-op if the transfer had already finished (successfully or
-    /// not) before the disconnect.
+    /// Marks an in-flight transfer failed and forgets this sender's link.
+    /// For use after the bridge subprocess is replaced, since the RNS
+    /// Link and Resource this sender was tracking only existed inside
+    /// the old process. A no-op if the transfer had already finished
+    /// before the disconnect.
     pub fn mark_disconnected(&mut self) {
-        // resource_id is only Some once start_send got one from the
-        // bridge — an idle sender never sent anything to fail.
+        // resource_id is Some only once start_send got one from the bridge
+        // — an idle sender never sent anything to fail.
         if self.resource_id.is_some() && !self.done && !self.failed {
             self.bar
                 .finish_with_message("bridge connection lost; transfer must be restarted");
@@ -140,19 +138,39 @@ impl Sender {
         self.bar = ProgressBar::new(label, 100);
 
         let file_path = file.to_string_lossy();
-        let result = bridge.call(
-            cmd::RESOURCE_SEND,
-            json!({ "link_id": link_id, "file_path": file_path }),
-            CALL_TIMEOUT,
-        )?;
-        self.resource_id = Some(
-            result
-                .get("resource_id")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| FtError::Protocol("resource.send missing resource_id".into()))?
-                .to_string(),
-        );
-        Ok(())
+        let outcome = bridge
+            .call(
+                cmd::RESOURCE_SEND,
+                json!({ "link_id": link_id, "file_path": file_path }),
+                CALL_TIMEOUT,
+            )
+            .and_then(|result| {
+                result
+                    .get("resource_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .ok_or_else(|| FtError::Protocol("resource.send missing resource_id".into()))
+            });
+
+        match outcome {
+            Ok(resource_id) => {
+                self.resource_id = Some(resource_id);
+                Ok(())
+            }
+            Err(err) => {
+                // Leave the sender in a terminal (failed) state rather than
+                // the ambiguous not-started-yet state `is_done()` would
+                // otherwise report — no resource_id was ever assigned, so
+                // no later event could ever mark this done, and a caller
+                // polling `is_done()` (e.g. `Session::run`) would wait
+                // forever. A caller retrying the same file after this
+                // error should call `start_send` again, which resets all
+                // of this state fresh.
+                self.bar.finish_with_message("failed to start transfer");
+                self.failed = true;
+                Err(err)
+            }
+        }
     }
 
     /// Any event on `bridge.events` that isn't the `LinkEstablished` this
@@ -186,9 +204,8 @@ impl Sender {
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    // Without this arm, recv_timeout on a disconnected
-                    // channel returns immediately instead of waiting out
-                    // its timeout, busy-spinning until the deadline.
+                    // Without this arm, recv_timeout on a disconnected channel
+                    // returns immediately, busy-spinning until the deadline.
                     return Err(FtError::Protocol(
                         "bridge process exited unexpectedly".to_string(),
                     ));
@@ -203,7 +220,7 @@ impl Sender {
     pub fn on_event(&mut self, event: &Event) {
         // Checked before the resource_id guard below: the bridge isn't
         // guaranteed to emit a matching resource.concluded if the link
-        // dies mid-transfer, so is_done() would otherwise never become true.
+        // dies mid-transfer, so is_done() would otherwise never fire.
         if let Event::LinkClosed { link_id } = event
             && Some(link_id.as_str()) == self.link_id.as_deref()
             && !self.done
@@ -230,7 +247,7 @@ impl Sender {
                 resource_id,
                 status,
                 ..
-            } if resource_id == rid => {
+            } if resource_id == rid && !self.done && !self.failed => {
                 if status == "complete" {
                     self.bar.finish_with_message("transfer complete");
                     self.done = true;
@@ -279,5 +296,31 @@ mod tests {
         sender.mark_disconnected();
         assert!(!sender.done);
         assert!(!sender.failed);
+    }
+
+    #[test]
+    fn on_event_does_not_let_a_late_resource_concluded_override_an_earlier_link_closed_failure() {
+        let mut sender = Sender::new();
+        sender.link_id = Some("link_1".to_string());
+        sender.resource_id = Some("res_1".to_string());
+
+        sender.on_event(&Event::LinkClosed {
+            link_id: "link_1".to_string(),
+        });
+        assert!(sender.failed);
+        assert!(!sender.done);
+
+        // A late resource.concluded for the same resource, reporting
+        // success, must not flip the outcome back to "succeeded" — the
+        // bridge isn't guaranteed to emit one at all once the link died,
+        // but if it does, the first terminal event must win.
+        sender.on_event(&Event::ResourceConcluded {
+            resource_id: "res_1".to_string(),
+            status: "complete".to_string(),
+            path: None,
+        });
+
+        assert!(sender.failed, "the earlier failure must stick");
+        assert!(!sender.done, "a late 'complete' must not override it");
     }
 }

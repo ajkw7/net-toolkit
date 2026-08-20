@@ -1,41 +1,36 @@
 //! Parses just the cleartext long-header fields of a QUIC packet (RFC
 //! 9000 §17.2): header form, packet type, version, and connection IDs.
 //! Scope is deliberately narrow — no header protection removal, no
-//! payload decryption, so nothing past what's plaintext on the wire by
-//! design.
+//! payload decryption, nothing past what's plaintext on the wire.
 //!
 //! Short-header (1-RTT) packets don't self-describe their Destination
-//! Connection ID length — the endpoints already agreed on it during the
-//! handshake — so parsing one at all needs [`QuicConnectionTracker`] to
-//! have already seen that handshake: every long-header packet in a flow
-//! carries its own Source Connection ID with an explicit length, and
-//! RFC 9000 doesn't let a peer change the length of the CIDs it issues
-//! within one connection, so whatever length a peer's SCID had is the
-//! DCID length every short-header packet addressed *to* that peer uses
-//! from then on. A short-header packet in a flow this dissector hasn't
-//! seen a handshake for (capture started mid-connection, or the
-//! Initial/Handshake packets were lost/filtered) still can't be parsed
-//! further — reported honestly (`dcid: None`) rather than guessed.
+//! Connection ID length — only the two endpoints know it, from the
+//! handshake — so parsing one needs [`QuicConnectionTracker`] to have
+//! already seen that handshake: every long-header packet carries its own
+//! Source Connection ID with an explicit length, and RFC 9000 forbids a
+//! peer from changing its issued CID length within one connection, so a
+//! peer's SCID length is the DCID length every short-header packet *to*
+//! that peer uses from then on. A short-header packet in a flow this
+//! dissector hasn't seen a handshake for (capture started mid-connection,
+//! or Initial/Handshake packets were lost/filtered) still can't be
+//! parsed further — reported honestly (`dcid: None`), not guessed.
 //!
-//! [`QuicConnectionTracker`] indexes what it learns by Connection ID
-//! *value*, not just by UDP 4-tuple — RFC 9000 §5.1 explicitly designed
-//! the CID mechanism so "network elements... properly associate two
-//! packets to the same flow if the packets share a Connection ID", which
-//! is exactly what lets a short-header packet on a UDP 4-tuple this
-//! dissector has never seen before (RFC 9000 §9: connection migration —
-//! a client changing networks mid-connection) still resolve, as long as
-//! it carries a Connection ID some earlier long-header packet already
-//! announced. What this can't follow: a peer rotating to a *fresh*
-//! Connection ID it has never announced in cleartext (RFC 9000's
-//! `NEW_CONNECTION_ID` frame, sent inside encrypted 1-RTT packets this
-//! dissector doesn't decrypt) — there's nothing on the wire tying that
-//! new value back to the connection it belongs to, so that case still
-//! can't be parsed further, same as an entirely unrecognized flow.
+//! [`QuicConnectionTracker`] indexes by Connection ID *value*, not just
+//! UDP 4-tuple — RFC 9000 §5.1 designed the CID mechanism precisely so
+//! network elements can associate packets sharing a CID with the same
+//! flow, which lets a short-header packet on a never-before-seen 4-tuple
+//! (RFC 9000 §9 connection migration) still resolve, as long as it
+//! carries a CID some earlier long-header packet already announced. What
+//! this can't follow: a peer rotating to a *fresh* CID never announced in
+//! cleartext (`NEW_CONNECTION_ID`, sent inside encrypted 1-RTT packets
+//! this dissector doesn't decrypt) — nothing on the wire ties that value
+//! back to its connection, so it's unparseable, same as an unrecognized flow.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     net::IpAddr,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -46,9 +41,9 @@ use crate::{
 };
 
 const HEADER_FORM_LONG: u8 = 0x80;
-/// Mandated `1` in both header forms (RFC 9000 §17.2/§17.3) — the one
-/// structural invariant this dissector can check without connection
-/// state, so it's used to reject non-QUIC noise on the same port.
+/// Mandated `1` in both header forms (RFC 9000 §17.2/§17.3) — the only
+/// structural invariant checkable without connection state, so it's used
+/// to reject non-QUIC noise on the same port.
 const FIXED_BIT: u8 = 0x40;
 /// RFC 9000 §17.2: "In QUIC version 1, this value MUST NOT exceed 20."
 /// Used here as a plausibility check, not a protocol-version-specific rule.
@@ -109,26 +104,23 @@ pub enum QuicPacket {
         scid: Vec<u8>,
     },
     /// A short-header (1-RTT) packet. `dcid` is `Some` when
-    /// [`QuicConnectionTracker`] already knew this flow's negotiated
-    /// Destination Connection ID length (from an earlier long-header
-    /// packet) and `payload` was long enough to actually contain it;
-    /// `None` otherwise — see the module doc for why that's a real,
-    /// expected case, not a parse failure.
+    /// [`QuicConnectionTracker`] already knew this flow's negotiated DCID
+    /// length and `payload` was long enough to contain it; `None`
+    /// otherwise — see the module doc for why that's expected, not a
+    /// parse failure.
     Short {
         /// Destination Connection ID, if its length was known.
         dcid: Option<Vec<u8>>,
     },
 }
 
-/// Parses just the header-form/type/version/connection-ID fields of one
-/// QUIC packet. `dcid_len` is the negotiated Destination Connection ID
-/// length for a short-header packet in this flow, if
-/// [`QuicConnectionTracker`] already knows it (irrelevant for a long
-/// header, which always carries its own explicit length). `None` for
-/// input too short to contain a header, one whose Fixed Bit isn't set
-/// (not a validly-formed QUIC packet by this dissector's only checkable
-/// invariant), or a long header whose declared connection-ID length is
-/// implausibly large.
+/// Parses the header-form/type/version/connection-ID fields of one QUIC
+/// packet. `dcid_len` is the negotiated Destination Connection ID length
+/// for a short-header packet in this flow, if [`QuicConnectionTracker`]
+/// already knows it (irrelevant for a long header, which always carries
+/// its own explicit length). `None` for input too short for a header,
+/// one with the Fixed Bit unset, or a long header whose connection-ID
+/// length is implausibly large.
 pub fn parse_header(payload: &[u8], dcid_len: Option<u8>) -> Option<QuicPacket> {
     let first = *payload.first()?;
 
@@ -175,9 +167,8 @@ fn read_connection_id(payload: &[u8], offset: usize) -> Option<(Vec<u8>, usize)>
 
 /// Reads one QUIC variable-length integer (RFC 9000 §16) starting at
 /// `payload[offset]`: the first byte's top 2 bits select a 1/2/4/8-byte
-/// encoding, the remaining 6/14/30/62 bits (this byte's low 6 plus every
-/// byte after it) are the value. Returns the value and the offset of the
-/// byte just past it.
+/// encoding; the remaining 6/14/30/62 bits (this byte's low 6 plus every
+/// later byte) are the value. Returns the value and the offset past it.
 fn read_varint(payload: &[u8], offset: usize) -> Option<(u64, usize)> {
     let first = *payload.get(offset)?;
     let len = 1usize << (first >> 6);
@@ -189,15 +180,14 @@ fn read_varint(payload: &[u8], offset: usize) -> Option<(u64, usize)> {
 }
 
 /// For an Initial packet only (RFC 9000 §17.2.2): past its Destination/
-/// Source Connection IDs (`after_scid`, [`parse_header`]'s own `next`
-/// offset for the SCID), reads the Token Length varint, skips that many
-/// Token bytes, then reads the Length varint — returning the (still
-/// header-protected) Packet Number field's offset and the Length
-/// field's own value (the byte count from there through the end of the
-/// packet: Packet Number + payload + AEAD tag), everything
-/// [`crate::quic_crypto::decrypt_initial`] needs to locate and decrypt
-/// it. `None` on anything truncated or implausible (a Length exceeding
-/// what's actually left in `payload`).
+/// Source Connection IDs (`after_scid`, [`parse_header`]'s `next` offset
+/// for the SCID), reads the Token Length varint, skips that many Token
+/// bytes, then reads the Length varint — returning the (still
+/// header-protected) Packet Number field's offset and the Length value
+/// (bytes from there through the end of the packet: PN + payload + AEAD
+/// tag), everything [`crate::quic_crypto::decrypt_initial`] needs to
+/// locate and decrypt it. `None` on truncated or implausible input (a
+/// Length exceeding what's left in `payload`).
 fn initial_pn_offset_and_length(payload: &[u8], after_scid: usize) -> Option<(usize, usize)> {
     let (token_len, after_token_len) = read_varint(payload, after_scid)?;
     let after_token = after_token_len + usize::try_from(token_len).ok()?;
@@ -241,28 +231,51 @@ impl FlowEndpoints {
 struct ConnectionKey(u64);
 
 /// The most recent Source Connection ID length each of one connection's
-/// two endpoints has announced (in a long-header packet it sent) —
-/// `None` until that endpoint's first long-header packet is seen. `a`/
-/// `b` are fixed by [`FlowEndpoints::new`]'s ordering of whichever
-/// 4-tuple this connection was *first* recognized on — a later 4-tuple
-/// reached via migration recovery reuses the same [`ConnectionKey`] and
-/// so the same `a`/`b` roles, rather than re-deriving them (and
-/// potentially flipping which endpoint is which) from its own ordering.
+/// two endpoints has announced (in a long-header packet) — `None` until
+/// that endpoint's first long-header packet is seen. `a`/`b` are fixed
+/// by [`FlowEndpoints::new`]'s ordering of the 4-tuple this connection
+/// was *first* recognized on — a later 4-tuple reached via migration
+/// recovery reuses the same [`ConnectionKey`] and `a`/`b` roles rather
+/// than re-deriving them (and potentially flipping which endpoint is
+/// which) from its own ordering.
 #[derive(Default, Clone)]
 struct ConnectionState {
     scid_len_a: Option<u8>,
     scid_len_b: Option<u8>,
     /// The Destination Connection ID this connection's client Initial
-    /// packets carry — set the first time an Initial packet in it
-    /// actually AEAD-decrypts under "this packet's own DCID, client
-    /// keys" (see [`QuicConnectionTracker::record_client_initial_dcid`]),
-    /// which only a real client Initial packet can do. RFC 9001 §5.2
-    /// derives *both* directions' Initial keys from this one value, but
-    /// only a client Initial packet's own header carries it — a server
-    /// Initial's header DCID is the client's SCID instead — so
-    /// decrypting a server Initial packet needs it recalled from here.
+    /// packets carry — set the first time an Initial packet actually
+    /// AEAD-decrypts under "this packet's own DCID, client keys" (see
+    /// [`QuicConnectionTracker::record_client_initial_dcid`]), which only
+    /// a real client Initial packet can do. RFC 9001 §5.2 derives *both*
+    /// directions' Initial keys from this value, but only a client
+    /// Initial's header carries it — a server Initial's header DCID is
+    /// the client's SCID instead — so decrypting a server Initial needs
+    /// it recalled here.
     client_initial_dcid: Option<Vec<u8>>,
 }
+
+/// A connection untouched this long is evicted on the next sweep — same
+/// idea and value as `flow::IDLE_TIMEOUT`.
+const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Hard cap on tracked connections (`flow_to_connection`/`connections`),
+/// independent of idle eviction — mirrors `flow::MAX_FLOWS`: bounds a
+/// burst of distinct 4-tuples before anything is evictable yet.
+/// Already-tracked connections keep updating past the cap; only new ones
+/// (and new migration-recovered 4-tuples for an existing connection,
+/// past the same cap) are dropped.
+const MAX_CONNECTIONS: usize = 100_000;
+/// Hard cap on `Tracker::cids`. Unlike `MAX_CONNECTIONS`, this can grow
+/// even for a single already-tracked connection: every distinct SCID a
+/// long-header packet announces gets its own entry, used only to support
+/// migration recovery ([`QuicConnectionTracker::recover_migrated_dcid`]).
+/// Past the cap, a newly-announced SCID's own length tracking (in
+/// `Tracker::connections`, unaffected — bounded to one value per role
+/// already) still updates; only its entry here (and thus its ability to
+/// be recognized after a future migration) is skipped.
+const MAX_TRACKED_CIDS: usize = 200_000;
+/// How often a touch checks for idle connections, capping eviction-scan
+/// cost regardless of packet rate — mirrors `flow::SWEEP_INTERVAL`.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// [`QuicConnectionTracker`]'s locked state: connections indexed both by
 /// whichever 4-tuples currently resolve to them (the fast path) and by
@@ -271,40 +284,107 @@ struct ConnectionState {
 #[derive(Default)]
 struct Tracker {
     next_key: u64,
-    flow_to_connection: HashMap<FlowEndpoints, ConnectionKey>,
+    /// Each flow's `ConnectionKey`, plus whether that flow's own
+    /// canonical `a` endpoint (see [`FlowEndpoints::new`]) plays the
+    /// connection-wide role `a` — `true` for the flow that first
+    /// established the connection; a migration-recovered flow (a
+    /// different 4-tuple resolving to the same key) can carry `false`
+    /// instead, when the address change flipped which physical endpoint
+    /// sorts first, so the two directions' `scid_len_a`/`scid_len_b`
+    /// stay attached to the same physical endpoints rather than swapping.
+    flow_to_connection: HashMap<FlowEndpoints, (ConnectionKey, bool)>,
     connections: HashMap<ConnectionKey, ConnectionState>,
     /// Every Connection ID value some long-header packet has announced
-    /// as its own SCID, mapped to the connection it belongs to.
-    cids: HashMap<Vec<u8>, ConnectionKey>,
+    /// as its own SCID, mapped to the connection it belongs to and
+    /// whether its announcer plays role `a` there (same meaning as
+    /// `flow_to_connection`'s bool).
+    cids: HashMap<Vec<u8>, (ConnectionKey, bool)>,
     /// Every distinct length among `cids`' keys — usually just one or
-    /// two in practice — tried in turn against an unrecognized
-    /// short-header packet's leading bytes.
+    /// two in practice, and inherently bounded to at most
+    /// `MAX_CONNECTION_ID_LEN + 1` values regardless of `cids`' own
+    /// size — tried in turn against an unrecognized short-header
+    /// packet's leading bytes.
     cid_lens: BTreeSet<u8>,
+    last_seen: HashMap<ConnectionKey, Instant>,
+    last_sweep: Option<Instant>,
+    warned_connections_full: bool,
+    warned_cids_full: bool,
 }
 
 impl Tracker {
-    /// The connection `flow` currently resolves to, allocating a fresh
+    /// Evicts connections idle past [`CONNECTION_IDLE_TIMEOUT`], at most
+    /// once per [`SWEEP_INTERVAL`] — same pattern as
+    /// `flow::FlowTable::sweep_if_due`, applied to `connections`/
+    /// `flow_to_connection`/`cids` together since they're all indexed by
+    /// the same [`ConnectionKey`].
+    fn sweep_if_due(&mut self, now: Instant) {
+        if let Some(last) = self.last_sweep
+            && now.duration_since(last) < SWEEP_INTERVAL
+        {
+            return;
+        }
+        self.last_sweep = Some(now);
+
+        let stale: HashSet<ConnectionKey> = self
+            .last_seen
+            .iter()
+            .filter(|&(_, &seen)| now.duration_since(seen) >= CONNECTION_IDLE_TIMEOUT)
+            .map(|(&key, _)| key)
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+
+        self.connections.retain(|key, _| !stale.contains(key));
+        self.flow_to_connection
+            .retain(|_, (key, _)| !stale.contains(key));
+        self.cids.retain(|_, (key, _)| !stale.contains(key));
+        self.last_seen.retain(|key, _| !stale.contains(key));
+        self.warned_connections_full = false;
+        self.warned_cids_full = false;
+    }
+
+    /// The connection `flow` currently resolves to, and whether `flow`'s
+    /// own canonical `a` endpoint plays the connection-wide role `a` (see
+    /// the field doc on `flow_to_connection`) — allocating a fresh
     /// [`ConnectionKey`] the first time this exact 4-tuple is seen.
     /// Never itself performs migration recovery — see
-    /// [`QuicConnectionTracker::recover_migrated_dcid`] for that.
-    fn connection_for(&mut self, flow: FlowEndpoints) -> ConnectionKey {
-        *self.flow_to_connection.entry(flow).or_insert_with(|| {
-            let key = ConnectionKey(self.next_key);
-            self.next_key += 1;
-            key
-        })
+    /// [`QuicConnectionTracker::recover_migrated_dcid`] for that. `None`
+    /// if `flow` is new and [`MAX_CONNECTIONS`] is already reached — this
+    /// update is simply not tracked, like `flow::FlowTable::update` past
+    /// `MAX_FLOWS`.
+    fn resolve(&mut self, flow: FlowEndpoints, now: Instant) -> Option<(ConnectionKey, bool)> {
+        if let Some(&existing) = self.flow_to_connection.get(&flow) {
+            self.last_seen.insert(existing.0, now);
+            return Some(existing);
+        }
+        if self.flow_to_connection.len() >= MAX_CONNECTIONS {
+            if !self.warned_connections_full {
+                self.warned_connections_full = true;
+                log::warn!(
+                    "QUIC connection tracker at capacity ({MAX_CONNECTIONS} entries); \
+                     dropping new connections (existing ones keep tracking normally)"
+                );
+            }
+            return None;
+        }
+        let key = ConnectionKey(self.next_key);
+        self.next_key += 1;
+        let value = (key, true);
+        self.flow_to_connection.insert(flow, value);
+        self.last_seen.insert(key, now);
+        Some(value)
     }
 }
 
 /// Learns each QUIC connection's negotiated Destination Connection ID
 /// length per direction from the Source Connection ID each endpoint
 /// announces in its own long-header packets, so a later short-header
-/// packet can actually be parsed (see the module doc for the scope this
-/// covers and doesn't) — and separately, each connection's client
-/// Initial DCID, for decrypting server Initial packets (see
-/// `ConnectionState`). Shared across every packet [`handle_quic`]
-/// processes during one capture session — construct one and pass it to
-/// every call, the same way [`crate::flow::FlowTable`] is shared.
+/// packet can be parsed (see the module doc for scope) — and separately
+/// tracks each connection's client Initial DCID, for decrypting server
+/// Initial packets (see `ConnectionState`). Shared across every packet
+/// [`handle_quic`] processes in one capture session — construct one and
+/// pass it to every call, like [`crate::flow::FlowTable`].
 #[derive(Default)]
 pub struct QuicConnectionTracker {
     inner: Mutex<Tracker>,
@@ -325,37 +405,54 @@ impl QuicConnectionTracker {
 
     /// Records that `src` (one endpoint of the `src:sport <-> dst:dport`
     /// flow) just announced `scid` as its own Source Connection ID —
-    /// from now on, a short-header packet from `dst` to `src` carries a
+    /// from now on a short-header packet from `dst` to `src` carries a
     /// Destination Connection ID of exactly `scid`'s length, and
-    /// [`Self::recover_migrated_dcid`] can recognize `scid`'s own bytes
-    /// again later even on a different 4-tuple.
+    /// [`Self::recover_migrated_dcid`] can recognize `scid`'s bytes again
+    /// later even on a different 4-tuple.
     fn record_scid_len(&self, src: IpAddr, sport: u16, dst: IpAddr, dport: u16, scid: &[u8]) {
-        let (flow, src_is_a) = FlowEndpoints::new(src, sport, dst, dport);
+        let (flow, src_is_a_raw) = FlowEndpoints::new(src, sport, dst, dport);
         // scid.len() <= MAX_CONNECTION_ID_LEN (20), checked by
         // read_connection_id, so this cast never truncates.
         let len = scid.len() as u8;
+        let now = Instant::now();
         let mut tracker = self.lock();
-        let key = tracker.connection_for(flow);
+        tracker.sweep_if_due(now);
+        let Some((key, flow_a_is_role_a)) = tracker.resolve(flow, now) else {
+            return; // at MAX_CONNECTIONS capacity; see Tracker::resolve
+        };
+        let src_is_a = src_is_a_raw == flow_a_is_role_a;
         let state = tracker.connections.entry(key).or_default();
         if src_is_a {
             state.scid_len_a = Some(len);
         } else {
             state.scid_len_b = Some(len);
         }
-        tracker.cids.insert(scid.to_vec(), key);
+        if tracker.cids.len() < MAX_TRACKED_CIDS || tracker.cids.contains_key(scid) {
+            tracker.cids.insert(scid.to_vec(), (key, src_is_a));
+        } else if !tracker.warned_cids_full {
+            tracker.warned_cids_full = true;
+            log::warn!(
+                "QUIC connection-ID tracker at capacity ({MAX_TRACKED_CIDS} entries); \
+                 new connection IDs won't be recognized after a future migration"
+            );
+        }
         tracker.cid_lens.insert(len);
     }
 
     /// The Destination Connection ID length a short-header packet from
     /// `src` to `dst` should be parsed with: the Source Connection ID
-    /// length `dst` most recently announced, if this exact 4-tuple has
-    /// already resolved to a known connection. Doesn't attempt migration
+    /// length `dst` most recently announced, if this 4-tuple already
+    /// resolved to a known connection. Doesn't attempt migration
     /// recovery — see [`Self::recover_migrated_dcid`] for the fallback
     /// [`handle_quic`] tries when this returns `None`.
     fn dcid_len_for(&self, src: IpAddr, sport: u16, dst: IpAddr, dport: u16) -> Option<u8> {
-        let (flow, src_is_a) = FlowEndpoints::new(src, sport, dst, dport);
-        let tracker = self.lock();
-        let key = *tracker.flow_to_connection.get(&flow)?;
+        let (flow, src_is_a_raw) = FlowEndpoints::new(src, sport, dst, dport);
+        let now = Instant::now();
+        let mut tracker = self.lock();
+        tracker.sweep_if_due(now);
+        let &(key, flow_a_is_role_a) = tracker.flow_to_connection.get(&flow)?;
+        tracker.last_seen.insert(key, now);
+        let src_is_a = src_is_a_raw == flow_a_is_role_a;
         let state = tracker.connections.get(&key)?;
         // dst is the endpoint src *isn't* — whichever of a/b that is.
         if src_is_a {
@@ -373,10 +470,9 @@ impl QuicConnectionTracker {
     /// other side already knows) — recovering what [`Self::dcid_len_for`]
     /// alone can't, since it only recognizes an already-indexed 4-tuple.
     /// On a match, remembers this 4-tuple against the recovered
-    /// connection so later packets on it resolve via the fast path
-    /// instead of re-guessing every time. `None` if the 4-tuple truly is
-    /// unrecognized in every length this tracker has ever seen a
-    /// Connection ID use.
+    /// connection so later packets resolve via the fast path instead of
+    /// re-guessing every time. `None` if the 4-tuple is unrecognized at
+    /// every CID length this tracker has seen.
     fn recover_migrated_dcid(
         &self,
         src: IpAddr,
@@ -385,15 +481,35 @@ impl QuicConnectionTracker {
         dport: u16,
         payload: &[u8],
     ) -> Option<Vec<u8>> {
-        let (flow, _) = FlowEndpoints::new(src, sport, dst, dport);
+        let (flow, src_is_a_raw) = FlowEndpoints::new(src, sport, dst, dport);
+        let now = Instant::now();
         let mut tracker = self.lock();
+        tracker.sweep_if_due(now);
         let lens: Vec<u8> = tracker.cid_lens.iter().copied().collect();
         for len in lens {
             let Some(candidate) = payload.get(1..1 + usize::from(len)) else {
                 continue;
             };
-            if let Some(&key) = tracker.cids.get(candidate) {
-                tracker.flow_to_connection.insert(flow, key);
+            if let Some(&(key, cid_owner_is_a)) = tracker.cids.get(candidate) {
+                // The matched CID is this packet's DCID: what `dst`
+                // announced as its own SCID, so `dst` plays
+                // `cid_owner_is_a`'s role and `src` (the connection's
+                // only other endpoint) plays the opposite one — from
+                // there, `flow`'s own role assignment follows from which
+                // physical endpoint (src or dst) happens to be `flow.a`.
+                let flow_a_is_role_a = if src_is_a_raw {
+                    !cid_owner_is_a
+                } else {
+                    cid_owner_is_a
+                };
+                if tracker.flow_to_connection.len() < MAX_CONNECTIONS
+                    || tracker.flow_to_connection.contains_key(&flow)
+                {
+                    tracker
+                        .flow_to_connection
+                        .insert(flow, (key, flow_a_is_role_a));
+                    tracker.last_seen.insert(key, now);
+                }
                 return Some(candidate.to_vec());
             }
         }
@@ -401,11 +517,10 @@ impl QuicConnectionTracker {
     }
 
     /// Records `dcid` as this connection's client Initial DCID — see
-    /// [`ConnectionState::client_initial_dcid`]. Idempotent: only ever
-    /// set once per connection (the value can't legitimately change
-    /// mid-connection short of a Retry, which this tracker doesn't
-    /// distinguish, so the first confirmed value wins rather than being
-    /// overwritten by a later, possibly-spurious one).
+    /// [`ConnectionState::client_initial_dcid`]. Idempotent: the value
+    /// can't legitimately change mid-connection short of a Retry (which
+    /// this tracker doesn't distinguish), so the first confirmed value
+    /// wins rather than being overwritten by a later, possibly-spurious one.
     fn record_client_initial_dcid(
         &self,
         src: IpAddr,
@@ -415,8 +530,12 @@ impl QuicConnectionTracker {
         dcid: &[u8],
     ) {
         let (flow, _) = FlowEndpoints::new(src, sport, dst, dport);
+        let now = Instant::now();
         let mut tracker = self.lock();
-        let key = tracker.connection_for(flow);
+        tracker.sweep_if_due(now);
+        let Some((key, _)) = tracker.resolve(flow, now) else {
+            return; // at MAX_CONNECTIONS capacity; see Tracker::resolve
+        };
         let state = tracker.connections.entry(key).or_default();
         if state.client_initial_dcid.is_none() {
             state.client_initial_dcid = Some(dcid.to_vec());
@@ -434,16 +553,18 @@ impl QuicConnectionTracker {
         dport: u16,
     ) -> Option<Vec<u8>> {
         let (flow, _) = FlowEndpoints::new(src, sport, dst, dport);
-        let tracker = self.lock();
-        let key = *tracker.flow_to_connection.get(&flow)?;
+        let now = Instant::now();
+        let mut tracker = self.lock();
+        tracker.sweep_if_due(now);
+        let &(key, _) = tracker.flow_to_connection.get(&flow)?;
+        tracker.last_seen.insert(key, now);
         tracker.connections.get(&key)?.client_initial_dcid.clone()
     }
 }
 
 /// The source/destination address+port 4-tuple, bundled only for
 /// [`handle_quic`] — it needs one more parameter (`tracker`) than a flat
-/// `src, dst, sport, dport` list fits under clippy's argument-count
-/// limit, unlike this pipeline's other UDP-payload dissectors.
+/// `src, dst, sport, dport` list fits under clippy's argument-count limit.
 #[derive(Clone, Copy)]
 pub struct Endpoints {
     pub src: IpAddr,
@@ -453,18 +574,16 @@ pub struct Endpoints {
 }
 
 /// Attempts RFC 9001 §5 decryption of an Initial packet's payload —
-/// trying, in order, "`payload` is the client's own Initial" (its own
-/// `dcid` field is exactly the RFC 9001 §5.2 key-derivation value) and
-/// then "`payload` is the server's reply" (`tracker`'s remembered client
-/// Initial DCID for this flow, if some client Initial packet in it has
-/// already decrypted — a server Initial's own header DCID is the
-/// client's SCID, not the key-derivation value, so it can't be used
-/// directly the way a client packet's can). Records a newly-confirmed
-/// client Initial DCID into `tracker` on the first successful
-/// client-side decrypt. `None` if neither interpretation's AEAD tag
-/// verifies (including simply not having a remembered DCID to try the
-/// second one with yet), or `payload` is too short/malformed to even
-/// locate its Packet Number field.
+/// trying, in order, "`payload` is the client's own Initial" (its `dcid`
+/// field is exactly the RFC 9001 §5.2 key-derivation value) then
+/// "`payload` is the server's reply" (`tracker`'s remembered client
+/// Initial DCID for this flow, if one has already decrypted — a server
+/// Initial's own header DCID is the client's SCID, not the
+/// key-derivation value, so it can't be used directly). Records a
+/// newly-confirmed client Initial DCID into `tracker` on the first
+/// successful client-side decrypt. `None` if neither interpretation's
+/// AEAD tag verifies (including having no remembered DCID to try yet),
+/// or `payload` is too short/malformed to locate its Packet Number field.
 fn try_decrypt_initial(
     payload: &[u8],
     dcid: &[u8],
@@ -498,11 +617,11 @@ fn try_decrypt_initial(
 }
 
 /// Parses a UDP payload as a QUIC packet header and, if recognized, logs
-/// it — additionally attempting RFC 9001 Initial-packet decryption for
-/// an Initial packet (see `try_decrypt_initial`); every other packet
-/// type stays cleartext-fields-only, per the module doc. `tracker`
-/// learns/supplies negotiated connection-ID lengths and client Initial
-/// DCIDs across calls — see [`QuicConnectionTracker`].
+/// it — additionally attempting RFC 9001 Initial-packet decryption (see
+/// `try_decrypt_initial`); every other packet type stays
+/// cleartext-fields-only, per the module doc. `tracker` learns/supplies
+/// negotiated connection-ID lengths and client Initial DCIDs across
+/// calls — see [`QuicConnectionTracker`].
 pub fn handle_quic(
     endpoints: Endpoints,
     payload: &[u8],
@@ -531,11 +650,11 @@ pub fn handle_quic(
 
     let dcid_len = tracker.dcid_len_for(src, sport, dst, dport);
     let packet = match parse_header(payload, dcid_len) {
-        // The 4-tuple wasn't recognized (dcid_len was None) — try RFC
-        // 9000 §9 migration recovery before giving up on this
-        // short-header packet's DCID. When dcid_len *was* known but the
-        // packet still came up empty, that's plain truncation, not a
-        // migration, so there's no point re-trying the same lookup.
+        // 4-tuple wasn't recognized (dcid_len was None) — try RFC 9000
+        // §9 migration recovery before giving up on this short-header
+        // packet's DCID. If dcid_len *was* known but parsing still came
+        // up empty, that's plain truncation, not migration, so there's
+        // no point re-trying the same lookup.
         Some(QuicPacket::Short { dcid: None }) if dcid_len.is_none() => {
             let recovered = tracker.recover_migrated_dcid(src, sport, dst, dport, payload);
             QuicPacket::Short { dcid: recovered }
@@ -545,8 +664,8 @@ pub fn handle_quic(
     };
 
     // Version Negotiation deliberately excluded: it aborts the connection
-    // attempt rather than establishing one, so its `scid` doesn't
-    // predict any future short-header packet's DCID the way a genuine
+    // attempt rather than establishing one, so its `scid` doesn't predict
+    // any future short-header packet's DCID like a genuine
     // Initial/0-RTT/Handshake/Retry packet's does.
     if let QuicPacket::Long { scid, .. } = &packet {
         tracker.record_scid_len(src, sport, dst, dport, scid);
@@ -796,6 +915,34 @@ mod tests {
     }
 
     #[test]
+    fn tracker_caps_the_number_of_distinct_connections_tracked() {
+        let (_, server) = addrs();
+        let tracker = QuicConnectionTracker::new();
+
+        for n in 0..(MAX_CONNECTIONS as u32 + 5) {
+            let client = IpAddr::from(n.to_be_bytes());
+            tracker.record_scid_len(client, 51234, server, 443, &[0xAA; 4]);
+        }
+
+        assert_eq!(
+            tracker.inner.lock().unwrap().flow_to_connection.len(),
+            MAX_CONNECTIONS
+        );
+    }
+
+    #[test]
+    fn tracker_caps_the_number_of_tracked_connection_ids() {
+        let (client, server) = addrs();
+        let tracker = QuicConnectionTracker::new();
+
+        for n in 0..(MAX_TRACKED_CIDS as u32 + 5) {
+            tracker.record_scid_len(client, 51234, server, 443, &n.to_be_bytes());
+        }
+
+        assert_eq!(tracker.inner.lock().unwrap().cids.len(), MAX_TRACKED_CIDS);
+    }
+
+    #[test]
     fn recover_migrated_dcid_finds_a_known_cid_on_an_unrecognized_4_tuple() {
         let (client, server) = addrs();
         let tracker = QuicConnectionTracker::new();
@@ -838,12 +985,64 @@ mod tests {
         );
     }
 
+    /// Migration to a *new IP address* (not just a new port) can flip
+    /// which endpoint sorts first in `FlowEndpoints::new`'s canonical
+    /// ordering. Roles must stay attached to the same physical endpoints
+    /// across that flip, not swap.
+    #[test]
+    fn recover_migrated_dcid_preserves_roles_across_an_address_change_that_flips_the_canonical_order()
+     {
+        let (client, server) = addrs(); // client 10.0.0.1 < server 10.0.0.2
+        let tracker = QuicConnectionTracker::new();
+
+        tracker.record_scid_len(client, 51234, server, 443, &[0xBB; 8]); // client's own SCID
+        tracker.record_scid_len(server, 443, client, 51234, &[0xAA; 6]); // server's own SCID
+        assert_eq!(tracker.dcid_len_for(server, 443, client, 51234), Some(8));
+        assert_eq!(tracker.dcid_len_for(client, 51234, server, 443), Some(6));
+
+        // Client migrates to a new IP numerically GREATER than the
+        // server's — the opposite of the pre-migration ordering.
+        let migrated_client = IpAddr::from([10, 0, 0, 5]);
+        let migrated_port = 61234;
+
+        let mut payload = vec![FIXED_BIT | 0x01];
+        payload.extend_from_slice(&[0xAA; 6]); // the server's already-known SCID
+        payload.extend_from_slice(&[0xBB; 4]);
+        let recovered =
+            tracker.recover_migrated_dcid(migrated_client, migrated_port, server, 443, &payload);
+        assert_eq!(recovered, Some(vec![0xAA; 6]));
+
+        // Despite the flipped address ordering, roles stay attached to
+        // the same physical endpoints: the migrated client still gets the
+        // DCID length the SERVER announced, and vice versa.
+        assert_eq!(
+            tracker.dcid_len_for(migrated_client, migrated_port, server, 443),
+            Some(6),
+        );
+        assert_eq!(
+            tracker.dcid_len_for(server, 443, migrated_client, migrated_port),
+            Some(8),
+        );
+
+        // A fresh long-header packet from the migrated client must update
+        // the CLIENT's own slot, not the server's.
+        tracker.record_scid_len(migrated_client, migrated_port, server, 443, &[0xCC; 4]);
+        assert_eq!(
+            tracker.dcid_len_for(server, 443, migrated_client, migrated_port),
+            Some(4),
+        );
+        assert_eq!(
+            tracker.dcid_len_for(migrated_client, migrated_port, server, 443),
+            Some(6),
+            "the server's own SCID length must be untouched by the client's post-migration announcement",
+        );
+    }
+
     /// End-to-end through `handle_quic`: after the server's Initial
-    /// announces its SCID, a short-header packet arriving from the
-    /// *same* client but a *different* source port (simulating RFC 9000
-    /// §9 migration to a new network path) still gets its Destination
-    /// Connection ID recognized, instead of `handle_quic`'s dcid_len_for
-    /// lookup alone reporting it as an unparseable unknown flow.
+    /// announces its SCID, a short-header packet from the same client on
+    /// a different source port (RFC 9000 §9 migration) still gets its
+    /// Destination Connection ID recognized, instead of the
+    /// dcid_len_for lookup alone reporting an unparseable unknown flow.
     #[test]
     fn handle_quic_recognizes_a_migrated_flow_by_connection_id() {
         let (client, server) = addrs();
@@ -908,11 +1107,10 @@ mod tests {
 
     /// End-to-end through `handle_quic` itself (not just `parse_header`/
     /// `QuicConnectionTracker` in isolation): the server's Initial
-    /// response announces its own 6-byte SCID, and a short-header packet
-    /// the client later sends the server should be recognized with a
-    /// Destination Connection ID of that same length — proving the
-    /// lookup-before-parse, record-after-parse orchestration inside
-    /// `handle_quic` is wired to the right flow and direction.
+    /// announces its 6-byte SCID, and a later client short-header packet
+    /// is recognized with a Destination Connection ID of that length —
+    /// proving the lookup-before-parse, record-after-parse orchestration
+    /// is wired to the right flow and direction.
     #[test]
     fn handle_quic_learns_a_scid_and_applies_it_to_a_later_short_header_packet() {
         let (client, server) = addrs();
@@ -965,11 +1163,11 @@ mod tests {
     /// `try_decrypt_initial` — its offset arithmetic (`after_scid`,
     /// [`initial_pn_offset_and_length`]) and [`QuicConnectionTracker`]
     /// wiring, not `quic_crypto`'s crypto primitives (already verified
-    /// in isolation there). The two packets are a real illustration of
-    /// why a remembered client Initial DCID is necessary at all: the
-    /// server packet's own header DCID field (the client's empty SCID
-    /// from the A.2 example) is *not* the RFC 9001 §5.2 key-derivation
-    /// value — only the remembered one from the client packet is.
+    /// there). The two packets illustrate why a remembered client
+    /// Initial DCID is necessary at all: the server packet's own header
+    /// DCID (the client's empty SCID from the A.2 example) is *not* the
+    /// RFC 9001 §5.2 key-derivation value — only the remembered one from
+    /// the client packet is.
     #[test]
     fn try_decrypt_initial_decrypts_both_directions_of_a_real_handshake() {
         let (client, server) = addrs();
@@ -1031,19 +1229,19 @@ mod tests {
         )
         .expect("client Initial decrypts using its own DCID field");
         assert_eq!(client_plaintext.len(), 1162); // 1182 (Length) - 4 (pn) - 16 (tag)
-        // Full byte match is already covered by quic_crypto's own test of
-        // the same vector; this module's addition is the offset
-        // arithmetic and tracker wiring around it, checked below.
+        // Full byte match is covered by quic_crypto's own test of this
+        // vector; this module's addition is the offset arithmetic and
+        // tracker wiring, checked below.
         assert_eq!(
             tracker.client_initial_dcid_for(client, 51234, server, 443),
             Some(client_dcid)
         );
 
-        // The server's reply: its own header DCID (the client's empty
-        // SCID from the packet above) is deliberately *not* passed as
-        // `dcid` here as if it were the key-derivation value — only
-        // `tracker`'s remembered one is, exactly as `try_decrypt_initial`
-        // itself does internally when the "own DCID" attempt fails.
+        // The server's reply: its header DCID (the client's empty SCID
+        // from above) is deliberately *not* passed as `dcid` here —
+        // only `tracker`'s remembered one is, exactly as
+        // `try_decrypt_initial` does internally when the "own DCID"
+        // attempt fails.
         let server_protected = unhex(concat!(
             "cf000000010008f067a5502a4262b5004075c0d95a482cd0991cd25b0aac406a",
             "5816b6394100f37a1c69797554780bb38cc5a99f5ede4cf73c3ec2493a1839b3",

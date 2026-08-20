@@ -1,18 +1,18 @@
 # net_toolkit
 
-A workspace of independent, focused networking tools in Rust, each usable as
-a standalone binary and (where it has a `src/lib.rs`) as a library crate.
-Nothing here simulates hardware or protocol behavior it doesn't actually
-implement — see each crate's README for what's real versus a documented
-extension point.
+A workspace of independent, focused networking tools in Rust, each usable
+as a library crate. Nothing here simulates hardware or protocol behavior
+it doesn't actually implement — see each crate's README for what's real
+versus a documented extension point.
 
 | Crate | What it does |
-|---|---|
-| [`net_sniffer`](net_sniffer) | Cross-platform packet sniffer: protocol dissection (Ethernet, ARP, IPv4/IPv6, TCP, UDP, ICMP/ICMPv6, DNS, HTTP), flow tracking, `.pcap` export. |
+| --- | --- |
+| [`net_mdns`](net_mdns) | mDNS (RFC 6762) / DNS-SD (RFC 6763) service discovery — browse for services and advertise your own over real multicast. |
+| [`net_sniffer`](net_sniffer) | Cross-platform packet sniffer: protocol dissection (Ethernet, ARP, IPv4/IPv6, TCP, UDP, ICMP/ICMPv6, DNS, mDNS, DHCP, HTTP, TLS, QUIC), flow tracking, `.pcap` export. |
 | [`net_ssh_guard`](net_ssh_guard) | SSH brute-force guard — tails an sshd auth log and bans offending IPs via nftables or, on Linux, eBPF/XDP, with GeoIP-aware and subnet-escalation policy. |
 | [`net_wireless`](net_wireless) | Protocol logic and host-driver bindings for a dozen wireless modes: BLE, LoRaWAN, 6LoWPAN, Zigbee/EZSP, Thread, NFC, cellular, and more. |
 | [`net_rf_mapper`](net_rf_mapper) | Renders RF signal-strength readings as a live 3D voxel map (`wgpu` + `winit`). |
-| [`net_rns_file_transfer`](net_rns_file_transfer) | A Reticulum (RNS) file transfer client (`netft`), driving the RNS Python library over a JSON bridge subprocess. |
+| [`net_rns_file_transfer`](net_rns_file_transfer) | A Reticulum (RNS) file transfer client library, driving the RNS Python library over a JSON bridge subprocess. |
 | [`rns_bridge`](rns_bridge) | The Python sidecar `net_rns_file_transfer` drives — RNS has no Rust implementation, so this wraps upstream RNS's Link/Resource API as a stdio JSON protocol. |
 
 ## Building
@@ -22,9 +22,10 @@ cargo build --workspace
 ```
 
 Some crates are platform-gated where there's no cross-platform equivalent to
-stub around — `net_sniffer`'s live capture backend and `net_ssh_guard`'s
-eBPF/XDP enforcement are both `cfg(not(target_os = "windows"))` /
-`cfg(target_os = "linux")` respectively. Everything still builds and its
+stub around — `net_sniffer`'s live capture backend defaults to
+`cfg(not(target_os = "windows"))` (Windows can opt in via its `npcap`
+feature), and `net_ssh_guard`'s eBPF/XDP enforcement is
+`cfg(target_os = "linux")`. Everything still builds and its
 platform-independent modules still test elsewhere; see each crate's README
 for specifics.
 
@@ -40,10 +41,19 @@ pip install -r rns_bridge/requirements.txt
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```
 
-`net_wireless` also ships `cargo-fuzz` targets under `net_wireless/fuzz/`;
-see that crate's README for running them.
+The last one isn't optional: a broken rustdoc intra-doc link (pointing at
+something private/renamed/removed) doesn't fail `build`/`clippy`/`test`/
+`fmt`, only `cargo doc`. `scripts/ci.sh` runs all four, matching CI's
+`linux` job.
+
+`net_wireless`, `net_sniffer`, and `net_rns_file_transfer` also ship
+`cargo-fuzz` targets under their own `fuzz/`; see each crate's
+`fuzz/README.md` for running them by hand, or
+[`fuzz-scheduled.yml`](.github/workflows/fuzz-scheduled.yml) for the
+weekly scheduled run (`workflow_dispatch` to trigger it manually).
 
 ## MSRV
 

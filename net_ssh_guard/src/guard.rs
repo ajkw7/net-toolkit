@@ -36,17 +36,65 @@ pub fn run(config_path: &str, dry_run: bool) -> anyhow::Result<()> {
         log::info!("--dry-run: bans/unbans will be logged but not applied");
     }
 
+    let (mut state, geoip) = build_initial_state(&cfg, dry_run);
+    let running = install_ctrlc_handler()?;
+
+    const MAX_LOG_READ_BYTES: u64 = 4 * 1024 * 1024;
+
+    let log_file = cfg.log_file.clone();
+    let callback_log_file = log_file.clone();
+    let ban_duration = (cfg.ban_seconds > 0).then(|| Duration::from_secs(cfg.ban_seconds));
+
+    // Seeded to the log's current length (tail, not replay) — starting at
+    // 0 would trip the threshold for every past offender on startup.
+    let mut read_offset: u64 = std::fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
+    // Seeded alongside `read_offset` so a rotation that happens before
+    // the very first tick is still detected relative to the file that
+    // was actually open at startup.
+    let mut last_identity: Option<(u64, u64)> = std::fs::metadata(&log_file)
+        .ok()
+        .as_ref()
+        .and_then(file_identity);
+
+    // Reused across every callback tick instead of allocating fresh — this
+    // fires on every log-write event, potentially many times per second
+    // during the exact brute-force flood this tool exists to catch.
+    let mut read_buf: Vec<u8> = Vec::new();
+    let mut line_buf = String::new();
+
+    watcher::watch_file(&log_file, running, move || {
+        on_watch_tick(WatchTick {
+            state: &mut state,
+            cfg: &cfg,
+            allowlist: &allowlist,
+            geoip: &geoip,
+            log_file: &callback_log_file,
+            max_log_read_bytes: MAX_LOG_READ_BYTES,
+            read_offset: &mut read_offset,
+            last_identity: &mut last_identity,
+            read_buf: &mut read_buf,
+            line_buf: &mut line_buf,
+            ban_duration,
+            dry_run,
+        });
+    })
+    .with_context(|| format!("watching {}", log_file))?;
+
+    Ok(())
+}
+
+/// Builds the nftables/eBPF-backed [`BanEnforcer`] and empty tracking
+/// state `run` starts from, plus the GeoIP database if one is configured.
+fn build_initial_state(cfg: &Config, dry_run: bool) -> (BanState, Option<GeoIp>) {
     let nft = Nft {
         family: cfg.nft_family.clone(),
         table: cfg.nft_table.clone(),
         set: cfg.nft_set.clone(),
     };
-
     let geoip = load_geoip(&cfg.geoip_db);
-
     let ssh_bpf = attach_and_configure_bpf(&cfg.interface, &cfg.xdp);
 
-    let mut state = BanState {
+    let state = BanState {
         attempts: HashMap::new(),
         subnet_attempts: HashMap::new(),
         enforcer: BanEnforcer {
@@ -57,82 +105,85 @@ pub fn run(config_path: &str, dry_run: bool) -> anyhow::Result<()> {
             dry_run,
         },
     };
+    (state, geoip)
+}
 
+/// Installs a Ctrl+C handler that clears the returned flag, the signal
+/// `watcher::watch_file`'s loop watches to know when to stop.
+fn install_ctrlc_handler() -> anyhow::Result<Arc<AtomicBool>> {
     let running = Arc::new(AtomicBool::new(true));
-    {
-        let running = running.clone();
-        ctrlc::set_handler(move || {
-            log::info!("shutdown signal received");
-            running.store(false, Ordering::SeqCst);
-        })
-        .context("registering Ctrl+C handler")?;
+    let handler_flag = running.clone();
+    ctrlc::set_handler(move || {
+        log::info!("shutdown signal received");
+        handler_flag.store(false, Ordering::SeqCst);
+    })
+    .context("registering Ctrl+C handler")?;
+    Ok(running)
+}
+
+/// Everything one [`watcher::watch_file`] tick needs — grouped so the
+/// closure in [`run`] stays a single call instead of threading a dozen
+/// captured locals through by hand.
+struct WatchTick<'a> {
+    state: &'a mut BanState,
+    cfg: &'a Config,
+    allowlist: &'a [IpNetwork],
+    geoip: &'a Option<GeoIp>,
+    log_file: &'a str,
+    max_log_read_bytes: u64,
+    read_offset: &'a mut u64,
+    last_identity: &'a mut Option<(u64, u64)>,
+    read_buf: &'a mut Vec<u8>,
+    line_buf: &'a mut String,
+    ban_duration: Option<Duration>,
+    dry_run: bool,
+}
+
+/// One watcher tick: sweeps expired state, runs XDP auto-ban, then parses
+/// and reacts to any new log lines. `t.cfg` is re-read every call (instead
+/// of `run` pre-extracting its fields) since it's cheap and this is the
+/// only place that needs them.
+fn on_watch_tick(t: WatchTick) {
+    let now = Instant::now();
+    t.state.enforcer.sweep_expired(t.ban_duration);
+    t.state.enforcer.sweep_stale_failed_bans();
+    sweep_stale_attempts(&mut t.state.attempts, now, t.cfg.window_seconds);
+    sweep_stale_subnet_attempts(&mut t.state.subnet_attempts, now, t.cfg.window_seconds);
+
+    let policy = BanPolicy {
+        window: Duration::from_secs(t.cfg.window_seconds),
+        threshold: t.cfg.threshold,
+        allowlist: t.allowlist,
+        ipv4_mask: t.cfg.ipv4_mask,
+        ipv6_mask: t.cfg.ipv6_mask,
+        dry_run: t.dry_run,
+        subnet_threshold: t.cfg.subnet_threshold,
+        subnet_mask: t.cfg.subnet_mask,
+        subnet_mask_v6: t.cfg.subnet_mask_v6,
+    };
+
+    if t.cfg.xdp.syn_threshold > 0 {
+        apply_xdp_autoban(
+            &mut t.state.enforcer,
+            &policy,
+            t.cfg.xdp.syn_threshold,
+            t.geoip,
+        );
     }
 
-    const MAX_LOG_READ_BYTES: u64 = 4 * 1024 * 1024;
+    let got_new_lines = advance_log_read(
+        t.log_file,
+        t.max_log_read_bytes,
+        t.read_offset,
+        t.last_identity,
+        t.read_buf,
+        t.line_buf,
+    );
+    if !got_new_lines {
+        return;
+    }
 
-    let log_file = cfg.log_file.clone();
-    let callback_log_file = log_file.clone();
-
-    let window_seconds = cfg.window_seconds;
-    let threshold = cfg.threshold;
-    let ipv4_mask = cfg.ipv4_mask;
-    let ipv6_mask = cfg.ipv6_mask;
-    let subnet_threshold = cfg.subnet_threshold;
-    let subnet_mask = cfg.subnet_mask;
-    let subnet_mask_v6 = cfg.subnet_mask_v6;
-    let ban_duration = (cfg.ban_seconds > 0).then(|| Duration::from_secs(cfg.ban_seconds));
-    let xdp_syn_threshold = cfg.xdp.syn_threshold;
-
-    // Seeded to the log's current length (tail, not replay) — starting
-    // at 0 would stamp the whole retained log history with one instant
-    // and trip the threshold for every past offender on startup.
-    let mut read_offset: u64 = std::fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
-
-    // Scratch buffers for `read_new_lines`, reused across every tick of the
-    // callback below instead of each call allocating fresh — this callback
-    // fires on every log-write notify event, potentially many times per
-    // second during the exact brute-force flood this tool exists to catch.
-    let mut read_buf: Vec<u8> = Vec::new();
-    let mut line_buf = String::new();
-
-    watcher::watch_file(&log_file, running, move || {
-        let now = Instant::now();
-        state.enforcer.sweep_expired(ban_duration);
-        sweep_stale_attempts(&mut state.attempts, now, window_seconds);
-        sweep_stale_subnet_attempts(&mut state.subnet_attempts, now, window_seconds);
-
-        let policy = BanPolicy {
-            window: Duration::from_secs(window_seconds),
-            threshold,
-            allowlist: &allowlist,
-            ipv4_mask,
-            ipv6_mask,
-            dry_run,
-            subnet_threshold,
-            subnet_mask,
-            subnet_mask_v6,
-        };
-
-        if xdp_syn_threshold > 0 {
-            apply_xdp_autoban(&mut state.enforcer, &policy, xdp_syn_threshold, &geoip);
-        }
-
-        let got_new_lines = advance_log_read(
-            &callback_log_file,
-            MAX_LOG_READ_BYTES,
-            &mut read_offset,
-            &mut read_buf,
-            &mut line_buf,
-        );
-        if !got_new_lines {
-            return;
-        }
-
-        process_new_lines(&line_buf, &mut state, &policy, &geoip);
-    })
-    .with_context(|| format!("watching {}", log_file))?;
-
-    Ok(())
+    process_new_lines(t.line_buf, t.state, &policy, t.geoip);
 }
 
 /// `None` if `path` is empty or fails to load — never blocks startup.
@@ -149,8 +200,8 @@ fn load_geoip(path: &str) -> Option<GeoIp> {
     }
 }
 
-/// `None` on any failure — eBPF is a second, optional signal; a failed
-/// attach must not stop the log-parsing + nftables path from starting.
+/// `None` on any failure — eBPF is a second, optional signal, so a
+/// failed attach must not block the log-parsing + nftables path.
 fn attach_and_configure_bpf(interface: &str, xdp: &XdpConfig) -> Option<bpf::SshGuardBpf<'static>> {
     let mut ssh_bpf = match bpf::SshGuardBpf::load_and_attach(interface) {
         Ok(ssh_bpf) => ssh_bpf,
@@ -186,23 +237,61 @@ fn attach_and_configure_bpf(interface: &str, xdp: &XdpConfig) -> Option<bpf::Ssh
     Some(ssh_bpf)
 }
 
+/// A file's identity, stable across the file's own writes/truncation but
+/// distinct from any other file even one recreated at the same path
+/// (`logrotate`'s default `create` mode: rename the old file away, then
+/// create a brand-new one at the same path with a new inode) — unlike
+/// `copytruncate`-style rotation (truncate the *same* file in place),
+/// `advance_log_read`'s own "did it shrink" check can't detect this on
+/// its own, since the new file can easily already hold as many bytes as
+/// `read_offset` by the time the next tick runs.
+///
+/// `(device_or_volume, inode_or_file_index)`; `None` when this platform's
+/// filesystem doesn't report one (falls back to the shrink-only check).
+#[cfg(unix)]
+fn file_identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+/// See the `#[cfg(unix)]` overload's doc comment. `file_index`/
+/// `volume_serial_number` would give a true unique identity pair like
+/// Unix's `(dev, ino)`, but both require the unstable `windows_by_handle`
+/// std feature; `creation_time` (stable, 100ns-resolution FILETIME) is a
+/// close enough proxy — a same-path file recreated by rotation gets a
+/// fresh creation time essentially always.
+#[cfg(windows)]
+fn file_identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::windows::fs::MetadataExt;
+    Some((meta.creation_time(), 0))
+}
+
+/// See the `#[cfg(unix)]` overload's doc comment.
+#[cfg(not(any(unix, windows)))]
+fn file_identity(_meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
 /// Returns whether `line_buf` now has new lines worth processing —
 /// `false` on an idle tick or a failed read (already logged).
 fn advance_log_read(
     log_file: &str,
     max_bytes: u64,
     read_offset: &mut u64,
+    last_identity: &mut Option<(u64, u64)>,
     read_buf: &mut Vec<u8>,
     line_buf: &mut String,
 ) -> bool {
     use std::io::{Seek, SeekFrom};
 
-    // `watch_file` invokes this on every 1-second idle tick regardless of
-    // file activity, so a quiescent auth log would otherwise still pay
-    // open+fstat+seek+close every second forever. A path stat is one
-    // syscall and, on the common no-change tick, is all this needs — any
-    // other outcome (grown, shrunk/rotated, or the stat itself failing)
-    // falls through to the exact logic below, unchanged.
+    // `watch_file` calls this every 1-second idle tick regardless of
+    // activity, so a quiescent log would otherwise pay open+fstat+seek+
+    // close forever. One stat covers the common no-change case; any other
+    // outcome falls through to the full logic below, unchanged. Identity
+    // isn't checked here — a same-tick rotation that also happens to
+    // leave the new file exactly `*read_offset` bytes long has nothing
+    // to read yet either way, and the slow path below catches the
+    // rotation as soon as the new file actually grows.
     if let Ok(meta) = std::fs::metadata(log_file)
         && meta.len() == *read_offset
     {
@@ -217,15 +306,20 @@ fn advance_log_read(
         }
     };
 
-    let len = match file.metadata() {
-        Ok(meta) => meta.len(),
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
         Err(err) => {
             log::warn!("failed statting {log_file}: {err}");
             return false;
         }
     };
+    let len = meta.len();
 
-    if len < *read_offset {
+    let identity = file_identity(&meta);
+    let rotated = matches!((*last_identity, identity), (Some(prev), Some(curr)) if prev != curr);
+    *last_identity = identity;
+
+    if rotated || len < *read_offset {
         *read_offset = 0;
     }
 
@@ -251,25 +345,20 @@ fn advance_log_read(
 }
 
 /// Reads up to `max_bytes` from `file` (already seeked to the desired
-/// start) into `scratch`, decodes the whole lines found into `contents`,
-/// and returns the number of bytes to advance the read offset by. Reads
-/// raw bytes rather than `read_to_string`: an sshd username is
-/// attacker-controlled and need not be valid UTF-8, and `read_to_string`
-/// fails outright on one bad byte — since the caller only advances its
-/// offset by the amount this returns, a hard failure there would make
-/// the next tick reopen the file, seek to the exact same offset, and hit
-/// the same bytes again, wedging the tailer on that offset forever.
-/// `max_bytes` bounds the read regardless of how large a backlog piled
-/// up since the last read. Only whole lines are included — a trailing
-/// fragment (the writer hasn't flushed its terminating '\n' yet, or the
-/// read was truncated by `max_bytes`) is left for the next call so it's
-/// re-read complete rather than the line being silently skipped as an
-/// unparsed partial.
+/// start) into `scratch`, decodes whole lines into `contents`, and
+/// returns the byte count to advance the read offset by.
 ///
-/// `scratch` and `contents` are caller-owned buffers, cleared and reused
-/// here rather than allocated fresh, since this runs on every watcher
-/// tick — potentially many times per second during the exact log flood
-/// this tool exists to detect.
+/// Reads raw bytes, not `read_to_string`: an sshd username is
+/// attacker-controlled and need not be valid UTF-8, and one bad byte
+/// would fail the read outright — since the offset only advances by
+/// what this returns, that failure would wedge the tailer, re-reading
+/// the same bytes forever. Only whole lines are returned; a trailing
+/// unflushed or `max_bytes`-truncated fragment is left for the next call
+/// so it's re-read complete rather than silently skipped as a partial.
+///
+/// `scratch`/`contents` are caller-owned and reused, not allocated
+/// fresh, since this runs on every watcher tick — potentially many times
+/// per second during the exact log flood this tool exists to detect.
 fn read_new_lines(
     file: &mut std::fs::File,
     max_bytes: u64,
@@ -287,9 +376,9 @@ fn read_new_lines(
     };
     scratch.truncate(complete_len);
 
-    // The doc comment's core promise: only whole lines go back, so the
-    // caller's offset always advances to a line boundary and a trailing
-    // fragment is never handed to the parser as if it were complete.
+    // Core promise of this fn: only whole lines go back, so the offset
+    // always advances to a line boundary and no fragment reaches the
+    // parser looking complete.
     debug_assert!(
         scratch.is_empty() || scratch.last() == Some(&b'\n'),
         "read_new_lines must only return whole, newline-terminated lines"
@@ -297,12 +386,10 @@ fn read_new_lines(
 
     contents.clear();
     match std::str::from_utf8(scratch) {
-        // The common case (a well-formed log) needs no extra copy beyond
-        // what `push_str` does into the reused buffer.
+        // Well-formed log: no extra copy beyond `push_str` itself.
         Ok(text) => contents.push_str(text),
         // Attacker-controlled bytes (e.g. a crafted username) can be
-        // invalid UTF-8; fall back to the lossy, replacement-char path
-        // only when that's actually needed.
+        // invalid UTF-8; fall back to lossy replacement only when needed.
         Err(_) => contents.push_str(&String::from_utf8_lossy(scratch)),
     }
 
@@ -324,12 +411,22 @@ fn log_ban(geoip: &Option<GeoIp>, ip: IpAddr, network: IpNetwork, dry_run: bool)
     }
 }
 
-/// How long to wait before retrying `nft add` for a network whose last
-/// attempt failed. Without this, a stuck/misbehaving `nft` (each call
-/// already allowed up to `NFT_TIMEOUT` to finish) gets re-invoked
-/// synchronously on every subsequent matching log line for the same
-/// still-unbanned offender, stalling the single log-parsing thread.
+/// Wait before retrying `nft add` after a failure. Without this, a
+/// stuck `nft` would get re-invoked synchronously on every subsequent
+/// log line for the same offender, stalling the log-parsing thread.
 const BAN_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// A `failed_bans` entry older than this is evicted regardless of
+/// whether `network` is ever retried again. Unlike `bans`, nothing else
+/// prunes a failed-ban record for a network that's never seen again —
+/// if `nft` is persistently failing (wrong table, missing privileges,
+/// netlink lock contention, ...) while the host is exposed to ordinary
+/// internet background-radiation scanning, every distinct, never-
+/// repeating offending IP that fails to ban would otherwise leave a
+/// permanent entry, growing this map without bound for as long as the
+/// process runs. A generous multiple of [`BAN_RETRY_COOLDOWN`] so this
+/// doesn't discard a failure still being actively retried.
+const FAILED_BAN_RETENTION: Duration = Duration::from_secs(300);
 
 /// `bpf_ip` records whether `ban` actually made an eBPF entry, so sweep
 /// doesn't re-derive that from `prefix == 32` and unban one that was
@@ -435,6 +532,17 @@ impl BanEnforcer {
             log::info!("{prefix} {network}");
         }
     }
+
+    /// Evicts `failed_bans` entries older than [`FAILED_BAN_RETENTION`] —
+    /// see that constant's doc comment for why this is needed at all.
+    /// Independent of [`Self::sweep_expired`]'s own `ban_duration`
+    /// config: runs every tick regardless of whether successful bans are
+    /// ever configured to expire.
+    fn sweep_stale_failed_bans(&mut self) {
+        let now = Instant::now();
+        self.failed_bans
+            .retain(|_, &mut failed_at| now.duration_since(failed_at) < FAILED_BAN_RETENTION);
+    }
 }
 
 /// Static per-run ban policy, derived once from `Config` — grouped so
@@ -470,84 +578,99 @@ fn process_new_lines(
         let Some(login) = parser::parse(line) else {
             continue;
         };
-        let ip = login.ip;
-
-        let now = Instant::now();
-
-        let list = state.attempts.entry(ip).or_default();
-
-        list.push(now);
-
-        list.retain(|timestamp| now.duration_since(*timestamp) < policy.window);
-
-        if list.len() < policy.threshold {
-            continue;
-        }
-
-        if policy.allowlist.iter().any(|net| net.contains(ip)) {
-            log::debug!("{ip} exceeded threshold but is allowlisted; not banning");
-            list.clear();
-            continue;
-        }
-
-        let mask = match ip {
-            IpAddr::V4(_) => policy.ipv4_mask,
-            IpAddr::V6(_) => policy.ipv6_mask,
-        };
-
-        let Ok(network) = cidr::subnet(ip, mask) else {
-            continue;
-        };
-
-        // A wide enough ipv4_mask/ipv6_mask can ban allowlisted
-        // hosts that never themselves offended.
-        if policy
-            .allowlist
-            .iter()
-            .any(|net| cidr::overlaps(net, &network))
-        {
-            log::warn!(
-                "{ip} exceeded threshold but banning {network} would cover an \
-                 allowlisted network; skipping"
-            );
-            list.clear();
-            continue;
-        }
-
-        // Already covered by a wider ban (e.g. subnet escalation).
-        if state.enforcer.covers(ip) {
-            list.clear();
-            continue;
-        }
-
-        // eBPF's map is exact-match only, so only a full-width host
-        // ban (/32, /128) has a matching in-kernel entry.
-        let bpf_ip = match ip {
-            IpAddr::V4(addr) if mask == 32 => Some(addr),
-            _ => None,
-        };
-
-        if state.enforcer.ban(network, bpf_ip) {
-            list.clear();
-            log_ban(geoip, ip, network, policy.dry_run);
-        }
-
-        if policy.subnet_threshold > 0 {
-            let subnet_mask = match ip {
-                IpAddr::V4(_) => policy.subnet_mask,
-                IpAddr::V6(_) => policy.subnet_mask_v6,
-            };
-
-            apply_subnet_escalation(state, policy, ip, subnet_mask, now);
-        }
+        process_login_attempt(state, policy, geoip, login.ip);
     }
 }
 
+/// Records one failed-login attempt, then bans `ip` (or escalates to a
+/// subnet ban) once `policy.threshold` is exceeded within `policy.window`.
+fn process_login_attempt(
+    state: &mut BanState,
+    policy: &BanPolicy,
+    geoip: &Option<GeoIp>,
+    ip: IpAddr,
+) {
+    let now = Instant::now();
+    let list = state.attempts.entry(ip).or_default();
+    list.push(now);
+    list.retain(|timestamp| now.duration_since(*timestamp) < policy.window);
+    if list.len() < policy.threshold {
+        return;
+    }
+
+    let Some((network, bpf_ip)) = resolve_ban_target(policy, ip) else {
+        list.clear();
+        return;
+    };
+
+    // Already covered by a wider ban (e.g. subnet escalation).
+    if state.enforcer.covers(ip) {
+        list.clear();
+        return;
+    }
+
+    if state.enforcer.ban(network, bpf_ip) {
+        list.clear();
+        log_ban(geoip, ip, network, policy.dry_run);
+    }
+
+    if policy.subnet_threshold > 0 {
+        let subnet_mask = match ip {
+            IpAddr::V4(_) => policy.subnet_mask,
+            IpAddr::V6(_) => policy.subnet_mask_v6,
+        };
+        apply_subnet_escalation(state, policy, ip, subnet_mask, now);
+    }
+}
+
+/// Resolves the network to ban for `ip` under `policy` (plus its exact
+/// eBPF-map IP, if this ban is full-width), or `None` if banning should be
+/// skipped because it's covered by an allowlist — directly, or because
+/// the derived network would swallow one.
+fn resolve_ban_target(policy: &BanPolicy, ip: IpAddr) -> Option<(IpNetwork, Option<Ipv4Addr>)> {
+    if policy.allowlist.iter().any(|net| net.contains(ip)) {
+        log::debug!("{ip} exceeded threshold but is allowlisted; not banning");
+        return None;
+    }
+
+    let mask = match ip {
+        IpAddr::V4(_) => policy.ipv4_mask,
+        IpAddr::V6(_) => policy.ipv6_mask,
+    };
+
+    let Ok(network) = cidr::subnet(ip, mask) else {
+        return None;
+    };
+
+    // A wide enough ipv4_mask/ipv6_mask can ban allowlisted
+    // hosts that never themselves offended.
+    if policy
+        .allowlist
+        .iter()
+        .any(|net| cidr::overlaps(net, &network))
+    {
+        log::warn!(
+            "{ip} exceeded threshold but banning {network} would cover an \
+             allowlisted network; skipping"
+        );
+        return None;
+    }
+
+    // eBPF's map is exact-match only, so only a full-width host
+    // ban (/32, /128) has a matching in-kernel entry.
+    let bpf_ip = match ip {
+        IpAddr::V4(addr) if mask == 32 => Some(addr),
+        _ => None,
+    };
+
+    Some((network, bpf_ip))
+}
+
 /// Bans `ip`'s `subnet_mask`-sized network once `subnet_threshold` distinct
-/// offenders have been seen within it. Each offender's own timestamp ages
-/// out individually (see `sweep_stale_subnet_attempts`), so the count
-/// reflects distinct offenders within the trailing window rather than an
-/// idle timer that a single repeat offender can keep alive forever.
+/// offenders are seen within it. Each offender's timestamp ages out
+/// individually (`sweep_stale_subnet_attempts`), so the count reflects
+/// distinct offenders in the trailing window, not an idle timer a single
+/// repeat offender could keep alive forever.
 fn apply_subnet_escalation(
     state: &mut BanState,
     policy: &BanPolicy,
@@ -597,14 +720,12 @@ fn apply_subnet_escalation(
     }
 }
 
-/// Bans any source whose in-kernel SYN counter (`ip_map`, snapshotted via
-/// `poll_attempts`) has reached `threshold`, through the same nft/eBPF
-/// ban-and-expire path used for log-based detections (`BanEnforcer::ban`
-/// / `sweep_expired`). Keeping the ban *decision* in Rust rather than in
-/// ssh_monitor.bpf.c means a kernel-observed SYN flood and a
-/// log-observed auth failure are tracked, banned, and later unbanned
-/// through one codepath instead of the kernel needing its own
-/// (previously permanent, never-expiring) ban bookkeeping.
+/// Bans any source whose in-kernel SYN counter (`ip_map`, via
+/// `poll_attempts`) reached `threshold`, through the same nft/eBPF
+/// ban-and-expire path as log-based detections (`BanEnforcer::ban` /
+/// `sweep_expired`). Keeping the ban *decision* in Rust means a
+/// kernel-observed SYN flood and a log-observed auth failure share one
+/// ban/unban codepath, instead of the kernel needing its own bookkeeping.
 fn apply_xdp_autoban(
     enforcer: &mut BanEnforcer,
     policy: &BanPolicy,
@@ -624,45 +745,54 @@ fn apply_xdp_autoban(
     };
 
     for info in attempts {
-        if info.count < threshold {
-            continue;
+        if info.count >= threshold {
+            apply_xdp_autoban_one(enforcer, policy, geoip, info);
         }
+    }
+}
 
-        let ip = IpAddr::V4(info.source);
+/// Bans one eBPF-reported SYN-flood source, unless it's allowlisted or
+/// already covered by an existing ban. See [`apply_xdp_autoban`].
+fn apply_xdp_autoban_one(
+    enforcer: &mut BanEnforcer,
+    policy: &BanPolicy,
+    geoip: &Option<GeoIp>,
+    info: bpf::AttemptInfo,
+) {
+    let ip = IpAddr::V4(info.source);
 
-        if policy.allowlist.iter().any(|net| net.contains(ip)) {
-            continue;
-        }
+    if policy.allowlist.iter().any(|net| net.contains(ip)) {
+        return;
+    }
 
-        let Ok(network) = cidr::subnet(ip, policy.ipv4_mask) else {
-            continue;
-        };
+    let Ok(network) = cidr::subnet(ip, policy.ipv4_mask) else {
+        return;
+    };
 
-        // A wide enough ipv4_mask can ban allowlisted hosts that never
-        // themselves offended.
-        if policy
-            .allowlist
-            .iter()
-            .any(|net| cidr::overlaps(net, &network))
-        {
-            log::warn!(
-                "{ip} exceeded the in-kernel SYN threshold but banning {network} would cover \
-                 an allowlisted network; skipping"
-            );
-            continue;
-        }
+    // A wide enough ipv4_mask can ban allowlisted hosts that never
+    // themselves offended.
+    if policy
+        .allowlist
+        .iter()
+        .any(|net| cidr::overlaps(net, &network))
+    {
+        log::warn!(
+            "{ip} exceeded the in-kernel SYN threshold but banning {network} would cover \
+             an allowlisted network; skipping"
+        );
+        return;
+    }
 
-        if enforcer.covers(ip) {
-            continue; // already covered by a wider ban
-        }
+    if enforcer.covers(ip) {
+        return; // already covered by a wider ban
+    }
 
-        // eBPF's map is exact-match only, so only a full-width host ban
-        // (/32) has a matching in-kernel banned_map entry.
-        let bpf_ip = (policy.ipv4_mask == 32).then_some(info.source);
+    // eBPF's map is exact-match only, so only a full-width host ban
+    // (/32) has a matching in-kernel banned_map entry.
+    let bpf_ip = (policy.ipv4_mask == 32).then_some(info.source);
 
-        if enforcer.ban(network, bpf_ip) {
-            log_ban(geoip, ip, network, policy.dry_run);
-        }
+    if enforcer.ban(network, bpf_ip) {
+        log_ban(geoip, ip, network, policy.dry_run);
     }
 }
 
@@ -703,6 +833,61 @@ mod tests {
         file.write_all(contents).expect("write temp file");
         file.seek(SeekFrom::Start(0)).expect("seek temp file");
         file
+    }
+
+    fn temp_log_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("net_ssh_guard_test_{name}_{}", std::process::id()))
+    }
+
+    #[test]
+    fn advance_log_read_resets_the_offset_when_the_log_file_is_recreated_with_a_new_identity() {
+        let path = temp_log_path("rotate_create_mode");
+        let rotated_away = temp_log_path("rotate_create_mode_old");
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(&rotated_away).ok();
+        std::fs::write(&path, b"old line one\nold line two\n").unwrap();
+
+        let mut read_offset = std::fs::metadata(&path).unwrap().len();
+        let mut last_identity = file_identity(&std::fs::metadata(&path).unwrap());
+        let mut read_buf = Vec::new();
+        let mut line_buf = String::new();
+
+        // Simulate `logrotate`'s default `create` mode: the old file is
+        // renamed away, and a brand-new file (new inode/file-index) is
+        // created at the same path — deliberately made to already exceed
+        // the pre-rotation offset, the exact condition a shrink-only
+        // check can't catch.
+        std::fs::rename(&path, &rotated_away).unwrap();
+        let mut new_content = Vec::new();
+        while new_content.len() <= read_offset as usize {
+            new_content.extend_from_slice(b"fresh attacker burst line\n");
+        }
+        std::fs::write(&path, &new_content).unwrap();
+
+        let got_new_lines = advance_log_read(
+            path.to_str().unwrap(),
+            4 * 1024 * 1024,
+            &mut read_offset,
+            &mut last_identity,
+            &mut read_buf,
+            &mut line_buf,
+        );
+
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(&rotated_away).ok();
+
+        assert!(
+            got_new_lines,
+            "the new file's content must not be silently skipped"
+        );
+        assert!(
+            line_buf.contains("fresh attacker burst line"),
+            "expected the post-rotation content, got: {line_buf:?}"
+        );
+        assert!(
+            !line_buf.contains("old line"),
+            "must not re-deliver the old (rotated-away) file's content"
+        );
     }
 
     #[test]
@@ -750,9 +935,8 @@ mod tests {
 
     #[test]
     fn read_new_lines_reuses_buffers_across_calls_without_leaking_stale_data() {
-        // Guards the buffer-reuse behind `read_new_lines`: a second, shorter
-        // call must not leave any trailing content from the first call's
-        // longer buffer.
+        // A second, shorter call must not leave trailing content from the
+        // first call's longer buffer.
         let mut file = temp_file_with(b"first line\n");
         let mut scratch = Vec::new();
         let mut contents = String::new();
@@ -790,6 +974,32 @@ mod tests {
             subnet_attempts: HashMap::new(),
             enforcer: dry_run_enforcer(),
         }
+    }
+
+    #[test]
+    fn sweep_stale_failed_bans_evicts_only_what_has_actually_expired() {
+        let mut enforcer = dry_run_enforcer();
+        let now = Instant::now();
+        let long_ago = now
+            .checked_sub(FAILED_BAN_RETENTION + Duration::from_secs(1))
+            .expect("test host has been up longer than FAILED_BAN_RETENTION");
+
+        let fresh: IpNetwork = "203.0.113.1/32".parse().unwrap();
+        let stale: IpNetwork = "203.0.113.2/32".parse().unwrap();
+        enforcer.failed_bans.insert(fresh, now);
+        enforcer.failed_bans.insert(stale, long_ago);
+
+        enforcer.sweep_stale_failed_bans();
+
+        assert!(
+            enforcer.failed_bans.contains_key(&fresh),
+            "a still-recent failure must not be evicted"
+        );
+        assert!(
+            !enforcer.failed_bans.contains_key(&stale),
+            "a failure with no successful retry in FAILED_BAN_RETENTION must be evicted, \
+             or a persistently-failing nft would grow this map without bound"
+        );
     }
 
     /// A `BanPolicy` for tests that only care about `allowlist` and

@@ -1,7 +1,7 @@
 """Tests for chunked_transfer.py's hashing, chunk staging, and
-reassembly — the receiver-side state that lets a resumed file transfer
-recognize what it already has on disk, and the sender-side hashing that
-gives a resumed transfer a stable identity to recognize itself by."""
+reassembly: the on-disk state that lets a resumed transfer recognize
+what it already has, and the content hash that gives it a stable
+identity to resume by."""
 
 import hashlib
 import os

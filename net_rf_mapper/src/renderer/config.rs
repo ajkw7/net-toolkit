@@ -1,11 +1,9 @@
 //! Renderer configuration: antialiasing level and clear color.
 
-/// Antialiasing level. Modeled as an enum rather than a raw sample
-/// count because `wgpu` only guarantees a handful of sample counts
-/// are supported across backends — an arbitrary `u32` could silently
-/// request something the adapter rejects at draw time. This type
-/// makes "an unsupported sample count" unrepresentable instead of
-/// something that fails at runtime.
+/// Antialiasing level. An enum, not a raw sample count, because `wgpu`
+/// only guarantees a handful of sample counts across backends — this
+/// makes an unsupported count unrepresentable instead of a runtime
+/// draw-time failure.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Antialiasing {
     /// No antialiasing; one sample per pixel.

@@ -3,18 +3,14 @@
 //! [`ServiceRecord`] for what [`crate::responder`] advertises), and the
 //! wire encoding/decoding underneath both.
 //!
-//! Decoding leans on `dns_parser` (already a real dependency this
-//! workspace's `net_sniffer` uses for the same message format) rather
-//! than re-parsing raw bytes. Encoding is hand-rolled: `dns_parser`'s
-//! own `Builder` only supports the question section (queries), not
-//! resource records, so there's nothing to reuse for building a
-//! response. No name compression — every name is written in full. This
-//! keeps the encoder simple and unconditionally correct (compression is
-//! an optional wire-size optimization, never a correctness requirement),
-//! at the cost of a larger packet than a "polished" responder would
-//! send — never a concern for the handful of records one service
-//! advertisement needs, which stays far under a single UDP datagram's
-//! practical size.
+//! Decoding leans on `dns_parser` (already used by this workspace's
+//! `net_sniffer` for the same message format). Encoding is hand-rolled:
+//! `dns_parser`'s `Builder` only supports the question section, not
+//! resource records. A record's own NAME field (and a question's QNAME)
+//! is compressed against every name already written earlier in the same
+//! message (`NameCompressor`, RFC 1035 §4.1.4) — names embedded inside
+//! rdata (a PTR's or SRV's target) are not, staying self-contained via
+//! plain `write_name` instead. See `NameCompressor`'s doc for why.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -22,11 +18,10 @@ use dns_parser::{Packet, RData, ResourceRecord};
 
 use crate::error::MdnsError;
 
-/// Per RFC 6762 §10: a host-bound record (A/AAAA/SRV, or a PTR whose
-/// rdata names a host) SHOULD use a 120-second TTL, since it's more
-/// likely to go stale (a DHCP lease expiring, a machine changing
-/// networks). Everything else (the DNS-SD "which instances exist" PTR,
-/// TXT metadata) SHOULD use 75 minutes.
+/// Per RFC 6762 §10: a host-bound record (A/AAAA/SRV, or a PTR naming a
+/// host) SHOULD use a 120s TTL — more likely to go stale (DHCP lease,
+/// network change). Everything else (PTR enumerating instances, TXT
+/// metadata) SHOULD use 75 minutes.
 pub const HOST_TTL_SECS: u32 = 120;
 /// See [`HOST_TTL_SECS`].
 pub const OTHER_TTL_SECS: u32 = 75 * 60;
@@ -139,9 +134,11 @@ impl ServiceRecord {
 }
 
 /// Writes `name` as length-prefixed labels terminated by a zero byte —
-/// no compression (see the module docs). Errors on anything that can't
-/// be represented on the wire: an empty name, a label over 63 bytes, or
-/// a total encoded length over 255 bytes (RFC 1035 §3.1).
+/// no compression; use [`NameCompressor::write`] where that's wanted
+/// (see the module docs for which names go through which). Errors on
+/// anything that can't be represented on the wire: an empty name, a
+/// label over 63 bytes, or a total encoded length over 255 bytes
+/// (RFC 1035 §3.1).
 pub(crate) fn write_name(buf: &mut Vec<u8>, name: &str) -> Result<(), MdnsError> {
     if name.is_empty() {
         return Err(MdnsError::InvalidName(name.to_string()));
@@ -164,14 +161,117 @@ pub(crate) fn write_name(buf: &mut Vec<u8>, name: &str) -> Result<(), MdnsError>
     Ok(())
 }
 
+/// Caps a compression pointer's representable offset (RFC 1035 §4.1.4:
+/// the top two bits of a 16-bit pointer are the `11` tag, leaving 14
+/// bits for the offset). Every message this crate builds is far smaller
+/// than this in practice; the check exists so a hypothetically huge
+/// message degrades to uncompressed names past this point rather than
+/// silently emitting a corrupt pointer.
+const MAX_COMPRESSION_OFFSET: u16 = 0x3FFF;
+const COMPRESSION_POINTER_TAG: u16 = 0xC000;
+
+/// Tracks where each domain name (or name suffix) has already been
+/// written into one message under construction, so a later occurrence
+/// can point back to it (RFC 1035 §4.1.4) instead of repeating the
+/// labels — e.g. [`build_response`]'s SRV and TXT records share the
+/// exact same instance name.
+///
+/// One compressor is scoped to exactly one message: pointers are only
+/// valid within the message that defines the offset they reference, so
+/// [`build_response`]/[`build_query`]/[`build_probe_query`] each start a
+/// fresh one. Only a resource record's own NAME field (and a question's
+/// QNAME) goes through this — not names embedded inside rdata (a PTR's
+/// or SRV's target), which stay self-contained via the plain
+/// [`write_name`] so their bytes don't depend on where they end up
+/// embedded (needed by [`compare_record_sets`]'s byte-equality checks).
+/// RFC 6762 §18.14 allows compressing those too; skipping it only costs
+/// a few extra bytes on the wire, never correctness.
+pub(crate) struct NameCompressor {
+    // Keyed by the remaining labels' lowercase, dot-joined bytes (DNS
+    // names compare case-insensitively) — not the original-case name,
+    // so "Host.local" and "host.local" still share one entry.
+    offsets: std::collections::HashMap<String, u16>,
+}
+
+impl NameCompressor {
+    pub(crate) fn new() -> Self {
+        Self {
+            offsets: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Writes `name` into `buf`: literal labels up to the longest
+    /// already-written suffix, if any, then a 2-byte pointer to it
+    /// instead of repeating and re-terminating those labels. Records
+    /// every newly-written suffix's offset for later names to point
+    /// back to. Same validation as [`write_name`] (empty name, label
+    /// length, total encoded length) — compression only changes what
+    /// ends up on the wire, not what's a legal name.
+    fn write(&mut self, buf: &mut Vec<u8>, name: &str) -> Result<(), MdnsError> {
+        if name.is_empty() {
+            return Err(MdnsError::InvalidName(name.to_string()));
+        }
+        let labels: Vec<&str> = name.split('.').collect();
+        let mut encoded_len = 1usize; // the terminating zero byte, or what a pointer replaces
+        for label in &labels {
+            if label.is_empty() || label.len() > 63 {
+                return Err(MdnsError::InvalidName(name.to_string()));
+            }
+            encoded_len += label.len() + 1;
+        }
+        if encoded_len > 255 {
+            return Err(MdnsError::InvalidName(name.to_string()));
+        }
+
+        // Longest already-written suffix: checking from the whole name
+        // down, so the first hit found is already the longest one.
+        let mut pointer_target = None;
+        let mut literal_labels = labels.len();
+        for (i, _) in labels.iter().enumerate() {
+            let suffix = suffix_key(&labels, i);
+            if let Some(&offset) = self.offsets.get(&suffix) {
+                pointer_target = Some(offset);
+                literal_labels = i;
+                break;
+            }
+        }
+
+        for (i, &label) in labels.iter().enumerate().take(literal_labels) {
+            if let Ok(offset) = u16::try_from(buf.len())
+                && offset <= MAX_COMPRESSION_OFFSET
+            {
+                self.offsets.entry(suffix_key(&labels, i)).or_insert(offset);
+            }
+            buf.push(label.len() as u8);
+            buf.extend_from_slice(label.as_bytes());
+        }
+
+        match pointer_target {
+            Some(offset) => {
+                buf.extend_from_slice(&(COMPRESSION_POINTER_TAG | offset).to_be_bytes())
+            }
+            None => buf.push(0),
+        }
+        Ok(())
+    }
+}
+
+/// `labels[start..]`, lowercased and dot-joined — [`NameCompressor`]'s
+/// lookup key for one name suffix.
+fn suffix_key(labels: &[&str], start: usize) -> String {
+    labels
+        .get(start..)
+        .expect("start is always a valid index into labels, produced by iterating it")
+        .join(".")
+        .to_ascii_lowercase()
+}
+
 /// Encodes `entries` as RFC 6763 §6.1 TXT rdata: each entry as a
-/// length-prefixed `key` or `key=value` string. An empty `entries`
-/// encodes as the spec's own convention for "no data": a single
-/// zero-length string. Errors if any entry's `key` doesn't satisfy
-/// [`TxtEntry`]'s own documented invariant (non-empty, no `=`) — that
-/// invariant isn't enforced by the type itself (its fields are public,
-/// so a caller can always build one directly), so this is the one place
-/// it's actually checked before anything gets written to the wire.
+/// length-prefixed `key` or `key=value` string. Empty `entries` encodes
+/// as the spec's "no data" convention: a single zero-length string.
+/// Errors if a `key` violates [`TxtEntry`]'s invariant (non-empty, no
+/// `=`) — the type's fields are public so that invariant isn't enforced
+/// at construction, so this is the one place it's actually checked.
 pub(crate) fn encode_txt(entries: &[TxtEntry]) -> Result<Vec<u8>, MdnsError> {
     if entries.is_empty() {
         return Ok(vec![0]);
@@ -223,15 +323,19 @@ fn decode_txt(record: &dns_parser::rdata::txt::Record) -> Vec<TxtEntry> {
 }
 
 /// Appends one resource record (name, type, class with the mDNS
-/// cache-flush bit, TTL, and length-prefixed rdata) to `buf`.
+/// cache-flush bit, TTL, and length-prefixed rdata) to `buf`, writing
+/// `name` through `names` so it can share a compression pointer with an
+/// identical/suffix-matching name already written earlier in the same
+/// message.
 pub(crate) fn write_record(
     buf: &mut Vec<u8>,
+    names: &mut NameCompressor,
     name: &str,
     rtype: u16,
     ttl_secs: u32,
     rdata: &[u8],
 ) -> Result<(), MdnsError> {
-    write_name(buf, name)?;
+    names.write(buf, name)?;
     buf.extend_from_slice(&rtype.to_be_bytes());
     buf.extend_from_slice(&(0x8001u16).to_be_bytes()); // class IN, cache-flush bit set
     buf.extend_from_slice(&ttl_secs.to_be_bytes());
@@ -244,87 +348,99 @@ pub(crate) fn write_record(
     Ok(())
 }
 
-/// Builds an mDNS response message (header with `QR`+`AA` set, no
-/// questions per RFC 6762 §6, and one resource record per answer) for
-/// `record`: PTR (service enumeration), SRV, TXT, and one A/AAAA per
-/// advertised address. `ttl_secs` is [`OTHER_TTL_SECS`] for a normal
-/// response, or `0` for a "goodbye" packet announcing the service is
-/// going away (RFC 6762 §10.1) — host-bound records (SRV/A/AAAA) always
-/// use [`HOST_TTL_SECS`] normally, or `0` too when `ttl_secs` is `0`.
+/// Builds an mDNS response (header `QR`+`AA` set, no questions per RFC
+/// 6762 §6, one resource record per answer) for `record`: PTR (service
+/// enumeration), SRV, TXT, and one A/AAAA per advertised address.
+/// `ttl_secs` is [`OTHER_TTL_SECS`] normally, or `0` for a "goodbye"
+/// packet (RFC 6762 §10.1) — host-bound records (SRV/A/AAAA) use
+/// [`HOST_TTL_SECS`], or `0` too when `ttl_secs` is `0`.
 pub(crate) fn build_response(record: &ServiceRecord, ttl_secs: u32) -> Result<Vec<u8>, MdnsError> {
     let host_ttl = if ttl_secs == 0 { 0 } else { HOST_TTL_SECS };
     let service_name = record.service_name();
     let instance_name = record.full_instance_name();
 
-    let mut answers = Vec::new();
-    let mut answer_count: u16 = 0;
+    // Known upfront (PTR + SRV + TXT + one A/AAAA per address), so the
+    // header can be written first and every record written straight
+    // into the final buffer — required for compression pointers below
+    // to reference the message's real final offsets, not a sub-buffer's.
+    let answer_count: u16 = (3 + record.addresses_v4.len() + record.addresses_v6.len())
+        .try_into()
+        .map_err(|_| MdnsError::InvalidName(instance_name.clone()))?;
+
+    let mut buf = Vec::new();
+    write_header(&mut buf, 0x8400, 0, answer_count, 0);
+    let mut names = NameCompressor::new();
 
     write_record(
-        &mut answers,
+        &mut buf,
+        &mut names,
         &service_name,
         12, /* PTR */
         ttl_secs,
         &ptr_rdata(&instance_name)?,
     )?;
-    answer_count += 1;
 
     write_record(
-        &mut answers,
+        &mut buf,
+        &mut names,
         &instance_name,
         33, /* SRV */
         host_ttl,
         &srv_rdata(record)?,
     )?;
-    answer_count += 1;
 
     let txt_rdata = encode_txt(&record.txt)?;
     write_record(
-        &mut answers,
+        &mut buf,
+        &mut names,
         &instance_name,
         16, /* TXT */
         ttl_secs,
         &txt_rdata,
     )?;
-    answer_count += 1;
 
+    write_address_records(&mut buf, &mut names, record, host_ttl)?;
+
+    Ok(buf)
+}
+
+/// Writes one A record per `record.addresses_v4` and one AAAA per
+/// `record.addresses_v6`, all under `record.host`.
+fn write_address_records(
+    buf: &mut Vec<u8>,
+    names: &mut NameCompressor,
+    record: &ServiceRecord,
+    host_ttl: u32,
+) -> Result<(), MdnsError> {
     for addr in &record.addresses_v4 {
         write_record(
-            &mut answers,
+            buf,
+            names,
             &record.host,
             1, /* A */
             host_ttl,
             &addr.octets(),
         )?;
-        answer_count += 1;
     }
     for addr in &record.addresses_v6 {
         write_record(
-            &mut answers,
+            buf,
+            names,
             &record.host,
             28, /* AAAA */
             host_ttl,
             &addr.octets(),
         )?;
-        answer_count += 1;
     }
-
-    Ok(build_message(
-        0,
-        0x8400,
-        (0, &[]),
-        (answer_count, &answers),
-        (0, &[]),
-    ))
+    Ok(())
 }
 
-/// The PTR rdata for `instance_name`: just its own name, length-prefixed
-/// and terminated the same as any other DNS name — shared by
-/// [`build_response`] and [`proposed_record_from_rdata`] (an RFC 6762
-/// §8.2 probe this crate sends never actually proposes a PTR, since a
-/// responder never probes for its own shared service-type record, but
-/// an incoming probe's Authority Section could still carry one from
-/// some other implementation, and [`proposed_record_from_rdata`] needs
-/// to reconstruct its canonical rdata the same way to compare it).
+/// The PTR rdata for `instance_name`: its own name, encoded the same as
+/// any other DNS name. Shared by [`build_response`] and
+/// [`proposed_record_from_rdata`] — this crate never probes for its own
+/// PTR (a shared service-type record), but another implementation's
+/// incoming probe could carry one, and reconstructing it the same way
+/// lets it be compared.
 fn ptr_rdata(instance_name: &str) -> Result<Vec<u8>, MdnsError> {
     let mut rdata = Vec::new();
     write_name(&mut rdata, instance_name)?;
@@ -347,61 +463,81 @@ fn srv_rdata(record: &ServiceRecord) -> Result<Vec<u8>, MdnsError> {
 /// Builds a query message (header with no flags set, `QDCOUNT` = 1, a
 /// single question) for `service_name` — used by [`crate::browse`].
 pub(crate) fn build_query(service_name: &str) -> Result<Vec<u8>, MdnsError> {
-    let mut question = Vec::new();
-    write_name(&mut question, service_name)?;
-    question.extend_from_slice(&12u16.to_be_bytes()); // QTYPE PTR
-    question.extend_from_slice(&1u16.to_be_bytes()); // QCLASS IN, unicast-response bit clear
-    Ok(build_message(0, 0x0000, (1, &question), (0, &[]), (0, &[])))
+    let mut buf = Vec::new();
+    write_header(&mut buf, 0x0000, 1, 0, 0);
+    NameCompressor::new().write(&mut buf, service_name)?;
+    buf.extend_from_slice(&12u16.to_be_bytes()); // QTYPE PTR
+    buf.extend_from_slice(&1u16.to_be_bytes()); // QCLASS IN, unicast-response bit clear
+    Ok(buf)
 }
 
-/// Builds an RFC 6762 §8.1 probe query (`QTYPE ANY`) for `name` — used by
-/// [`crate::responder`] to check whether another host already answers for
-/// a name before claiming it. Sent as an ordinary multicast (`QM`) question,
+/// Builds an RFC 6762 §8.1 probe query (`QTYPE ANY`) for `name`, used by
+/// [`crate::responder`] to check whether another host already answers
+/// for it before claiming it. Sent as an ordinary multicast question,
 /// same as [`build_query`] — probing doesn't use the QU bit. `proposed`
-/// populates the Authority Section with the rdata this host would use if
-/// its probe succeeds (RFC 6762 §8.2: "each host populates the query
-/// message's Authority Section with the record or records... it would be
-/// proposing to use"), letting another simultaneously-probing host
-/// tiebreak against it instead of both sides going unanswered.
+/// populates the Authority Section with the rdata this host would use
+/// (RFC 6762 §8.2), letting a simultaneously-probing host tiebreak
+/// against it instead of both sides going unanswered.
 pub(crate) fn build_probe_query(
     name: &str,
     proposed: &[ProposedRecord],
 ) -> Result<Vec<u8>, MdnsError> {
-    let mut question = Vec::new();
-    write_name(&mut question, name)?;
-    question.extend_from_slice(&255u16.to_be_bytes()); // QTYPE ANY
-    question.extend_from_slice(&1u16.to_be_bytes()); // QCLASS IN, unicast-response bit clear
+    let nscount: u16 = proposed
+        .len()
+        .try_into()
+        .map_err(|_| MdnsError::InvalidName(name.to_string()))?;
 
-    let mut authority = Vec::new();
+    let mut buf = Vec::new();
+    write_header(&mut buf, 0x0000, 1, 0, nscount);
+    let mut names = NameCompressor::new();
+    names.write(&mut buf, name)?;
+    buf.extend_from_slice(&255u16.to_be_bytes()); // QTYPE ANY
+    buf.extend_from_slice(&1u16.to_be_bytes()); // QCLASS IN, unicast-response bit clear
+
+    // Every authority record here names the same `name` (RFC 6762
+    // §8.2's Authority Section proposes records for the one name being
+    // probed), so every one past the first compresses down to a 2-byte
+    // pointer.
     for record in proposed {
         write_record(
-            &mut authority,
+            &mut buf,
+            &mut names,
             name,
             record.rrtype,
             record.ttl,
             &record.rdata,
         )?;
     }
-    let nscount: u16 = proposed
-        .len()
-        .try_into()
-        .map_err(|_| MdnsError::InvalidName(name.to_string()))?;
-    Ok(build_message(
-        0,
-        0x0000,
-        (1, &question),
-        (0, &[]),
-        (nscount, &authority),
-    ))
+    Ok(buf)
+}
+
+/// Writes a message header's first 10 bytes — ID (always `0`, per RFC
+/// 6762 §18.3/18.4) through `nscount`, leaving `qdcount`/`ancount`/
+/// `nscount` for the caller since [`build_response`]/[`build_query`]/
+/// [`build_probe_query`] each know theirs upfront. `ARCOUNT` is always
+/// `0` (nothing this crate builds populates it).
+fn write_header(buf: &mut Vec<u8>, flags: u16, qdcount: u16, ancount: u16, nscount: u16) {
+    buf.extend_from_slice(&0u16.to_be_bytes()); // ID
+    buf.extend_from_slice(&flags.to_be_bytes());
+    buf.extend_from_slice(&qdcount.to_be_bytes());
+    buf.extend_from_slice(&ancount.to_be_bytes());
+    buf.extend_from_slice(&nscount.to_be_bytes());
+    buf.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
 }
 
 /// Assembles a full DNS message: a 12-byte header, then the
 /// already-encoded questions/answers/nameservers (Authority Section)
-/// bytes in that order — each a `(count, bytes)` pair, a flat buffer of
-/// however many complete, self-contained records `count` says it holds.
-/// `ARCOUNT` (the Additional Section) is always 0 — nothing this crate
-/// builds ever populates it. Per RFC 6762 §18.3/18.4, the ID is always 0
-/// for both mDNS queries and responses.
+/// bytes in order — each a `(count, bytes)` pair of however many
+/// complete records `count` claims. `ARCOUNT` is always 0 (nothing this
+/// crate builds populates it); per RFC 6762 §18.3/18.4 the ID is always
+/// 0 too.
+///
+/// Test-only: [`build_response`]/[`build_query`]/[`build_probe_query`]
+/// write straight into one buffer via [`write_header`] instead, since
+/// compression pointers need to know each record's real final offset —
+/// this helper's separately-built section buffers can't express that.
+/// Kept for tests that hand-assemble a message from raw section bytes.
+#[cfg(test)]
 pub(crate) fn build_message(
     id: u16,
     flags: u16,
@@ -426,11 +562,9 @@ pub(crate) fn build_message(
     buf
 }
 
-/// One record a host proposes to use for a given name, in canonical
-/// (already name-uncompressed) wire rdata form — enough to run RFC 6762
-/// §8.2/§8.2.1's simultaneous-probe tiebreaking comparison, and, paired
-/// with the name it was collected for, to write into a probe's Authority
-/// Section via [`build_probe_query`].
+/// One record a host proposes for a given name, in canonical wire rdata
+/// form — enough to run RFC 6762 §8.2/§8.2.1's tiebreak comparison, and
+/// to write into a probe's Authority Section via [`build_probe_query`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProposedRecord {
     pub rrtype: u16,
@@ -440,13 +574,11 @@ pub(crate) struct ProposedRecord {
 }
 
 /// Every record `records` would advertise under exactly `name` — SRV and
-/// TXT for an instance name, A/AAAA (one per address, deduplicated) for
-/// a host name — as [`ProposedRecord`]s ready for [`build_probe_query`]
-/// or [`compare_record_sets`]. A shared record's own name (a service
-/// type, e.g. `"_ipp._tcp.local"`) never matches here: PTR is
-/// deliberately excluded from what [`crate::responder`]'s
-/// `claimed_names` probes for in the first place, so it's never a name
-/// this function is called with.
+/// TXT for an instance name, A/AAAA (deduplicated) for a host name — as
+/// [`ProposedRecord`]s for [`build_probe_query`] or
+/// [`compare_record_sets`]. A service type (PTR's own name) never
+/// matches: [`crate::responder`]'s `claimed_names` excludes it, so
+/// nothing here ever probes for it.
 pub(crate) fn proposed_records_for(
     records: &[ServiceRecord],
     name: &str,
@@ -479,10 +611,9 @@ pub(crate) fn proposed_records_for(
     Ok(proposed)
 }
 
-/// Appends an A/AAAA [`ProposedRecord`] for `rdata` unless one with the
-/// same `rrtype` and `rdata` is already present — several [`ServiceRecord`]s
-/// can legitimately share one `host`, and this crate's own probe
-/// shouldn't propose the same address twice just because it does.
+/// Appends an A/AAAA [`ProposedRecord`] for `rdata` unless already
+/// present — several [`ServiceRecord`]s can share one `host`, and a
+/// probe shouldn't propose the same address twice.
 fn push_unique_address(proposed: &mut Vec<ProposedRecord>, rrtype: u16, rdata: Vec<u8>) {
     let already_present = proposed
         .iter()
@@ -497,15 +628,12 @@ fn push_unique_address(proposed: &mut Vec<ProposedRecord>, rrtype: u16, rdata: V
     }
 }
 
-/// Reconstructs a [`ProposedRecord`] from an already-decoded incoming
-/// resource record — the counterpart to [`proposed_records_for`] for a
-/// record another host sent, so both sides of an RFC 6762 §8.2 tiebreak
-/// compare canonical rdata built the same way. `None` for a record type
-/// this crate doesn't itself advertise (PTR aside — see
-/// [`proposed_records_for`]'s doc comment on why it's never one of
-/// *our* proposals, but another implementation's incoming probe could
-/// still carry one) — there's nothing of ours to compare it against
-/// either way, so it can't participate in a tiebreak.
+/// Reconstructs a [`ProposedRecord`] from a decoded incoming resource
+/// record — the counterpart to [`proposed_records_for`] for a record
+/// another host sent, so both sides of an RFC 6762 §8.2 tiebreak compare
+/// rdata built the same way. `None` for a type this crate never
+/// advertises itself (PTR aside — see [`proposed_records_for`]'s docs):
+/// nothing of ours to compare it against, so it can't join a tiebreak.
 pub(crate) fn proposed_record_from_rdata(rr: &ResourceRecord) -> Option<ProposedRecord> {
     let (rrtype, rdata) = match &rr.data {
         RData::PTR(ptr) => (12u16, ptr_rdata(&ptr.0.to_string()).ok()?),
@@ -530,23 +658,17 @@ pub(crate) fn proposed_record_from_rdata(rr: &ResourceRecord) -> Option<Proposed
     })
 }
 
-/// RFC 6762 §8.2/§8.2.1's simultaneous-probe tiebreak comparison between
-/// `ours` and `theirs`: sorts each by (class, rrtype, rdata) ascending —
-/// the RFC's own sort key — then compares pairwise, returning the first
-/// difference found. `Ordering::Greater` means `ours` is
-/// "lexicographically later" and wins (the other host must defer);
-/// `Ordering::Less` means `theirs` wins (we must defer);
-/// `Ordering::Equal` means the two sides are proposing identical record
-/// sets — RFC 6762 §8.2.1's explicit "no conflict" case (e.g. two
-/// redundant responders for the same service, deliberately configured
-/// alike).
+/// RFC 6762 §8.2/§8.2.1's simultaneous-probe tiebreak: sorts `ours` and
+/// `theirs` by (class, rrtype, rdata) ascending (the RFC's own sort key),
+/// then compares pairwise, returning the first difference.
+/// `Ordering::Greater` means `ours` wins (they defer); `Less` means we
+/// defer; `Equal` means identical proposals — the RFC's "no conflict"
+/// case (e.g. two redundant responders configured alike).
 ///
-/// `Vec<u8>`'s own `Ord` already matches the RFC's rdata comparison rule
-/// exactly: bytes compared as unsigned octets (the RFC calls this out
-/// explicitly, since a naive signed comparison gives the wrong answer),
-/// and if one side runs out of rdata first while otherwise matching, the
-/// side with remaining data is deemed later — precisely how comparing
-/// two Rust slices where one is a prefix of the other already behaves.
+/// `Vec<u8>`'s `Ord` already matches the RFC's rdata rule: unsigned
+/// octet comparison (the RFC calls out that a signed comparison is
+/// wrong), and a shorter-but-matching prefix counts as earlier — exactly
+/// how comparing Rust slices already behaves.
 pub(crate) fn compare_record_sets(
     ours: &[ProposedRecord],
     theirs: &[ProposedRecord],
@@ -567,41 +689,31 @@ pub(crate) fn compare_record_sets(
 }
 
 /// Caps how many distinct service instances one [`crate::browse`] call
-/// will track across however many response packets it collects within
-/// its timeout window — a flood of PTR records advertising many fake
-/// instance names can't grow the map without bound. Once at capacity,
-/// [`merge_records_into`] still updates already-tracked instances
-/// (SRV/TXT/A filling one in further); it just stops creating new ones.
-/// Generous: a real segment rarely advertises more than a few hundred
-/// service instances in total.
+/// tracks across its timeout window — a flood of PTR records can't grow
+/// the map without bound. At capacity, [`merge_records_into`] still
+/// updates already-tracked instances; it just stops creating new ones.
+/// Generous: a real segment rarely advertises more than a few hundred.
 const MAX_TRACKED_INSTANCES: usize = 4096;
 
-/// Caps how many addresses [`merge_records_into`] will attach to a
-/// single instance — a responder that keeps sending new (possibly
-/// fabricated) A/AAAA records for the same hostname across many packets
-/// within one [`crate::browse`] timeout window can't grow one
-/// instance's address list without bound.
+/// Caps how many addresses [`merge_records_into`] attaches to one
+/// instance — a responder sending many (possibly fabricated) A/AAAA
+/// records for the same hostname can't grow the list without bound.
 const MAX_ADDRESSES_PER_INSTANCE: usize = 64;
 
 type AddressMap<A> = std::collections::HashMap<String, Vec<A>>;
 
 /// Scans a parsed mDNS/DNS message's answer and additional sections for
 /// DNS-SD records, folding them into `instances` (keyed by instance
-/// name) — used by [`crate::browse`] to accumulate discoveries across
-/// however many response packets arrive within its timeout window, and
-/// by [`crate::browse::Browser`] to maintain a continuously updated set.
-/// `instance_ttls` additionally records each PTR, SRV, or TXT record's
-/// own TTL (RFC 6762 §10.1: 0 means "goodbye", withdrawing the instance
-/// now) keyed by instance name — any of the three, not just PTR, is
-/// evidence the instance is still alive, so an instance a `Browser`
-/// only ever learned about via a bare SRV/TXT answer (no PTR seen yet)
-/// still gets a tracked expiry, the same as one seen via PTR. A record
-/// touching the same instance more than once within one packet (e.g.
-/// both SRV and TXT, as `build_response` always sends) just overwrites
-/// the entry with its own TTL — they're always equal in a real
-/// response, so which one "wins" doesn't matter. [`crate::browse`]'s
-/// one-shot use has a fixed overall timeout instead and doesn't care
-/// about any of this, so it passes a scratch map it discards afterward.
+/// name) — used by [`crate::browse`] to accumulate discoveries within
+/// its timeout window, and by [`crate::browse::Browser`] to maintain a
+/// live set. `instance_ttls` records each PTR/SRV/TXT record's own TTL
+/// (RFC 6762 §10.1: 0 means "goodbye") keyed by instance name — any of
+/// the three is evidence the instance is alive, so one seen only via a
+/// bare SRV/TXT still gets tracked expiry, same as via PTR. A record
+/// touching the same instance twice in one packet just overwrites the
+/// TTL (always equal in a real response, so it doesn't matter which
+/// "wins"). [`crate::browse`]'s one-shot use has a fixed timeout instead
+/// and passes a scratch map it discards afterward.
 pub(crate) fn merge_records_into(
     instances: &mut std::collections::HashMap<String, ServiceInstance>,
     instance_ttls: &mut std::collections::HashMap<String, u32>,
@@ -613,9 +725,9 @@ pub(crate) fn merge_records_into(
 
 /// First pass over `packet`'s records: creates/updates instances from
 /// PTR/SRV/TXT answers (capped at [`MAX_TRACKED_INSTANCES`]), and
-/// collects A/AAAA addresses by hostname for [`attach_addresses`] to
-/// apply afterward — a record's own name may not match any instance's
-/// `host` yet if the SRV establishing that link hasn't been seen.
+/// collects A/AAAA addresses by hostname for [`attach_addresses`] — a
+/// record's name may not match any instance's `host` yet if the linking
+/// SRV hasn't been seen.
 fn collect_records(
     instances: &mut std::collections::HashMap<String, ServiceInstance>,
     instance_ttls: &mut std::collections::HashMap<String, u32>,
@@ -744,9 +856,142 @@ mod tests {
     fn write_name_round_trips_through_dns_parser() {
         let mut buf = Vec::new();
         write_name(&mut buf, "_ipp._tcp.local").unwrap();
-        buf.push(0); // pad so Name::scan has trailing bytes to reference, like a real message
+        buf.push(0); // pad so Name::scan has trailing bytes, like a real message
         let name = dns_parser::Name::scan(&buf, &buf).unwrap();
         assert_eq!(name.to_string(), "_ipp._tcp.local");
+    }
+
+    #[test]
+    fn name_compressor_points_at_an_exact_repeat() {
+        let mut buf = Vec::new();
+        let mut names = NameCompressor::new();
+        names.write(&mut buf, "_ipp._tcp.local").unwrap();
+        let first_len = buf.len();
+
+        names.write(&mut buf, "_ipp._tcp.local").unwrap();
+
+        // Nothing but a 2-byte pointer back to offset 0 for the repeat.
+        assert_eq!(buf.len(), first_len + 2);
+        let pointer_bytes: [u8; 2] = buf
+            .get(first_len..first_len + 2)
+            .and_then(|s| s.try_into().ok())
+            .unwrap();
+        assert_eq!(u16::from_be_bytes(pointer_bytes), 0xC000);
+    }
+
+    #[test]
+    fn name_compressor_points_at_a_matching_suffix() {
+        let mut buf = Vec::new();
+        let mut names = NameCompressor::new();
+        names.write(&mut buf, "_ipp._tcp.local").unwrap(); // recorded at offset 0
+        let first_len = buf.len();
+
+        names.write(&mut buf, "My Printer._ipp._tcp.local").unwrap();
+
+        // Only the new "My Printer" label is literal; the rest is a pointer.
+        let expected_new_bytes = 1 + "My Printer".len() + 2;
+        assert_eq!(buf.len(), first_len + expected_new_bytes);
+    }
+
+    #[test]
+    fn name_compressor_is_case_insensitive_when_matching_a_suffix() {
+        let mut buf = Vec::new();
+        let mut names = NameCompressor::new();
+        names.write(&mut buf, "_IPP._TCP.local").unwrap();
+        let first_len = buf.len();
+
+        names.write(&mut buf, "My Printer._ipp._tcp.LOCAL").unwrap();
+
+        let expected_new_bytes = 1 + "My Printer".len() + 2;
+        assert_eq!(buf.len(), first_len + expected_new_bytes);
+    }
+
+    #[test]
+    fn name_compressor_does_not_compress_across_separate_instances() {
+        // Each message starts a fresh compressor (see the type's doc) — two
+        // independent messages must not reference each other's offsets.
+        let mut buf_a = Vec::new();
+        NameCompressor::new()
+            .write(&mut buf_a, "_ipp._tcp.local")
+            .unwrap();
+
+        let mut buf_b = Vec::new();
+        NameCompressor::new()
+            .write(&mut buf_b, "_ipp._tcp.local")
+            .unwrap();
+
+        assert_eq!(buf_a, buf_b, "a fresh compressor must not carry state over");
+    }
+
+    #[test]
+    fn build_response_compresses_the_repeated_instance_name() {
+        let record = sample_record();
+        let uncompressed_name_bytes = {
+            let mut buf = Vec::new();
+            write_name(&mut buf, &record.full_instance_name()).unwrap();
+            buf.len()
+        };
+
+        let response = build_response(&record, OTHER_TTL_SECS).unwrap();
+        let packet = Packet::parse(&response).unwrap();
+        assert_eq!(packet.answers.len(), 4); // PTR, SRV, TXT, A — still decodes correctly
+
+        // SRV and TXT share the exact same NAME (full_instance_name); a
+        // real encoder would spend `uncompressed_name_bytes` on each, but
+        // compression makes the whole message shorter than writing every
+        // name out in full would.
+        let fully_uncompressed_len = {
+            let mut buf = Vec::new();
+            write_record(
+                &mut buf,
+                &mut NameCompressor::new(),
+                &record.service_name(),
+                12,
+                OTHER_TTL_SECS,
+                &ptr_rdata(&record.full_instance_name()).unwrap(),
+            )
+            .unwrap();
+            write_record(
+                &mut buf,
+                &mut NameCompressor::new(),
+                &record.full_instance_name(),
+                33,
+                HOST_TTL_SECS,
+                &srv_rdata(&record).unwrap(),
+            )
+            .unwrap();
+            write_record(
+                &mut buf,
+                &mut NameCompressor::new(),
+                &record.full_instance_name(),
+                16,
+                OTHER_TTL_SECS,
+                &encode_txt(&record.txt).unwrap(),
+            )
+            .unwrap();
+            for addr in &record.addresses_v4 {
+                write_record(
+                    &mut buf,
+                    &mut NameCompressor::new(),
+                    &record.host,
+                    1,
+                    HOST_TTL_SECS,
+                    &addr.octets(),
+                )
+                .unwrap();
+            }
+            buf.len() + 12 // header
+        };
+        assert!(
+            response.len() < fully_uncompressed_len,
+            "compressed response ({} bytes) must be shorter than an uncompressed \
+             equivalent ({fully_uncompressed_len} bytes)",
+            response.len()
+        );
+        assert!(
+            uncompressed_name_bytes > 2,
+            "sanity: the instance name is longer than one pointer"
+        );
     }
 
     #[test]
@@ -812,8 +1057,7 @@ mod tests {
         ];
         let encoded = encode_txt(&entries).unwrap();
 
-        // Decode via dns_parser's own public RData::parse, the same way
-        // a received packet would be.
+        // Decode via dns_parser's own public RData::parse, like a received packet would be.
         let record = dns_parser::RData::parse(dns_parser::Type::TXT, &encoded, &encoded).unwrap();
         let dns_parser::RData::TXT(txt) = record else {
             unreachable!("RData::parse(Type::TXT, ..) always returns RData::TXT")
@@ -947,20 +1191,17 @@ mod tests {
         let both =
             proposed_records_for(std::slice::from_ref(&record), &record.full_instance_name())
                 .unwrap();
-        // Picked by rrtype (16, TXT), not position: `compare_record_sets`
-        // sorts by (class, rrtype, rdata) before comparing, so `one` must
-        // match the *sort-order* prefix of `both` — TXT (16) sorts ahead
-        // of SRV (33) — for this to actually exercise "one side runs out
-        // of records with no difference found yet", not a same-position
-        // rrtype mismatch that would differ for an unrelated reason.
+        // Picked by rrtype (16, TXT), not position: sorting puts TXT ahead
+        // of SRV (33), so `one` matches `both`'s sort-order prefix — this
+        // exercises "one side runs out with no difference yet", not an
+        // unrelated same-position mismatch.
         let one = vec![
             both.iter()
                 .find(|p| p.rrtype == 16)
                 .expect("proposed_records_for always includes a TXT record")
                 .clone(),
         ];
-        // §8.2.1: if one side runs out of records first with no
-        // difference found, the side with records remaining wins.
+        // §8.2.1: if one side runs out of records first with no difference found, the other wins.
         assert_eq!(
             compare_record_sets(&both, &one),
             std::cmp::Ordering::Greater
@@ -980,9 +1221,8 @@ mod tests {
                 seen_rrtypes.push(proposed.rrtype);
             }
         }
-        // PTR (12), SRV (33), TXT (16), A (1) all round-trip; only PTR
-        // has no counterpart in `proposed_records_for`'s own output, but
-        // it still reconstructs rather than returning `None`.
+        // PTR/SRV/TXT/A all round-trip; PTR has no counterpart in
+        // `proposed_records_for`'s output but still reconstructs.
         assert_eq!(seen_rrtypes, vec![12, 33, 16, 1]);
     }
 
@@ -1030,6 +1270,7 @@ mod tests {
         write_name(&mut ptr_rdata, &record.full_instance_name()).unwrap();
         write_record(
             &mut ptr_only,
+            &mut NameCompressor::new(),
             &record.service_name(),
             12,
             OTHER_TTL_SECS,
@@ -1065,6 +1306,7 @@ mod tests {
             write_name(&mut ptr_rdata, &format!("instance-{i}._flood._tcp.local")).unwrap();
             write_record(
                 &mut answers,
+                &mut NameCompressor::new(),
                 "_flood._tcp.local",
                 12,
                 OTHER_TTL_SECS,
@@ -1091,7 +1333,7 @@ mod tests {
         let record = sample_record();
         let mut instances = std::collections::HashMap::new();
 
-        // First establish the instance -> host link via an SRV record.
+        // Establish the instance -> host link via an SRV record first.
         let mut srv_only = Vec::new();
         let mut srv_rdata = Vec::new();
         srv_rdata.extend_from_slice(&0u16.to_be_bytes());
@@ -1100,6 +1342,7 @@ mod tests {
         write_name(&mut srv_rdata, &record.host).unwrap();
         write_record(
             &mut srv_only,
+            &mut NameCompressor::new(),
             &record.full_instance_name(),
             33,
             HOST_TTL_SECS,
@@ -1113,12 +1356,19 @@ mod tests {
             &Packet::parse(&srv_message).unwrap(),
         );
 
-        // More distinct A records than the cap, across separate calls
-        // (as if from separate packets within one browse() timeout).
+        // More distinct A records than the cap, as if from separate packets within one timeout.
         for i in 0..(MAX_ADDRESSES_PER_INSTANCE + 5) {
             let mut a_only = Vec::new();
             let ip = Ipv4Addr::from(u32::from(Ipv4Addr::new(10, 0, 0, 0)) + i as u32);
-            write_record(&mut a_only, &record.host, 1, HOST_TTL_SECS, &ip.octets()).unwrap();
+            write_record(
+                &mut a_only,
+                &mut NameCompressor::new(),
+                &record.host,
+                1,
+                HOST_TTL_SECS,
+                &ip.octets(),
+            )
+            .unwrap();
             let message = build_message(0, 0x8400, (0, &[]), (1, &a_only), (0, &[]));
             merge_records_into(
                 &mut instances,

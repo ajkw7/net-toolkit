@@ -9,14 +9,12 @@
 
 #![warn(missing_docs)]
 
-/// Spawns and talks to the `rns_bridge` Python subprocess over the
-/// line-delimited JSON protocol.
+/// Spawns and talks to the `rns_bridge` Python subprocess over line-delimited JSON.
 pub mod bridge_client;
 /// Runtime configuration, e.g. where received files are saved.
 pub mod config;
 /// Error and result types for this crate.
 pub mod error;
-/// Expands file/directory arguments into a flat file list for multi-file sends.
 pub mod paths;
 pub mod progress;
 pub mod protocol;
@@ -24,7 +22,7 @@ pub mod receiver;
 pub mod sender;
 pub mod session;
 
-pub use bridge_client::BridgeClient;
+pub use bridge_client::{BridgeClient, PendingCall};
 pub use error::{FtError, Result};
 pub use paths::expand_paths;
 pub use protocol::{Event, TransferProgress};

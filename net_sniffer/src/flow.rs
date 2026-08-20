@@ -76,15 +76,15 @@ pub struct FlowStats {
 /// A flow untouched this long is evicted on the next sweep.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Hard cap on tracked flows, independent of idle-timeout eviction — bounds
-/// a burst of distinct (e.g. spoofed-source) 4-tuples that would otherwise
-/// grow the table for up to `IDLE_TIMEOUT` before any entry is evictable.
+/// Hard cap on tracked flows, independent of idle-timeout eviction —
+/// bounds a burst of spoofed-source 4-tuples that would otherwise grow
+/// the table for up to `IDLE_TIMEOUT` before anything is evictable.
 /// Already-tracked flows keep updating past the cap; only new ones are
-/// dropped (their packets are still dissected/counted, just not tracked).
+/// dropped (still dissected/counted, just not tracked).
 const MAX_FLOWS: usize = 100_000;
 
-/// How often `update` checks for idle flows to evict, capping the cost of
-/// the eviction scan regardless of packet rate.
+/// How often `update` checks for idle flows, capping eviction-scan cost
+/// regardless of packet rate.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 pub struct FlowTable {

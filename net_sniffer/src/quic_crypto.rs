@@ -2,17 +2,16 @@
 //! (§5.4) and AEAD_AES_128_GCM payload decryption (§5.1/§5.3), for the
 //! QUIC Initial packet number space only.
 //!
-//! This is real decryption, not a simulation — but it only ever works
-//! for Initial packets, and it isn't "breaking" anything: Initial keys
-//! are derived (via HKDF, `INITIAL_SALT`) from public information
-//! alone — the client's Destination Connection ID, which is sent in the
-//! clear in every Initial packet's header — specifically so that
-//! middleboxes and passive observers like this crate *can* read Initial
-//! packets, while everything past the handshake stays protected by keys
-//! actually negotiated between the two endpoints. Handshake and 1-RTT
-//! packets use those real negotiated secrets instead, which aren't
-//! derivable from anything on the wire — decrypting those is out of
-//! scope here, and stays out of scope; see the crate README's "Known
+//! Real decryption, not a simulation — but it only works for Initial
+//! packets, and isn't "breaking" anything: Initial keys are derived (via
+//! HKDF, `INITIAL_SALT`) from public information alone — the client's
+//! Destination Connection ID, sent in the clear in every Initial
+//! packet's header — specifically so middleboxes and passive observers
+//! like this crate *can* read Initial packets, while everything past
+//! the handshake stays protected by keys actually negotiated between
+//! the two endpoints. Handshake and 1-RTT packets use those real
+//! negotiated secrets, not derivable from anything on the wire —
+//! decrypting those stays out of scope; see the crate README's "Known
 //! gaps".
 //!
 //! Verified against the real RFC 9001 Appendix A.1/A.2 known-answer
@@ -27,10 +26,10 @@ use aes_gcm::aead::{Aead, Payload};
 use hkdf::Hkdf;
 use sha2::Sha256;
 
-/// RFC 9001 §5.2: the fixed, public salt QUIC version 1's Initial
-/// secrets are derived from. Specific to version 1 by design — a future
-/// QUIC version uses a different salt precisely so its Initial traffic
-/// isn't trivially readable using this one.
+/// RFC 9001 §5.2: the fixed, public salt QUIC v1's Initial secrets are
+/// derived from. Version-specific by design — a future QUIC version
+/// uses a different salt so its Initial traffic isn't trivially
+/// readable using this one.
 const INITIAL_SALT: [u8; 20] = [
     0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,
     0xcc, 0xbb, 0x7f, 0x0a,
@@ -45,16 +44,16 @@ pub struct InitialKeys {
 }
 
 /// `HKDF-Expand-Label(secret, label, "", length)` (RFC 8446 §7.1, reused
-/// as-is by RFC 9001) — `hk` already holds `secret` as its PRK, either
-/// from [`Hkdf::new`] (the Initial secret, extracted from
-/// [`INITIAL_SALT`] and a connection ID) or [`Hkdf::from_prk`] (a
-/// previously-derived secret, used directly rather than re-extracted).
+/// by RFC 9001) — `hk` already holds `secret` as its PRK, either from
+/// [`Hkdf::new`] (the Initial secret, extracted from [`INITIAL_SALT`]
+/// and a connection ID) or [`Hkdf::from_prk`] (a previously-derived
+/// secret, used directly rather than re-extracted).
 fn expand_label(hk: &Hkdf<Sha256>, label: &str, len: usize) -> Vec<u8> {
     let full_label = format!("tls13 {label}");
     let mut info = Vec::with_capacity(2 + 1 + full_label.len() + 1);
     info.extend_from_slice(&(len as u16).to_be_bytes());
-    // full_label.len() is always well under 255 (the longest label this
-    // module uses, "tls13 client in", is 16 bytes), so this never truncates.
+    // full_label.len() is always well under 255 (the longest label here,
+    // "tls13 client in", is 16 bytes), so this cast never truncates.
     info.push(full_label.len() as u8);
     info.extend_from_slice(full_label.as_bytes());
     info.push(0); // Context is always empty for every label this module uses.
@@ -79,12 +78,12 @@ fn derive_key_iv_hp(secret: &[u8; 32]) -> InitialKeys {
 
 /// Derives both directions' Initial keys (client-to-server,
 /// server-to-client) from `dcid` — the Destination Connection ID of the
-/// *client's first* Initial packet in a connection, which (RFC 9001
-/// §5.2) both endpoints derive Initial secrets from for the connection's
-/// whole Initial packet number space, regardless of what DCID any later
-/// packet in either direction happens to carry (a server's own Initial
-/// packets, in particular, carry the client's Source Connection ID as
-/// their header DCID — a different value not usable for key derivation).
+/// *client's first* Initial packet, which RFC 9001 §5.2 has both
+/// endpoints derive Initial secrets from for the connection's whole
+/// Initial packet number space, regardless of what DCID any later packet
+/// carries (a server's own Initial packets carry the client's Source
+/// Connection ID as their header DCID instead — not usable for key
+/// derivation).
 pub fn derive_initial_keys(dcid: &[u8]) -> (InitialKeys, InitialKeys) {
     let hk = Hkdf::<Sha256>::new(Some(&INITIAL_SALT), dcid);
     let client_secret = expand_label(&hk, "client in", 32);
@@ -104,15 +103,14 @@ fn header_protection_mask(hp_key: &[u8; 16], sample: &[u8; 16]) -> [u8; 16] {
 
 /// Removes RFC 9001 §5.4 header protection from `packet` in place:
 /// unmasks the packet-number-length bits in byte 0 and the Packet Number
-/// field itself, returning the field's now-readable on-wire length (1-4
-/// bytes). `pn_offset` is the offset of the (still-protected) Packet
-/// Number field — for an Initial packet, right after the Length field.
-/// `None` if `packet` is too short to contain a full 16-byte sample
-/// starting 4 bytes into the Packet Number field (RFC 9001 §5.4.2 always
-/// samples as if the field were its maximum 4 bytes, regardless of its
-/// actual length) — a genuine Initial packet is always padded long
-/// enough for this, so this is really a "not actually a valid protected
-/// Initial packet" signal, e.g. truncated capture.
+/// field, returning the field's now-readable on-wire length (1-4 bytes).
+/// `pn_offset` is the offset of the (still-protected) Packet Number
+/// field — for an Initial packet, right after the Length field. `None`
+/// if `packet` is too short for a full 16-byte sample starting 4 bytes
+/// into the Packet Number field (RFC 9001 §5.4.2 always samples as if
+/// the field were its maximum 4 bytes) — a genuine Initial packet is
+/// always padded long enough for this, so `None` really means "not a
+/// valid protected Initial packet", e.g. truncated capture.
 fn remove_header_protection(
     hp_key: &[u8; 16],
     packet: &mut [u8],
@@ -126,9 +124,9 @@ fn remove_header_protection(
     let mask = header_protection_mask(hp_key, &sample);
 
     let first = packet.get_mut(0)?;
-    // 0x0f: a long-header packet only ever protects the low 4 bits of
-    // byte 0 (RFC 9001 §5.4.1) — Initial is the only long-header type
-    // this module handles, so there's no short-header (0x1f) case here.
+    // 0x0f: a long-header packet only protects byte 0's low 4 bits (RFC
+    // 9001 §5.4.1) — Initial is the only long-header type this module
+    // handles, so there's no short-header (0x1f) case here.
     *first ^= mask.first()? & 0x0f;
     let pn_len = usize::from(*first & 0x03) + 1;
 
@@ -141,14 +139,12 @@ fn remove_header_protection(
 
 /// Reconstructs the full packet number from its `pn_len`-byte truncated
 /// on-wire form, per RFC 9000 §17.1 — assuming this connection's Initial
-/// packet-number space hasn't seen a packet yet (conceptually
-/// `largest_pn = -1`, i.e. an expected-next of 0). Since `truncated` is
-/// already `< 2^(8*pn_len)` by construction (it's read from exactly
-/// `pn_len` bytes), that assumption collapses §17.1's window-correction
-/// algorithm to just `truncated` itself — correct for every Initial
-/// packet actually near the start of its number space, which is every
-/// real one; this module doesn't track a per-flow "largest Initial pn
-/// seen" the way a full implementation would to generalize past that.
+/// number space hasn't seen a packet yet (conceptually `largest_pn =
+/// -1`). Since `truncated` is already `< 2^(8*pn_len)` by construction,
+/// that assumption collapses §17.1's window-correction algorithm to just
+/// `truncated` itself — correct for every Initial packet actually near
+/// the start of its number space (every real one); this module doesn't
+/// track a per-flow "largest Initial pn seen" to generalize past that.
 fn decode_packet_number(truncated: u32, pn_len: usize) -> u64 {
     let pn_nbits = pn_len.saturating_mul(8);
     let pn_mask: u64 = (1u64 << pn_nbits) - 1;
@@ -172,18 +168,16 @@ fn nonce_for(iv: &[u8; 12], packet_number: u64) -> [u8; 12] {
 
 /// Attempts full RFC 9001 Initial-packet decryption: removes header
 /// protection from `packet[..pn_offset + protected_len]` (a copy — the
-/// caller's own buffer is left untouched) using `keys`, then decrypts
-/// the payload. `pn_offset` is the offset of the (still-protected)
-/// Packet Number field; `protected_len` is the Length field's own value
-/// — the byte count of the Packet Number field plus payload plus AEAD
-/// tag, i.e. everything `pn_offset` through the end of this packet.
-/// `None` if header protection removal fails (see
+/// caller's buffer is left untouched) using `keys`, then decrypts the
+/// payload. `pn_offset` is the offset of the (still-protected) Packet
+/// Number field; `protected_len` is the Length field's own value — the
+/// byte count of PN + payload + AEAD tag, from `pn_offset` to the end of
+/// this packet. `None` if header protection removal fails (see
 /// `remove_header_protection`) or the AEAD tag doesn't verify — the
-/// latter always means wrong keys (a malformed/spoofed packet, or —
-/// see [`derive_initial_keys`] — decrypting a server packet with a
-/// [`InitialKeys`] pair derived from the wrong connection ID) rather
-/// than a decryption bug, since GCM's tag check is what actually proves
-/// the key was right.
+/// latter always means wrong keys (a malformed/spoofed packet, or an
+/// [`InitialKeys`] pair derived from the wrong connection ID — see
+/// [`derive_initial_keys`]) rather than a decryption bug, since GCM's
+/// tag check is what actually proves the key was right.
 pub fn decrypt_initial(
     packet: &[u8],
     keys: &InitialKeys,
@@ -345,11 +339,10 @@ mod tests {
 
         assert_eq!(decrypted, expected_payload);
 
-        // The unprotected header bytes (with the real pn_length=4 and
-        // packet number 2 now visible) are the AAD this module fed the
-        // AEAD — reproduce them the same way `decrypt_initial` does, to
-        // confirm header-protection removal itself, not just the AEAD
-        // decrypt, matches the RFC's example.
+        // The unprotected header bytes (pn_length=4, packet number 2 now
+        // visible) are the AAD fed to AEAD — reproduce them the same way
+        // `decrypt_initial` does, to confirm header-protection removal
+        // itself, not just the AEAD decrypt, matches the RFC's example.
         let mut header_buf = protected.get(..pn_offset + 4 + 16).unwrap().to_vec();
         let pn_len = remove_header_protection(&client_keys.hp, &mut header_buf, pn_offset).unwrap();
         assert_eq!(

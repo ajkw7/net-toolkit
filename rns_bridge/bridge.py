@@ -1,26 +1,23 @@
 """Entrypoint: `python3 -m rns_bridge.bridge`
 
-Speaks line-delimited JSON over stdin/stdout to the Rust side. This is
-the entire IPC surface — no sockets, no ports, no unsafe FFI on the
-Rust side. Requests come in on stdin as `{"id", "cmd", ...}`; every
-request gets exactly one `{"type":"response", "id", "ok", ...}` reply.
-Anything unprompted (announces, link/resource lifecycle) goes out as
+Speaks line-delimited JSON over stdin/stdout — the entire IPC surface,
+no sockets/ports/unsafe FFI. Stdin requests are `{"id", "cmd", ...}`;
+each gets exactly one `{"type":"response", "id", "ok", ...}` reply.
+Unprompted events (announces, link/resource lifecycle) go out as
 `{"type":"event", "event", ...}`.
 
-A file send is, from the Rust side's perspective, still exactly one
-`resource.send` call and one `resource_id`'s worth of
-`resource.incoming`/`resource.progress`/`resource.concluded` events —
-`chunked_transfer.py` is what actually carries it, as several small
-`RNS.Resource`s instead of one, so a bridge-process crash mid-transfer
-only costs whichever slice was in flight; see that module's doc comment
-for the full protocol. `_on_file_offer` (the `RNS.Link.request` handler
-a peer's `cmd_resource_send` calls into) is the accept/reject gate now,
-not a resource's own advertisement — the whole reason for the offer
-step is that a bare `ResourceAdvertisement` never carries the real file
-name/size, only whichever `RNS.Resource` slice it happens to be.
+A file send is still one `resource.send` call and one `resource_id`'s
+worth of `resource.incoming`/`resource.progress`/`resource.concluded`
+events from the Rust side's perspective — `chunked_transfer.py` carries
+it underneath as several small `RNS.Resource`s instead of one, so a
+bridge-process crash mid-transfer only costs whichever slice was in
+flight (see that module's docstring for the full protocol).
+`_on_file_offer` — the `RNS.Link.request` handler `cmd_resource_send`
+calls into — is the real accept/reject gate, since a bare
+`ResourceAdvertisement` never carries the real file name/size.
 
 See net_rns_file_transfer/src/bridge_client.rs for the Rust-side client
-and the full schema this implements.
+and full schema.
 """
 
 import json
@@ -49,7 +46,7 @@ _resource_decisions: dict[str, bool] = {}
 
 # link_id -> {"file_id", "file_name", "chunk_count", "resource_id",
 # "received": set[int]} for a file offer this bridge accepted and is now
-# receiving chunks for. See chunked_transfer.py's module doc — armed by
+# receiving chunks for (see chunked_transfer.py's module doc). Armed by
 # _on_file_offer, consumed by _on_resource_advertised/_on_resource_concluded.
 _expecting_chunks: dict[str, dict] = {}
 
@@ -60,11 +57,10 @@ _expecting_chunks: dict[str, dict] = {}
 _chunked_sends: dict[str, dict] = {}
 
 # file_id of every file this bridge has fully reassembled and delivered
-# — see _on_file_check's doc comment for why a sender needs to be able
-# to ask this, not just infer it from every chunk it sent having been
-# individually acknowledged. Capped the same way receiver.rs's own
-# `declined` set is, so a long-lived receiver fielding many transfers
-# doesn't grow this without bound.
+# — see _on_file_check for why a sender needs to ask this rather than
+# infer it from every chunk it sent being acknowledged. Capped the same
+# way receiver.rs's own `declined` set is, so a long-lived receiver
+# fielding many transfers doesn't grow this without bound.
 _completed_file_ids: set[str] = set()
 MAX_COMPLETED_TRACKED = 1024
 
@@ -122,7 +118,7 @@ class Bridge:
             register=self._register_link,
         )
         # One handler for every link to this destination — RNS.Link.request
-        # doesn't need per-link wiring the way resource_strategy does.
+        # needs no per-link wiring, unlike resource_strategy.
         self.destination.register_request_handler(
             "file_offer", response_generator=self._on_file_offer,
             allow=RNS.Destination.ALLOW_ALL,
@@ -140,7 +136,7 @@ class Bridge:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         identity = RNS.Identity()
         identity.to_file(path)
-        if os.name == "posix":  # restrict a private key from the process umask
+        if os.name == "posix":  # tighten beyond whatever the process umask gives
             os.chmod(path, 0o600)
         return identity
 
@@ -197,11 +193,11 @@ class Bridge:
         """`RNS.Link.request` handler for `"file_offer"`: the accept/reject
         gate for a whole file, called with the real file_name/file_size a
         bare `ResourceAdvertisement` never carries (see the module doc).
-        Returns the decision plus (if accepted) which chunk indices this
-        side already has on disk from an earlier attempt, so the sender
-        doesn't resend them. Always returns an explicit dict — a bare
-        `None` here means RNS sends the requester no response at all,
-        which would just look like a timeout instead of a clean reject.
+        Returns the decision plus, if accepted, which chunk indices this
+        side already has on disk so the sender doesn't resend them.
+        Always returns an explicit dict — a bare `None` here means RNS
+        sends the requester no response at all, which looks like a
+        timeout rather than a clean reject.
         """
         try:
             file_id = str(data["file_id"])
@@ -228,8 +224,7 @@ class Bridge:
             "resource.incoming", resource_id=resource_id, link_id=link_id,
             file_name=file_name, size=file_size,
         )
-        # Fail closed: no decision in time means reject, not accept — same
-        # policy _on_resource_advertised used before this offer step existed.
+        # Fail closed: no decision in time means reject, not accept.
         event.wait(config.RESOURCE_ACCEPT_TIMEOUT)
         with _state_lock:
             decision = _resource_decisions.pop(resource_id, None)
@@ -260,19 +255,16 @@ class Bridge:
 
     def _on_file_check(self, path, data, request_id, link_id, remote_identity, requested_at):
         """`RNS.Link.request` handler for `"file_check"`: "have you
-        actually finished reassembling file_id?" A chunk's own
-        `RNS.Resource` concluding COMPLETE on the *sending* side only
-        proves RNS's transport delivered and acknowledged those bytes —
-        it says nothing about whether this side's own reassembly
-        (`_on_resource_concluded`, running independently on whatever
-        thread RNS's acknowledgment processing happens on) has actually
-        run, or would even succeed, by the time the sender's last chunk
-        concludes. Without this check, a receiver whose belief about
-        `have_chunks` (from `_on_file_offer`) went stale relative to what
-        it actually ends up with — its own bridge process restarting
-        mid-transfer, in particular — could leave the sender reporting
-        "complete" while this side never finishes at all. See
-        `_confirm_delivery`, which is what actually calls this.
+        actually finished reassembling file_id?" A chunk's `RNS.Resource`
+        concluding COMPLETE on the *sending* side only proves the bytes
+        were delivered — not that this side's own reassembly
+        (`_on_resource_concluded`, running independently) has run yet,
+        or would even succeed, by the time the sender's last chunk
+        concludes. Without this check, a receiver whose `have_chunks`
+        belief (from `_on_file_offer`) went stale — e.g. its own bridge
+        process restarting mid-transfer — could leave the sender
+        believing "complete" while this side never finishes. Called by
+        `_confirm_delivery`.
         """
         try:
             file_id = str(data["file_id"])
@@ -286,15 +278,14 @@ class Bridge:
         return {"complete": len(have) == chunk_count}
 
     def _on_resource_advertised(self, link_id, advertisement):
-        """The only resources this bridge's app-level strategy ever sees
-        are chunks of a file offer it already accepted (request/response
-        traffic, including the offer itself, is routed by RNS before it
-        ever reaches here — see Link.py's own is_response branch). A
-        chunk is bounded by config.CHUNK_SIZE by construction on the
-        sending side, but the size cap is re-checked here anyway since
-        this is also the layer RNS's own internal segmentation (anything
-        over Resource.MAX_EFFICIENT_SIZE) surfaces additional
-        advertisements through, all for a link already armed below.
+        """The only resources this app-level strategy ever sees are
+        chunks of an already-accepted file offer (request/response
+        traffic, including the offer itself, is routed by RNS before
+        reaching here — see Link.py's is_response branch). Chunks are
+        bounded by config.CHUNK_SIZE on the sending side, but the size
+        cap is re-checked here anyway: RNS's own internal segmentation
+        (anything over Resource.MAX_EFFICIENT_SIZE) also surfaces
+        advertisements through this layer.
         """
         with _state_lock:
             expecting = _expecting_chunks.get(link_id)
@@ -460,9 +451,8 @@ class Bridge:
         have = set(response.get("have_chunks") or [])
         to_send = [i for i in range(chunk_count) if i not in have]
         if not to_send:
-            # The offer response already claims every chunk is present —
-            # still confirmed, not just trusted, the same as after
-            # actually sending the rest (see _confirm_delivery).
+            # Already claims every chunk present — still confirmed via
+            # _confirm_delivery, not just trusted.
             self._confirm_delivery(resource_id, link, file_id, chunk_count)
             return
 
@@ -537,17 +527,15 @@ class Bridge:
 
     @staticmethod
     def _confirm_delivery(resource_id, link, file_id, chunk_count, attempt=1):
-        """Every chunk this side sent was individually acknowledged by
-        RNS — but that only proves the *bytes* were delivered, not that
-        the receiver's own reassembly (`_on_resource_concluded`, running
-        independently as its own callback) has actually finished, or
-        would even succeed, by this point. Asks explicitly instead of
-        assuming, retrying a few times (`config.FILE_CHECK_ATTEMPTS`,
-        `config.FILE_CHECK_INTERVAL` apart) to absorb ordinary
-        propagation delay before giving up and reporting failure —
-        which, on a caller's retry, self-heals: a fresh `file_offer`
-        re-derives `have_chunks` from whatever the receiver actually
-        has by then, not from what this attempt assumed.
+        """Confirms the receiver actually finished reassembling — an
+        individually-acknowledged chunk only proves RNS delivered the
+        bytes, not that the receiver's own reassembly
+        (`_on_resource_concluded`) has run yet (see `_on_file_check`).
+        Retries `config.FILE_CHECK_ATTEMPTS` times,
+        `config.FILE_CHECK_INTERVAL` apart, to absorb ordinary
+        propagation delay before reporting failure; a caller's retry
+        self-heals since a fresh `file_offer` re-derives `have_chunks`
+        from whatever's actually on disk by then.
         """
 
         def _respond(receipt):

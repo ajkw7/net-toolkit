@@ -6,8 +6,8 @@ use crate::{
     arp, cli::Args, flow::FlowTable, ipv4, ipv6, quic::QuicConnectionTracker, stats::Stats,
 };
 
-/// Max VLAN tags to unwrap: single-tagged (0x8100) or QinQ double-tagged.
-/// Bounded so attacker-controlled bytes can't spin this loop forever.
+/// Max VLAN tags to unwrap (single 0x8100 or QinQ double-tagged) —
+/// bounded so attacker-controlled bytes can't spin this loop forever.
 const MAX_VLAN_TAGS: u8 = 2;
 
 pub fn handle_frame(
@@ -37,8 +37,8 @@ pub fn handle_frame(
         .get(header_len..)
         .expect("frame.len() >= header_len checked above");
 
-    // Unwrap VLAN tag(s) so a tagged frame's inner ethertype (not the
-    // tag's own 0x8100/0x88a8) drives dispatch below.
+    // Unwrap VLAN tag(s) so the inner ethertype, not the tag's own
+    // 0x8100/0x88a8, drives dispatch below.
     for _ in 0..MAX_VLAN_TAGS {
         if !matches!(
             ether_type,

@@ -11,9 +11,8 @@ use pnet::datalink::{
     self, Channel, Config, DataLinkReceiver, NetworkInterface as CaptureInterface,
 };
 
-/// Stands in for `pnet::datalink::NetworkInterface` when the real capture
-/// path isn't compiled in — Windows without the `npcap` feature, the
-/// default. Real captures always go through `CaptureInterface` above.
+/// Stub for `pnet::datalink::NetworkInterface` when live capture isn't
+/// compiled in — Windows without the `npcap` feature, the default.
 #[cfg(all(target_os = "windows", not(feature = "npcap")))]
 #[derive(Clone, Debug)]
 struct CaptureInterface {
@@ -84,7 +83,7 @@ pub struct CaptureEngine {
     flows: Arc<FlowTable>,
     #[cfg_attr(all(target_os = "windows", not(feature = "npcap")), allow(dead_code))]
     quic_tracker: Arc<QuicConnectionTracker>,
-    // Shared so run()'s Ctrl+C handler can also flush it before exiting.
+    // Shared so run()'s Ctrl+C handler can also flush it before exit.
     #[cfg_attr(all(target_os = "windows", not(feature = "npcap")), allow(dead_code))]
     pcap: Arc<Mutex<Option<PcapOutput>>>,
 }
@@ -131,10 +130,8 @@ impl CaptureEngine {
         {
             let config = Config {
                 read_buffer_size: 65_536,
-                // Bounds how long capture_loop can block per rx.next()
-                // call, so it periodically rechecks `running` instead of
-                // blocking on the socket forever with no way to stop it
-                // other than killing the process mid-write.
+                // Bounds blocking per rx.next() call so capture_loop can
+                // recheck `running` instead of blocking forever.
                 read_timeout: Some(std::time::Duration::from_millis(200)),
                 ..Default::default()
             };

@@ -168,34 +168,33 @@ pub struct JoinAccept {
     pub cf_list: Option<[u8; 16]>,
 }
 
-/// LoRaWAN's join-accept "encryption" runs AES in the *decrypt* direction
-/// (CBC-chained, IV 0), so that a real end-device recovers it with a normal
-/// AES-encrypt CBC decrypt. See LoRaWAN 1.0.x section 6.2.5.
+/// LoRaWAN join-accept "encryption" (LoRaWAN 1.0.x section 6.2.5): AES
+/// run in the *decrypt* direction, one 16-byte block at a time,
+/// independently — there's no IV and no chaining between blocks, so a
+/// real end-device recovers it with a plain per-block AES-encrypt.
+/// Verified against LoRaMac-node's `SecureElementProcessJoinAccept` and
+/// `brocaar/lorawan`'s `EncryptJoinAcceptPayload`/
+/// `DecryptJoinAcceptPayload`, both of which call the cipher primitive
+/// directly on each 16-byte block with no value threaded between
+/// iterations — chaining a previous block's output into the next (as a
+/// CBC mode would) produces a result that doesn't match either reference
+/// implementation for any join-accept longer than one block (i.e. one
+/// that carries a CFList).
 fn join_accept_cipher(key: &Key128, blocks: &[u8], encrypt_direction: bool) -> Vec<u8> {
     debug_assert!(
         blocks.len().is_multiple_of(16),
         "join-accept ciphertext must be a whole number of 16-byte blocks"
     );
     let mut out = Vec::with_capacity(blocks.len());
-    let mut prev = [0u8; 16];
     for chunk in blocks.chunks(16) {
         let mut block = [0u8; 16];
         block.copy_from_slice(chunk);
-        if encrypt_direction {
-            for (b, p) in block.iter_mut().zip(prev.iter()) {
-                *b ^= p;
-            }
-            let out_block = aes_ecb_decrypt(key, block);
-            out.extend_from_slice(&out_block);
-            prev = out_block;
+        let out_block = if encrypt_direction {
+            aes_ecb_decrypt(key, block)
         } else {
-            let mut out_block = aes_ecb_encrypt(key, block);
-            for (b, p) in out_block.iter_mut().zip(prev.iter()) {
-                *b ^= p;
-            }
-            out.extend_from_slice(&out_block);
-            prev = block;
-        }
+            aes_ecb_encrypt(key, block)
+        };
+        out.extend_from_slice(&out_block);
     }
     out
 }
@@ -493,6 +492,57 @@ pub fn parse_data_message(
     app_skey: &Key128,
     fcnt_full: u32,
 ) -> Result<DataMessage, CodecError> {
+    let (mhdr, confirmed, uplink, dev_addr, fctrl, fopts_len) =
+        parse_data_message_header(data, fcnt_full)?;
+    let body = split_data_message_body(data, fopts_len)?;
+
+    check_mic_block_length(
+        body.fopts.len(),
+        body.fport.is_some(),
+        body.frm_payload.len(),
+    )?;
+
+    verify_data_mic(
+        nwk_skey,
+        mhdr,
+        &DataMicInput {
+            dev_addr,
+            fctrl,
+            fcnt: fcnt_full,
+            fopts: &body.fopts,
+            fport: body.fport,
+            frm_payload: body.frm_payload,
+            uplink,
+        },
+        body.mic,
+    )?;
+
+    let payload_key = if body.fport == Some(0) {
+        nwk_skey
+    } else {
+        app_skey
+    };
+    let payload = cipher_frm_payload(payload_key, dev_addr, fcnt_full, uplink, body.frm_payload);
+
+    Ok(DataMessage {
+        confirmed,
+        uplink,
+        dev_addr,
+        fctrl,
+        fcnt: fcnt_full,
+        fopts: body.fopts,
+        fport: body.fport,
+        payload,
+    })
+}
+
+/// Parses MHDR/DevAddr/FCtrl and validates the wire FCnt against the
+/// session's tracked counter. Returns `(mhdr, confirmed, uplink,
+/// dev_addr, fctrl, fopts_len)`.
+fn parse_data_message_header(
+    data: &[u8],
+    fcnt_full: u32,
+) -> Result<(u8, bool, bool, DevAddr, u8, usize), CodecError> {
     if data.len() < 1 + 4 + 1 + 2 + 4 {
         return Err(CodecError::Truncated);
     }
@@ -515,7 +565,22 @@ pub fn parse_data_message(
             "FCnt does not match session counter".into(),
         ));
     }
+    Ok((mhdr, confirmed, uplink, dev_addr, fctrl, fopts_len))
+}
 
+/// The body fields after the fixed 8-byte header: FOpts, FPort (if
+/// present), FRMPayload, and the trailing 4-byte MIC.
+struct DataMessageBody<'a> {
+    fopts: Vec<u8>,
+    fport: Option<u8>,
+    frm_payload: &'a [u8],
+    mic: &'a [u8],
+}
+
+fn split_data_message_body(
+    data: &[u8],
+    fopts_len: usize,
+) -> Result<DataMessageBody<'_>, CodecError> {
     let mut idx = 8;
     if data.len() < idx + fopts_len + 4 {
         return Err(CodecError::Truncated);
@@ -545,36 +610,12 @@ pub fn parse_data_message(
                 .expect("idx <= mic_start checked above via the debug_assert above"),
         )
     };
-
-    check_mic_block_length(fopts.len(), fport.is_some(), frm_payload.len())?;
-
-    verify_data_mic(
-        nwk_skey,
-        mhdr,
-        &DataMicInput {
-            dev_addr,
-            fctrl,
-            fcnt: fcnt_full,
-            fopts: &fopts,
-            fport,
-            frm_payload,
-            uplink,
-        },
-        data.get(mic_start..).expect("mic_start == data.len() - 4"),
-    )?;
-
-    let payload_key = if fport == Some(0) { nwk_skey } else { app_skey };
-    let payload = cipher_frm_payload(payload_key, dev_addr, fcnt_full, uplink, frm_payload);
-
-    Ok(DataMessage {
-        confirmed,
-        uplink,
-        dev_addr,
-        fctrl,
-        fcnt: fcnt_full,
+    let mic = data.get(mic_start..).expect("mic_start == data.len() - 4");
+    Ok(DataMessageBody {
         fopts,
         fport,
-        payload,
+        frm_payload,
+        mic,
     })
 }
 
@@ -664,6 +705,44 @@ mod tests {
         assert_eq!(frame.len(), 1 + 32);
         let parsed = parse_join_accept(&APP_KEY, &frame).unwrap();
         assert_eq!(parsed.cf_list, ja.cf_list);
+    }
+
+    /// `join_accept_round_trips_with_cflist` alone can't catch a CBC-chaining
+    /// bug in `join_accept_cipher`: build+parse using the same (even if
+    /// wrongly-chained) function are still self-consistent. This instead
+    /// checks each block's ciphertext directly against a one-block
+    /// AES-decrypt/-encrypt of its own plaintext, independent of the other
+    /// block — the property that lets a real end-device recover a
+    /// multi-block join-accept with a plain per-block AES-encrypt.
+    #[test]
+    fn join_accept_cipher_ciphers_each_block_independently_not_cbc_chained() {
+        let block1 = [0xAAu8; 16];
+        let block2 = [0xBBu8; 16];
+        let mut two_blocks = block1.to_vec();
+        two_blocks.extend_from_slice(&block2);
+
+        let ciphered = join_accept_cipher(&APP_KEY, &two_blocks, true);
+        assert_eq!(
+            ciphered.get(0..16).unwrap(),
+            aes_ecb_decrypt(&APP_KEY, block1)
+        );
+        assert_eq!(
+            ciphered.get(16..32).unwrap(),
+            aes_ecb_decrypt(&APP_KEY, block2),
+            "block 2's ciphertext must be a plain AES-decrypt of its own plaintext, not \
+             XORed with block 1's ciphertext first — LoRaWAN join-accept encryption \
+             isn't CBC-chained",
+        );
+
+        let deciphered = join_accept_cipher(&APP_KEY, &two_blocks, false);
+        assert_eq!(
+            deciphered.get(0..16).unwrap(),
+            aes_ecb_encrypt(&APP_KEY, block1)
+        );
+        assert_eq!(
+            deciphered.get(16..32).unwrap(),
+            aes_ecb_encrypt(&APP_KEY, block2)
+        );
     }
 
     #[test]

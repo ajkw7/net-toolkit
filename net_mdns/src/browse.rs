@@ -26,13 +26,11 @@ const RECV_BUF_LEN: usize = 9000;
 /// multicast, and returns every [`ServiceInstance`] any responder
 /// answered with before `timeout` elapses.
 ///
-/// Keeps listening for the full `timeout`, not just until the first
-/// reply — real networks can have more than one responder for a
-/// service type, and slower ones shouldn't lose out to whoever answered
-/// first. A bare PTR answer with no SRV/TXT/A yet still produces a
-/// [`ServiceInstance`] (its `host`/`port` are `None`, `txt`/
-/// `addresses_v4`/`addresses_v6` empty) rather than being dropped —
-/// that's a genuine, if incomplete, answer, not an error.
+/// Keeps listening for the full `timeout`, not just the first reply — a
+/// service type can have more than one responder, and slower ones
+/// shouldn't lose out. A bare PTR answer with no SRV/TXT/A yet still
+/// produces a [`ServiceInstance`] (empty/`None` fields) rather than
+/// being dropped — an incomplete answer, not an error.
 pub fn browse(
     service_type: &str,
     domain: &str,
@@ -55,8 +53,7 @@ pub fn browse(
         let Some(bytes) = buf.get(..n) else {
             continue;
         };
-        // This socket sees all mDNS traffic on the segment; skip anything
-        // unparseable rather than failing the whole browse over it.
+        // Skip unparseable packets from other segment traffic rather than failing the whole browse.
         let Ok(packet) = Packet::parse(bytes) else {
             continue;
         };
@@ -100,31 +97,27 @@ struct BrowserState {
 }
 
 /// Continuously discovers `{service_type}.{domain}` instances. Unlike
-/// [`browse()`], which returns one fixed-timeout snapshot, [`Browser::run`]
-/// keeps re-querying and updating a live view until told to stop;
+/// [`browse()`]'s one fixed-timeout snapshot, [`Browser::run`] keeps
+/// re-querying and updating a live view until told to stop;
 /// [`Browser::instances`] returns the current snapshot, safe to call
-/// from another thread while `run` drives the browser on its own.
+/// from another thread while `run` drives the browser.
 ///
 /// Expiry is driven by whichever of PTR, SRV, or TXT was most recently
-/// seen for an instance (RFC 6762 §10.1: a TTL of 0 is a "goodbye",
-/// withdrawing the instance immediately) — an instance known so far only
-/// from a bare A/AAAA record still isn't tracked, since address records
-/// alone never establish an instance's identity in the first place (see
-/// `crate::record::merge_records_into`'s doc comment), the same way
-/// [`crate::responder::Responder`] only ever announces (and byes) full
-/// DNS-SD service records, not bare ones.
+/// seen (RFC 6762 §10.1: TTL 0 is a "goodbye", withdrawing it
+/// immediately) — an instance known only from a bare A/AAAA record
+/// isn't tracked, since address records alone never establish identity
+/// (see `crate::record::merge_records_into`'s docs).
 ///
-/// A responder that joins *after* [`Browser::run`]'s one initial query
-/// won't be discovered until the next re-query (verified manually: a
-/// `Browser` started before a matching `Responder` existed didn't see it
-/// until re-querying) — this crate's own [`crate::responder::Responder`]
-/// doesn't send an RFC 6762 §8.3 unsolicited startup announcement, only
-/// probes and then answers queries, so a freshly-started one has nothing
-/// to proactively tell a `Browser` about itself with. That next re-query
-/// lands at `REQUERY_INTERVAL` if nothing's been discovered yet, or
-/// per the RFC 6762 §5.2 schedule (see `next_requery_at`) once at
-/// least one instance's PTR TTL is known. Start a `Browser` before (or
-/// well alongside) the responders it needs to see promptly.
+/// A responder joining *after* the initial query is still discovered
+/// promptly if this `Browser` is already running: this crate's own
+/// [`crate::responder::Responder`] sends an RFC 6762 §8.3 unsolicited
+/// announcement as soon as [`crate::responder::Responder::run`] starts,
+/// which `merge_into_state` picks up like any other answer. A `Browser`
+/// that isn't running yet (or a third-party responder that skips
+/// announcing) still has to wait for the next re-query — at
+/// `REQUERY_INTERVAL` until an instance's PTR TTL is known, then the
+/// RFC 6762 §5.2 schedule. Start a `Browser` before (or alongside) the
+/// responders it needs to discover promptly.
 pub struct Browser {
     socket: MdnsSocket,
     service_name: String,
@@ -201,10 +194,9 @@ impl Browser {
 
 /// The pure logic behind [`Browser::merge`], factored out so it's
 /// unit-testable without a live socket: folds `packet` into `state`,
-/// then (re)sets or clears the expiry and RFC 6762 §5.2 re-query
-/// schedule of every instance whose PTR record `packet` carried — a TTL
-/// of 0 (goodbye) removes it immediately rather than waiting for
-/// [`sweep_expired_from_state`] to notice it's stale.
+/// then (re)sets or clears each affected instance's expiry and RFC 6762
+/// §5.2 re-query schedule — TTL 0 (goodbye) removes it immediately
+/// rather than waiting for [`sweep_expired_from_state`].
 fn merge_into_state(state: &mut BrowserState, packet: &Packet, now: Instant) {
     let BrowserState {
         instances,
@@ -250,10 +242,10 @@ fn next_requery_at(state: &BrowserState, fallback: Instant) -> Instant {
         .unwrap_or(fallback)
 }
 
-/// Called right after a re-query actually fires: pops every mark at or
-/// before `now` from every instance's schedule, since one shared query
-/// (there's only one PTR question, not one per instance) satisfies any
-/// instance whose mark was due, not just the earliest one.
+/// Called right after a re-query fires: pops every mark at or before
+/// `now` from every instance's schedule — one shared query (one PTR
+/// question, not one per instance) satisfies any instance whose mark
+/// was due, not just the earliest.
 fn advance_requery_schedule(state: &mut BrowserState, now: Instant) {
     for marks in state.requery_at.values_mut() {
         marks.retain(|&t| t > now);
@@ -320,10 +312,7 @@ mod tests {
         let record = sample_record();
         let now = Instant::now();
 
-        // No PTR at all here — just SRV, as if this Browser learned about
-        // the instance some other way (e.g. an earlier PTR that has since
-        // aged out of `instances` isn't actually possible today, but the
-        // point is this shouldn't matter: any of PTR/SRV/TXT is enough).
+        // No PTR here, just SRV — any of PTR/SRV/TXT should be enough to establish an instance.
         let mut srv_rdata = Vec::new();
         srv_rdata.extend_from_slice(&0u16.to_be_bytes());
         srv_rdata.extend_from_slice(&0u16.to_be_bytes());
@@ -332,6 +321,7 @@ mod tests {
         let mut srv_only = Vec::new();
         record::write_record(
             &mut srv_only,
+            &mut record::NameCompressor::new(),
             &record.full_instance_name(),
             33,
             90,

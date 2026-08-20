@@ -27,10 +27,9 @@ pub enum Inbound {
     /// A reply to a specific `Request`, correlated via `id`.
     Response {
         /// The `Request.id` this replies to.
-        // `None` for the bridge's response to a request it couldn't
-        // even parse enough to read an id from (bridge.py's `_respond`
-        // is called with `req_id=None` in that case) — there's no
-        // pending request to correlate it to either way.
+        // `None` when the bridge couldn't parse the request enough to read
+        // an id (bridge.py's `_respond` is called with `req_id=None`) —
+        // either way there's no pending request to correlate it to.
         id: Option<u64>,
         /// Whether the command succeeded.
         ok: bool,
@@ -86,12 +85,14 @@ pub enum Event {
         resource_id: String,
         /// The link this resource is being offered over.
         link_id: String,
-        // `None` until the sender's metadata has actually been
-        // received — RNS only hands the bridge a `ResourceAdvertisement`
-        // at this point (transfer size and hashes, no filename), not
-        // the underlying file's name. See rns_bridge/resource.py's
-        // `listen_for_incoming` doc comment.
-        /// The sender's filename, not yet known at this point (see below).
+        /// The sender's filename (basename only), as declared in its
+        /// `file_offer` request — see `rns_bridge/bridge.py`'s
+        /// `_on_file_offer` and `chunked_transfer.py`'s module doc for
+        /// why the name is known at this point, unlike a bare RNS
+        /// `ResourceAdvertisement` (size and hashes only). `Option` as a
+        /// hedge against a peer bridge that omits it rather than a case
+        /// this bridge's own `_on_file_offer` ever produces — it never
+        /// emits this event at all for a `file_offer` missing one.
         file_name: Option<String>,
         /// Transfer size in bytes.
         size: u64,
@@ -103,18 +104,17 @@ pub enum Event {
         resource_id: String,
         /// Fraction complete; not clamped by the bridge to `0.0..=1.0` (see `ProgressBar::update`).
         progress: f64,
-        /// Which chunk (`rns_bridge/chunked_transfer.py`) is currently
-        /// in flight, 0-based. `None` from a bridge too old to send it
-        /// — treat as "file-level progress only", not an error.
+        /// Which chunk (`rns_bridge/chunked_transfer.py`) is in flight,
+        /// 0-based. `None` from a bridge too old to send it — treat as
+        /// file-level progress only, not an error.
         #[serde(default)]
         chunk_index: Option<u64>,
         /// How many chunks this transfer was split into. `None` under
         /// the same conditions as `chunk_index`.
         #[serde(default)]
         chunk_count: Option<u64>,
-        /// That one chunk's own fraction complete — `progress` is the
-        /// *overall* transfer's fraction, this is just the chunk
-        /// currently in flight's. `None` under the same conditions as
+        /// That one chunk's own fraction complete, vs. `progress`'s
+        /// overall-transfer fraction. `None` under the same conditions as
         /// `chunk_index`.
         #[serde(default)]
         chunk_progress: Option<f64>,
@@ -133,7 +133,7 @@ pub enum Event {
 
 /// One [`Event::ResourceProgress`], typed for a caller that wants more
 /// than the printed progress bar [`crate::Sender`]/[`crate::Receiver`]
-/// already show — see [`crate::session::Session::run_with_progress`].
+/// already show.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransferProgress {
     /// The transfer this update is for.

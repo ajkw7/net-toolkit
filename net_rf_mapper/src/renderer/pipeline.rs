@@ -11,8 +11,8 @@ pub(crate) struct DepthTexture {
 }
 
 impl DepthTexture {
-    /// Single source of truth for the depth format, so the texture and
-    /// the pipeline's `DepthStencilState` can never disagree about it.
+    /// Single source of truth so the texture and the pipeline's
+    /// `DepthStencilState` can never disagree on the depth format.
     pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 
     pub fn new(
@@ -59,7 +59,7 @@ impl DepthTexture {
 
 /// An offscreen multisampled color target. `view` is `None` when
 /// antialiasing is off, so render code checks this instead of
-/// separately tracking and comparing a sample count.
+/// separately tracking a sample count.
 pub(crate) struct MsaaTarget {
     pub view: Option<wgpu::TextureView>,
     sample_count: u32,

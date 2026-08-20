@@ -9,18 +9,19 @@
 //!   it keeps re-querying and maintaining a live, self-expiring view
 //!   until told to stop, instead of one fixed-timeout snapshot.
 //! - [`Responder`] probes for name conflicts (RFC 6762 §8.1) before
-//!   joining the multicast group(s) and answering matching queries for
+//!   joining the multicast group(s), sends an unsolicited announcement
+//!   (RFC 6762 §8.3) once running, and answers matching queries for
 //!   services registered with it, including a "goodbye" (TTL 0)
 //!   announcement when it's dropped.
 //!
 //! Wire encoding/decoding ([`record`]) follows RFC 6762/6763 directly —
-//! see that module's docs for exactly what's covered (PTR/SRV/TXT/A/AAAA,
-//! no name compression) and [`README.md`](https://github.com/ajkw7/net_toolkit/tree/main/net_mdns)
-//! for what's deliberately out of scope. `Responder::new` fails outright
-//! on a probe conflict rather than auto-renaming by default — a policy
-//! choice this library shouldn't make silently — but
-//! [`Responder::new_with_auto_rename`] opts into that behavior
-//! explicitly for a caller who wants it.
+//! see that module's docs for what's covered (PTR/SRV/TXT/A/AAAA, name
+//! compression on each record's own NAME field) and
+//! [`README.md`](https://github.com/ajkw7/net_toolkit/tree/master/net_mdns)
+//! for what's out of scope. `Responder::new` fails outright on a probe
+//! conflict instead of auto-renaming by default — a policy choice this
+//! library shouldn't make silently — but [`Responder::new_with_auto_rename`]
+//! opts in explicitly.
 //!
 //! # Quick start
 //!
@@ -29,13 +30,11 @@
 //! use std::net::Ipv4Addr;
 //! use std::time::Duration;
 //!
-//! // Browse for HTTP services for 2 seconds:
 //! let found = browse("_http._tcp", "local", Duration::from_secs(2))?;
 //! for instance in &found {
 //!     println!("{}: {:?}:{:?}", instance.instance_name, instance.host, instance.port);
 //! }
 //!
-//! // Advertise one of our own:
 //! let record = ServiceRecord {
 //!     instance_name: "My Server".into(),
 //!     service_type: "_http._tcp".into(),

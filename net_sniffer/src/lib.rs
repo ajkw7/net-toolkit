@@ -1,18 +1,16 @@
 //! A packet sniffer: `capture` pulls frames off a live interface, each
 //! module from `ethernet` down to `tcp`/`udp`/`dns`/`http`/`icmp`
 //! dissects one layer and hands off to the next, `flow` tracks
-//! connections, and `pcap`/`pcapng` optionally write what was captured
-//! to a capture file — `capture::PcapOutput::create` picks the format
-//! from `--write`'s file extension (`.pcapng` vs. everything else).
+//! connections, and `pcap`/`pcapng` optionally write captures to file
+//! (`capture::PcapOutput::create` picks the format from `--write`'s
+//! extension).
 //!
-//! `capture::CaptureEngine` (live packet capture) works out of the box
-//! on Linux/macOS/BSD; on Windows it requires the opt-in `npcap` Cargo
-//! feature (off by default, so a plain build/test there needs neither
-//! the Npcap SDK nor the Npcap runtime) — see the README for what
-//! building and running with it actually takes. Every dissection/
-//! tracking module, though, is plain, portable Rust: they take frame
-//! bytes as input regardless of where those bytes came from, so they
-//! build, run, and fuzz on every platform even where live capture
+//! `capture::CaptureEngine` (live capture) works out of the box on
+//! Linux/macOS/BSD; on Windows it needs the opt-in `npcap` Cargo feature
+//! (off by default, so a plain build/test needs neither the Npcap SDK
+//! nor runtime — see the README). Every dissection/tracking module is
+//! plain, portable Rust that takes frame bytes regardless of source, so
+//! it builds, runs, and fuzzes everywhere, even where live capture
 //! itself needs more setup.
 
 pub mod arp;
@@ -53,9 +51,8 @@ use stats::Stats;
 
 /// Runs one capture session with `args` until interrupted (Ctrl+C) or
 /// `args.max_packets` is reached, printing status lines and a final
-/// summary. The CLI binary that used to live in this crate has been
-/// removed — build `Args` directly (or via `clap::Parser::parse()`, a
-/// dependency of this crate already) to drive this from your own binary.
+/// summary. This crate no longer ships a CLI binary — build `Args`
+/// directly (or via `clap::Parser::parse()`) to drive this from your own.
 pub fn run(args: Args) -> Result<()> {
     if args.no_color {
         colors::disable();

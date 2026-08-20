@@ -5,9 +5,8 @@ use thiserror::Error;
 
 /// Errors from saving or loading a [`VoxelMap`](crate::voxel::VoxelMap).
 ///
-/// Marked `#[non_exhaustive]`: new failure modes (e.g. a future binary
-/// format) can be added later without that being a breaking change
-/// for anyone matching on this type.
+/// `#[non_exhaustive]` so new failure modes (e.g. a future binary
+/// format) can be added without a breaking change.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum VoxelMapError {
@@ -31,12 +30,10 @@ pub enum VoxelMapError {
 
 /// Errors from initializing or running the GPU renderer.
 ///
-/// Marked `#[non_exhaustive]` for the same reason as [`VoxelMapError`]
-/// — GPU failure modes vary by backend/driver and this list isn't
-/// meant to be exhaustively matched by downstream code. The GPU-setup
-/// variants below carry a rendered message rather than a `wgpu` or
-/// `anyhow` type, so callers can distinguish and log them without
-/// depending on either crate themselves.
+/// `#[non_exhaustive]`: GPU failure modes vary by backend/driver and
+/// aren't meant to be exhaustively matched. Variants carry a rendered
+/// message rather than a `wgpu`/`anyhow` type, so callers can log them
+/// without depending on either crate.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum RendererError {
@@ -75,10 +72,9 @@ pub enum RendererError {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum SensorError {
-    /// No sensor hardware is connected/configured. This is the
-    /// expected, non-exceptional result of [`NullSensor`](crate::sensor::NullSensor)
-    /// — callers should treat it as "fall back to the next data
-    /// source," not as a failure to log or alarm on.
+    /// No sensor hardware is connected/configured — the expected,
+    /// non-exceptional result of [`NullSensor`](crate::sensor::NullSensor).
+    /// Callers should fall back to the next data source, not log/alarm.
     #[error("no sensor connected")]
     Unavailable,
 

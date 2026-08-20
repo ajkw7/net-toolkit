@@ -100,12 +100,9 @@ impl Instance {
     }
 }
 
-/// Builds one GPU instance per voxel in the map, including
-/// zero-intensity ("dead zone") voxels. Those are deliberately not
-/// filtered out: a coverage map's whole purpose is to show where
-/// signal is *absent*, and culling them would make "confirmed no
-/// signal" visually indistinguishable from "never measured" — a real
-/// loss of information, not just an optimization.
+/// Builds one GPU instance per voxel, including zero-intensity ("dead
+/// zone") voxels. Not filtered out: culling them would make "confirmed
+/// no signal" visually indistinguishable from "never measured."
 pub fn build_instances(map: &VoxelMap) -> Vec<Instance> {
     map.iter()
         .map(|voxel| Instance {
@@ -123,8 +120,7 @@ mod tests {
     #[test]
     fn zero_intensity_voxels_are_still_rendered() {
         let mut map = VoxelMap::new();
-        // MIN_DBM normalizes to exactly 0.0 intensity — still expected
-        // to produce an instance, just with strength 0.0.
+        // MIN_DBM normalizes to exactly 0.0 intensity — still an instance.
         map.push(Voxel::new(
             VoxelCoord::new(0, 0, 0),
             crate::voxel::map::MIN_DBM,
@@ -136,9 +132,8 @@ mod tests {
 
         let instances = build_instances(&map);
 
-        // `VoxelMap` iterates a `HashMap` internally, so instance
-        // order isn't guaranteed to match insertion order — check by
-        // value instead of by index.
+        // `VoxelMap` iterates a `HashMap` internally, so order isn't
+        // guaranteed — check by value, not index.
         assert_eq!(instances.len(), 2);
         assert!(instances.iter().any(|i| i.strength == 0.0));
         assert!(instances.iter().any(|i| i.strength == 1.0));

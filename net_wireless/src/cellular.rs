@@ -64,10 +64,10 @@ impl<T: Read + Write> CellularModem<T> {
             .find(|l| l.starts_with("+CSQ:"))
             .ok_or_else(|| SerialDriverError::Malformed("missing +CSQ response".into()))?;
         let mut parts = line.trim_start_matches("+CSQ:").trim().split(',');
-        // 3GPP TS 27.007 §8.5: rssi is 0..=31 or 99 (unknown), ber is
-        // 0..=7 or 99. Validating the range up front, rather than just
-        // parsing as i32, keeps a malformed/misbehaving modem response
-        // from truncating (`as u8`) or overflowing (`2 * rssi_raw`) below.
+        // 3GPP TS 27.007 §8.5: rssi is 0..=31 or 99 (unknown), ber 0..=7 or 99.
+        // Validating the range up front (not just parsing as i32) prevents a
+        // malformed response from truncating (`as u8`) or overflowing
+        // (`2 * rssi_raw`) below.
         let rssi_raw: i32 = parts
             .next()
             .and_then(|s| s.trim().parse().ok())

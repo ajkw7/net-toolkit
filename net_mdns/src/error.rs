@@ -21,8 +21,7 @@ pub enum MdnsError {
 
     /// A TXT record key was empty or contained `=`. RFC 6763 §6.4
     /// reserves `=` as the key/value separator, so a key containing one
-    /// can't round-trip — decoding it back would split at the wrong
-    /// point instead of reproducing the key that was encoded.
+    /// can't round-trip back to the same key.
     #[error("invalid TXT record key {0:?}: must be non-empty and not contain '='")]
     InvalidTxtKey(String),
 
@@ -35,10 +34,9 @@ pub enum MdnsError {
     #[error("multicast socket I/O failed: {0}")]
     SocketIo(std::io::Error),
 
-    /// A name [`crate::Responder::new`] was about to claim (an instance
-    /// name or host name) turned out to already be in use by another
-    /// responder on the network, discovered by probing (RFC 6762 §8.1)
-    /// before advertising it.
+    /// A name [`crate::Responder::new`] was about to claim (instance or
+    /// host) turned out to already be in use, discovered by probing
+    /// (RFC 6762 §8.1) before advertising it.
     #[error("name {0:?} is already in use on the network")]
     NameConflict(String),
 }

@@ -1,7 +1,7 @@
-//! Exercises `Config::load` end-to-end through real TOML files, rather
-//! than unit tests in `config.rs` that build a `Config` struct
-//! in-memory and call `validate()` directly — this is the only layer
-//! that also covers TOML parsing and `#[serde(deny_unknown_fields)]`.
+//! Exercises `Config::load` end-to-end through real TOML files, unlike
+//! `config.rs`'s unit tests (which build a `Config` in-memory and call
+//! `validate()` directly) — this is the only layer that also covers TOML
+//! parsing and `#[serde(deny_unknown_fields)]`.
 
 use net_ssh_guard::config::Config;
 use std::io::Write;

@@ -1,7 +1,7 @@
 use criterion::{Criterion, criterion_group, criterion_main};
 use net_wireless::hdlc::{stuff, unstuff};
 use net_wireless::lorawan::cipher_frm_payload;
-use net_wireless::sixlowpan::{Ipv6Header, compress, decompress};
+use net_wireless::sixlowpan::{AddressContexts, Ipv6Header, compress, decompress};
 use std::hint::black_box;
 use std::net::Ipv6Addr;
 
@@ -19,6 +19,7 @@ fn sample_header() -> Ipv6Header {
 fn sixlowpan_compress(c: &mut Criterion) {
     let header = sample_header();
     let payload = vec![0xABu8; 64];
+    let contexts = AddressContexts::new();
     c.bench_function("sixlowpan::compress 64B payload", |b| {
         b.iter(|| {
             compress(
@@ -26,8 +27,7 @@ fn sixlowpan_compress(c: &mut Criterion) {
                 black_box(&payload),
                 None,
                 None,
-                &[],
-                &[],
+                &contexts,
             )
         })
     });
@@ -36,9 +36,10 @@ fn sixlowpan_compress(c: &mut Criterion) {
 fn sixlowpan_decompress(c: &mut Criterion) {
     let header = sample_header();
     let payload = vec![0xABu8; 64];
-    let compressed = compress(&header, &payload, None, None, &[], &[]);
+    let contexts = AddressContexts::new();
+    let compressed = compress(&header, &payload, None, None, &contexts);
     c.bench_function("sixlowpan::decompress 64B payload", |b| {
-        b.iter(|| decompress(black_box(&compressed), None, None, &[]))
+        b.iter(|| decompress(black_box(&compressed), None, None, &contexts))
     });
 }
 

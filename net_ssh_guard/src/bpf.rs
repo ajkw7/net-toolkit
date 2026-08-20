@@ -20,12 +20,10 @@ pub use other::*;
 
 #[cfg(target_os = "linux")]
 mod linux {
-    // The generated skeleton (opening/loading/attaching the compiled
-    // ssh_monitor.bpf.c object, reading raw pointers out of the libbpf C
-    // library) is unavoidably `unsafe`, and out of our hands to rewrite
-    // since it's regenerated on every build — see bpf-sys/Cargo.toml for
-    // why that lives in its own crate instead of `unsafe_code` ever
-    // needing an exception here.
+    // Opening/loading/attaching the compiled skeleton is unavoidably
+    // `unsafe` (raw libbpf C pointers) and regenerated on every build, so
+    // it can't be hand-edited — see bpf-sys/Cargo.toml for why that lives
+    // in its own crate instead of needing an `unsafe_code` exception here.
     use net_ssh_guard_bpf_sys::*;
 
     use anyhow::{Context, Result, bail};
@@ -123,7 +121,6 @@ mod linux {
 
         buf.push(settings.ports.len() as u8);
 
-        // reserved[7]
         buf.extend_from_slice(&[0u8; 7]);
 
         debug_assert_eq!(buf.len(), 48);
@@ -201,17 +198,16 @@ mod linux {
         pub fn unban_ip(&mut self, ip: Ipv4Addr) -> Result<()> {
             let key = ip_key_bytes(ip);
 
-            // `banned_map` is LRU — an entry can already be gone from kernel
-            // eviction pressure by the time this runs. That's not a failure.
+            // `banned_map` is LRU; eviction may have already removed this
+            // entry by the time this runs — not a failure.
             match self.skel.maps.banned_map.delete(&key) {
                 Ok(()) => {}
                 Err(err) if err.kind() == libbpf_rs::ErrorKind::NotFound => {}
                 Err(err) => return Err(err).context("removing ban"),
             }
 
-            // Otherwise the SYN counter stays frozen at/above threshold
-            // across the ban, and the first post-unban SYN re-crosses the
-            // threshold and re-bans immediately.
+            // Otherwise the SYN counter stays frozen at/above threshold, and
+            // the first post-unban SYN re-crosses it and re-bans immediately.
             match self.skel.maps.ip_map.delete(&key) {
                 Ok(()) => {}
                 Err(err) if err.kind() == libbpf_rs::ErrorKind::NotFound => {}
@@ -312,12 +308,10 @@ mod other {
     }
 
     /// Stands in for the real, Linux-only `SshGuardBpf` so guard.rs can
-    /// call `load_and_attach` unconditionally; every platform this
-    /// crate might be built on that isn't Linux gets a clear error
-    /// here instead of a missing-symbol compile failure. Carries the
-    /// same `'obj` lifetime parameter as the real type purely so
-    /// `guard.rs` can name `SshGuardBpf<'static>` identically on every
-    /// platform.
+    /// call `load_and_attach` unconditionally on any platform, getting a
+    /// clear runtime error instead of a missing-symbol compile failure.
+    /// Carries the same `'obj` lifetime parameter purely so `guard.rs` can
+    /// name `SshGuardBpf<'static>` identically everywhere.
     pub struct SshGuardBpf<'obj>(std::marker::PhantomData<&'obj ()>);
 
     impl SshGuardBpf<'static> {
@@ -331,12 +325,10 @@ mod other {
     }
 
     impl<'obj> SshGuardBpf<'obj> {
-        // `load_and_attach` always fails on this platform, so no
-        // `SshGuardBpf` value can ever exist to call these on — they
-        // exist purely so guard.rs's ban/unban/apply_settings/poll_attempts
-        // calls (guarded by the `Option<SshGuardBpf>` `load_and_attach`
-        // produced) type-check identically on every platform instead of
-        // needing a `#[cfg(target_os = "linux")]` at every call site.
+        // `load_and_attach` always fails here, so no `SshGuardBpf` value
+        // ever exists to call these — they exist purely so guard.rs's
+        // ban/unban/apply_settings/poll_attempts calls type-check
+        // identically on every platform, no `#[cfg]` needed per call site.
         /// Unreachable: no `SshGuardBpf` value exists on this platform to call this on.
         pub fn apply_settings(&mut self, _settings: &GuardSettings) -> Result<()> {
             unreachable!("no SshGuardBpf value exists on this platform")

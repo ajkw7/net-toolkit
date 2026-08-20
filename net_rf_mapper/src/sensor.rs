@@ -1,14 +1,12 @@
 //! Extension point for live sensor input.
 //!
-//! This crate has no built-in driver for any particular RF scanning
-//! hardware — it can't know what sensor you have or how it talks to
-//! it. [`Sensor`] is the trait a real driver should implement so a
-//! consumer (like `examples/viewer.rs`) can prefer live readings over
-//! recorded data. [`NullSensor`] is the default: it always reports
-//! "unavailable," which is the honest answer until a real
-//! implementation is wired in. [`WifiRssiSensor`] is a real one, needing
-//! no special hardware: it reads the host OS's own Wi-Fi signal-strength
-//! reporting for whatever network it's currently connected to.
+//! This crate ships no driver for dedicated RF-scanning hardware.
+//! [`Sensor`] is the trait a real driver implements so a consumer (like
+//! `examples/viewer.rs`) can prefer live readings over recorded data.
+//! [`NullSensor`] is the default: always "unavailable," the honest
+//! answer until a real implementation is wired in. [`WifiRssiSensor`]
+//! needs no special hardware — it reads the host OS's own Wi-Fi
+//! signal strength for whatever network it's currently on.
 
 use crate::error::SensorError;
 use crate::voxel::{CsvHeader, Voxel, VoxelCoord, VoxelMap};
@@ -27,10 +25,9 @@ pub trait Sensor {
 
 /// The default [`Sensor`]: always reports [`SensorError::Unavailable`].
 ///
-/// This is not a placeholder that "should" be replaced before the
-/// code works — it's a correct, honest implementation for any
-/// environment where no real driver has been wired in. Swap it for a
-/// real `Sensor` impl once you have hardware to talk to.
+/// Not a placeholder to replace before the code "works" — it's a
+/// correct, honest implementation for any environment with no real
+/// driver wired in yet.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NullSensor;
 
@@ -41,14 +38,14 @@ impl Sensor for NullSensor {
 }
 
 /// A [`Sensor`] backed by a CSV file an external scanning process
-/// writes/appends to, in the same format
+/// writes/appends to, in the format
 /// [`VoxelMap::load_from_csv`](crate::voxel::VoxelMap::load_from_csv) reads.
-/// Every [`scan`](Sensor::scan) re-reads the file, so an appending scanner
-/// naturally produces an updating live view when polled.
+/// Every [`scan`](Sensor::scan) re-reads the file, so an appending
+/// scanner produces an updating live view when polled.
 ///
-/// Reports [`SensorError::Unavailable`] while the file doesn't exist yet
-/// or is empty, same as [`NullSensor`]. Reads are skipped (returning the
-/// cached last parse) when the file's mtime hasn't changed.
+/// Reports [`SensorError::Unavailable`] while the file doesn't exist or
+/// is empty, same as [`NullSensor`]. Reads are skipped (cached parse
+/// returned) when the file's mtime hasn't changed.
 pub struct FileTailSensor {
     path: std::path::PathBuf,
     header: CsvHeader,
@@ -60,7 +57,7 @@ pub struct FileTailSensor {
 impl FileTailSensor {
     /// Watches `path`, guessing whether its first line is a header
     /// (see [`CsvHeader::Auto`]). Prefer [`FileTailSensor::with_header`]
-    /// when the scanning process's output format is known up front.
+    /// when the output format is known up front.
     pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
         Self::with_header(path, CsvHeader::Auto)
     }
@@ -86,10 +83,10 @@ impl Sensor for FileTailSensor {
             return Err(SensorError::Unavailable);
         }
 
-        // Length is checked alongside mtime: two writes landing in the
-        // same mtime tick (common at 1s filesystem resolution) still
-        // differ in length, so a torn read that happened to parse is
-        // retried on the very next poll instead of getting stuck cached.
+        // Length is checked alongside mtime: two writes in the same
+        // mtime tick (common at 1s filesystem resolution) still differ
+        // in length, so a torn read that happened to parse is retried
+        // next poll instead of getting stuck cached.
         let len = metadata.len();
         let modified = metadata.modified().ok();
         if modified.is_some()
@@ -103,8 +100,8 @@ impl Sensor for FileTailSensor {
         let map = match VoxelMap::load_from_csv_with_header(&self.path, self.header) {
             Ok(map) => map,
             Err(err) => {
-                // A torn read (mid-write append) falls back to the last
-                // good reading; the next poll catches up.
+                // Torn read (mid-write append): fall back to the last
+                // good reading; next poll catches up.
                 return match &self.cached {
                     Some(cached) => Ok(cached.clone()),
                     None => Err(SensorError::ReadFailed(err.to_string())),
@@ -120,37 +117,29 @@ impl Sensor for FileTailSensor {
     }
 }
 
-/// A [`Sensor`] reading the host OS's own report of its current Wi-Fi
-/// connection strength, and placing that one reading at a fixed
-/// coordinate — e.g. `VoxelCoord::new(0, 0, 0)` for "here." This is real
-/// live signal data, not simulated, but narrowly scoped: it's a single
-/// point sensor (whatever the host is currently associated to), not a
-/// spatial scan — turning it into a map means moving with the host and
-/// polling repeatedly (see [`crate::renderer::run_with_sensor`]), the
-/// same way an external scanning process would build up
-/// `data/samples.csv`.
+/// A [`Sensor`] reading the host OS's current Wi-Fi connection strength,
+/// placed at a fixed coordinate — e.g. `VoxelCoord::new(0, 0, 0)` for
+/// "here." Real live signal data, but narrowly scoped: a single point
+/// sensor (whatever the host is associated to), not a spatial scan —
+/// turning it into a map means moving with the host and polling
+/// repeatedly (see [`crate::renderer::run_with_sensor`]).
 ///
-/// Data source is platform-specific, following the rest of this
-/// workspace's stance on real-vs-honest-gap (see `net_wireless`'s
-/// `wifi_halow` module for the same pattern applied to PHY-band
+/// Data source is platform-specific (see `net_wireless`'s `wifi_halow`
+/// module for the same real-vs-honest-gap pattern applied to PHY-band
 /// detection):
-/// - **Windows**: `netsh wlan show interfaces`. Recent Windows versions
-///   report a real `Rssi` dBm value directly, which is preferred when
-///   present; older ones only report a `Signal` percentage, converted
-///   via `percent_to_dbm`'s documented (if approximate) mapping — see
-///   `parse_netsh_dbm`.
-/// - **Linux**: `iw dev <ifname> link` against the first wireless
-///   interface `iw dev` lists — a real dBm value straight from the
-///   driver, no conversion needed.
-/// - **macOS**: the (deprecated but still present) `airport -I` tool at
-///   its full framework path, reading the `agrCtlRSSI` line — a real
-///   dBm value straight from the driver, no conversion needed. Recent
-///   macOS versions gate this behind the calling process having
-///   Location Services permission; without it `airport` still exits
-///   successfully but omits `agrCtlRSSI`, which this crate treats the
-///   same as "not connected" — [`SensorError::Unavailable`].
-/// - Anywhere else, or when not currently connected to a network:
-///   [`SensorError::Unavailable`], same as [`NullSensor`].
+/// - **Windows**: `netsh wlan show interfaces`. Recent versions report
+///   a real `Rssi` dBm value, preferred when present; older ones only
+///   report a `Signal` percentage, converted via `percent_to_dbm` (see
+///   `parse_netsh_dbm`).
+/// - **Linux**: `iw dev <ifname> link` on the first interface `iw dev`
+///   lists — a real dBm value straight from the driver.
+/// - **macOS**: the deprecated but still-present `airport -I` tool at
+///   its full framework path, reading `agrCtlRSSI` — a real dBm value.
+///   Recent macOS gates this behind Location Services permission;
+///   without it, `airport` exits successfully but omits `agrCtlRSSI`,
+///   treated the same as "not connected".
+/// - Anywhere else, or when not connected: [`SensorError::Unavailable`],
+///   same as [`NullSensor`].
 pub struct WifiRssiSensor {
     coord: VoxelCoord,
 }
@@ -201,8 +190,7 @@ fn current_wifi_dbm() -> Result<f32, SensorError> {
 
 #[cfg(target_os = "macos")]
 fn current_wifi_dbm() -> Result<f32, SensorError> {
-    // Not on PATH by default since macOS Big Sur; the binary itself is
-    // still shipped at this fixed framework path.
+    // Not on PATH since macOS Big Sur, but still shipped at this path.
     const AIRPORT: &str =
         "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport";
     let output = std::process::Command::new(AIRPORT)
@@ -222,11 +210,9 @@ fn current_wifi_dbm() -> Result<f32, SensorError> {
 }
 
 /// Extracts a dBm reading from `netsh wlan show interfaces` output,
-/// preferring the real `Rssi : NN` line (a raw dBm value straight from
-/// the driver) when present. Not every Windows version's `netsh`
-/// reports it, so this falls back to converting the `Signal : NN%`
-/// line — which is always present while connected — via
-/// [`percent_to_dbm`].
+/// preferring the real `Rssi : NN` line when present. Not every
+/// Windows version's `netsh` reports it, so this falls back to the
+/// always-present `Signal : NN%` line via [`percent_to_dbm`].
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn parse_netsh_dbm(text: &str) -> Option<f32> {
     parse_netsh_field(text, "Rssi")
@@ -239,8 +225,7 @@ fn parse_netsh_dbm(text: &str) -> Option<f32> {
 }
 
 /// Finds a `key : value` line in `netsh wlan show interfaces` output
-/// (case-sensitive, matching netsh's own field names) and returns its
-/// trimmed value.
+/// (case-sensitive) and returns its trimmed value.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn parse_netsh_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     text.lines().find_map(|line| {
@@ -251,19 +236,16 @@ fn parse_netsh_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 
 /// Converts a Windows WLAN AutoConfig "Signal" percentage to an
 /// approximate dBm: `0% -> -100 dBm`, `100% -> -50 dBm`, linear in
-/// between — the mapping Windows' own signal-quality reporting is
-/// documented to use (`quality = 2 * (dBm + 100)`, inverted here). Only
-/// used as a fallback, on Windows versions whose `netsh` doesn't also
-/// report a real `Rssi` value (see [`parse_netsh_dbm`]) — a real,
-/// standard conversion, not one this crate invented, but still an
-/// approximation next to an actual driver-reported dBm value.
+/// between. This is Windows' own documented signal-quality mapping
+/// (`quality = 2 * (dBm + 100)`, inverted), used only as a fallback
+/// when `netsh` doesn't report a real `Rssi` (see [`parse_netsh_dbm`]).
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn percent_to_dbm(percent: u8) -> f32 {
     (f32::from(percent) / 2.0) - 100.0
 }
 
 /// The first wireless interface `iw dev` lists (the `Interface <name>`
-/// line), used as the default when the caller hasn't specified one.
+/// line).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn first_wifi_interface() -> Option<String> {
     let output = std::process::Command::new("iw").arg("dev").output().ok()?;
@@ -285,8 +267,7 @@ fn parse_iw_link_signal(text: &str) -> Option<f32> {
 }
 
 /// Parses the `agrCtlRSSI: NN` line from `airport -I` output. Absent
-/// when the caller lacks Location Services permission or isn't
-/// connected to a network.
+/// without Location Services permission or a network connection.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_airport_rssi(text: &str) -> Option<f32> {
     text.lines()
@@ -369,7 +350,7 @@ mod tests {
         assert_eq!(good.len(), 1);
 
         std::fs::write(&path, "x,y,z,strength_dbm\n1,2,3,not-a-number\n").unwrap();
-        sensor.last_modified = None; // force a re-parse, independent of mtime resolution
+        sensor.last_modified = None; // force re-parse, independent of mtime resolution
 
         let result = sensor.scan();
 
@@ -390,8 +371,7 @@ mod tests {
         assert!(matches!(result, Err(SensorError::ReadFailed(_))));
     }
 
-    // Captured verbatim from `netsh wlan show interfaces` on a real
-    // Windows 11 machine, trailing spaces included.
+    // Captured verbatim from a real Windows 11 machine, trailing spaces included.
     const SAMPLE_NETSH_OUTPUT_WITH_RSSI: &str = "There is 1 interface on the system: \r\n\
         \r\n\
         \tName                   : Wi-Fi\r\n\
@@ -401,7 +381,7 @@ mod tests {
         \tRssi                   : -61\r\n\
         \tProfile                : ExampleNet \r\n";
 
-    // An older netsh that only ever reports the Signal percentage, no Rssi.
+    // An older netsh reporting only Signal, no Rssi.
     const SAMPLE_NETSH_OUTPUT_NO_RSSI: &str = "There is 1 interface on the system:\r\n\
         \tName                   : Wi-Fi\r\n\
         \tState                  : connected\r\n\
@@ -451,9 +431,8 @@ mod tests {
         assert_eq!(parse_iw_link_signal("Not connected.\n"), None);
     }
 
-    // Representative of `airport -I` output's documented format (field
-    // names/layout are stable across macOS versions), not captured from
-    // a real machine.
+    // Representative of `airport -I`'s documented, version-stable format;
+    // not captured from a real machine.
     const SAMPLE_AIRPORT_OUTPUT: &str = "     agrCtlRSSI: -58\n\
         \x20    agrExtRSSI: 0\n\
         \x20   agrCtlNoise: -92\n\

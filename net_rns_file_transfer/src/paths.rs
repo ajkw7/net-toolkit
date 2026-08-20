@@ -5,13 +5,12 @@ use crate::error::Result;
 use std::path::{Path, PathBuf};
 
 /// Expands `paths` into a flat list of regular files: a file is kept
-/// as-is, a directory is walked recursively (symlinks are not
-/// followed, to avoid an accidental cycle turning this into an
-/// infinite walk). Order is deterministic (each directory's entries
-/// sorted by name) so repeated runs send files in the same sequence.
-/// Returns `Ok(vec![])`, not an error, if nothing in `paths` resolves
-/// to a regular file — callers that want that treated as a failure
-/// must check for it themselves.
+/// as-is, a directory is walked recursively (symlinks aren't followed,
+/// to avoid a cycle turning this into an infinite walk). Order is
+/// deterministic (entries sorted by name per directory) so repeated
+/// runs send files in the same sequence. Returns `Ok(vec![])`, not an
+/// error, if nothing resolves to a regular file — callers that want
+/// that treated as a failure must check for it themselves.
 pub fn expand_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for path in paths {
@@ -20,9 +19,8 @@ pub fn expand_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-// Iterative (not recursive) so a pathologically deep directory tree can't
-// blow the stack — depth here is bounded only by available heap, not by
-// the process's fixed-size call stack.
+// Iterative, not recursive, so a pathologically deep directory tree can't
+// blow the stack — depth is bounded only by heap, not the fixed call stack.
 fn expand_one_path(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     let mut stack: Vec<PathBuf> = vec![path.to_path_buf()];
 
@@ -34,15 +32,15 @@ fn expand_one_path(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
                 .filter_map(|entry| entry.ok())
                 .map(|entry| entry.path())
                 .collect();
-            // Sorted descending so popping the stack (LIFO) visits and
-            // emits entries in ascending order, same as before.
+            // Sorted descending so popping the stack (LIFO) emits entries in
+            // ascending order.
             entries.sort_by(|a, b| b.cmp(a));
             stack.extend(entries);
         } else if metadata.is_file() {
             out.push(current);
         }
-        // Symlinks and other special file types are silently skipped
-        // rather than erroring the whole batch over one odd entry.
+        // Symlinks and other special files are silently skipped rather than
+        // erroring the whole batch over one odd entry.
     }
 
     Ok(())

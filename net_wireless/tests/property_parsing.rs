@@ -6,7 +6,7 @@
 
 use net_wireless::hdlc::{stuff, unstuff};
 use net_wireless::lorawan::{Key128, parse_data_message, parse_join_accept, parse_join_request};
-use net_wireless::sixlowpan::{L2Addr, Reassembler, decompress, fragment};
+use net_wireless::sixlowpan::{AddressContexts, L2Addr, Reassembler, decompress, fragment};
 use proptest::prelude::*;
 
 fn l2_addr() -> impl Strategy<Value = L2Addr> {
@@ -23,7 +23,7 @@ proptest! {
         src in proptest::option::of(l2_addr()),
         dst in proptest::option::of(l2_addr()),
     ) {
-        let _ = decompress(&data, src.as_ref(), dst.as_ref());
+        let _ = decompress(&data, src.as_ref(), dst.as_ref(), &AddressContexts::new());
     }
 
     #[test]

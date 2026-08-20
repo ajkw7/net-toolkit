@@ -1,28 +1,27 @@
 //! Writes/reads pcapng (Next Generation) capture files — the format
 //! modern Wireshark/tshark prefer over classic pcap (see [`crate::pcap`]).
-//! Minimal but genuinely interoperable: a Section Header Block, one
-//! Interface Description Block, and Enhanced Packet Blocks — no Name
-//! Resolution, Interface Statistics, or other optional block types,
-//! since this tool has nothing meaningful to put in them. Field layout,
-//! magic numbers, and the options TLV format follow the pcapng
-//! specification (draft-ietf-opsawg-pcapng) directly, and were verified
-//! bidirectionally against a real third-party implementation (Scapy):
-//! [`PcapNgWriter`] output dissected correctly as `Ether/IP/UDP` by
-//! `scapy.rdpcap`, and [`PcapNgReader`] correctly parsed a file
+//! Minimal but interoperable: a Section Header Block, one Interface
+//! Description Block, and Enhanced Packet Blocks — no Name Resolution,
+//! Interface Statistics, or other optional block types this tool has
+//! nothing to put in. Field layout, magic numbers, and the options TLV
+//! format follow the pcapng spec (draft-ietf-opsawg-pcapng) directly,
+//! verified bidirectionally against a real third-party implementation
+//! (Scapy): [`PcapNgWriter`] output dissected correctly as `Ether/IP/UDP`
+//! by `scapy.rdpcap`, and [`PcapNgReader`] correctly parsed a file
 //! `scapy.utils.PcapNgWriter` wrote — not just this module's own
 //! round-trip tests, which can't catch a bug both sides of a pair share.
 //!
 //! Scope, matching [`crate::pcap::PcapReader`]'s own stance: only
-//! little-endian pcapng is read (the byte-order magic pcapng itself
-//! defines a *big*-endian variant for isn't handled), and only a single
-//! Section Header Block is tracked — a file with more than one (the
-//! spec's own mechanism for concatenating independent captures) has its
-//! interface IDs re-numbered from 0 in each new section, which this
-//! reader doesn't reset for, so a genuinely multi-section file could
-//! misattribute an Enhanced Packet Block to the wrong Interface
-//! Description Block. Single-section files — everything this crate's
-//! own [`PcapNgWriter`] produces, and the common case for `dumpcap`/
-//! `tcpdump -w` output — are unaffected.
+//! little-endian pcapng is read (the byte-order magic also defines a
+//! *big*-endian variant, unhandled here), and only a single Section
+//! Header Block is tracked — a file with more than one (the spec's own
+//! mechanism for concatenating independent captures) re-numbers
+//! interface IDs from 0 in each new section, which this reader doesn't
+//! reset for, so a genuinely multi-section file could misattribute an
+//! Enhanced Packet Block to the wrong Interface Description Block.
+//! Single-section files — everything this crate's own [`PcapNgWriter`]
+//! produces, and the common case for `dumpcap`/`tcpdump -w` output —
+//! are unaffected.
 
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -39,8 +38,8 @@ const IDB_TYPE: u32 = 0x0000_0001;
 const EPB_TYPE: u32 = 0x0000_0006;
 
 /// `opt_endofopt` (type 0, length 0): the empty options list every block
-/// this crate writes ends with, per the spec's own requirement that a
-/// writer always terminate an option list this way.
+/// ends with, per the spec's requirement that writers always terminate
+/// an option list this way.
 const OPT_ENDOFOPT: [u8; 4] = [0, 0, 0, 0];
 
 /// Writer for a pcapng-format capture file: a Section Header Block and
@@ -149,13 +148,12 @@ fn write_block<W: Write>(writer: &mut W, block_type: u32, body: &[u8]) -> Result
     Ok(())
 }
 
-/// Bounds a single block's declared total length before allocating a
-/// buffer for its body, so a corrupt/malicious file claiming a
-/// multi-gigabyte block can't force an unbounded allocation before any
-/// of its content is even validated. Generous enough for a full-snaplen
-/// Enhanced Packet Block plus its fixed fields and options, with
-/// headroom to spare — legitimate Section/Interface Description Blocks
-/// are a few dozen bytes.
+/// Bounds a single block's declared length before allocating a buffer
+/// for its body, so a corrupt/malicious file claiming a multi-gigabyte
+/// block can't force an unbounded allocation before any content is
+/// validated. Generous enough for a full-snaplen Enhanced Packet Block
+/// with headroom to spare — legitimate Section/Interface Description
+/// Blocks are a few dozen bytes.
 const MAX_BLOCK_LEN: u32 = SNAPLEN + 4096;
 
 struct RawBlock {

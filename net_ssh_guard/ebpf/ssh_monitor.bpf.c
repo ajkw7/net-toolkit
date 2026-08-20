@@ -11,11 +11,8 @@
 #endif
 
 /*
- * Per-source connection-attempt counters.
- *
- * LRU keeps frequently-seen addresses resident while preventing an
- * attacker from exhausting kernel memory simply by rotating through
- * many unique source IPs.
+ * Per-source connection-attempt counters. LRU bounds kernel memory even
+ * if an attacker rotates through many source IPs.
  */
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
@@ -25,10 +22,8 @@ struct {
 } ip_map SEC(".maps");
 
 /*
- * Explicitly banned addresses.
- *
- * Checked before touching any other map so already-banned traffic is
- * discarded with the least amount of work.
+ * Explicitly banned addresses; checked first so already-banned traffic
+ * is dropped with the least work.
  */
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
@@ -37,15 +32,7 @@ struct {
     __type(value, __u8);
 } banned_map SEC(".maps");
 
-/*
- * Runtime configuration.
- *
- * Key:
- *   u32 index (always 0)
- *
- * Value:
- *   struct guard_config
- */
+/* Runtime configuration; single entry at key 0. */
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, 1);
@@ -53,9 +40,7 @@ struct {
     __type(value, struct guard_config);
 } config_map SEC(".maps");
 
-/*
- * Convert an IPv4 address into the shared IPv4-mapped-IPv6 key format.
- */
+/* Builds the shared IPv4-mapped-IPv6 key (see ssh_guard_shared.h). */
 static __always_inline struct ip_key make_key(__u32 saddr_be)
 {
     struct ip_key key = {};
@@ -68,9 +53,6 @@ static __always_inline struct ip_key make_key(__u32 saddr_be)
     return key;
 }
 
-/*
- * Returns non-zero if the destination TCP port should be monitored.
- */
 static __always_inline int monitored_port(
     const struct guard_config *cfg,
     __be16 dest_port)
@@ -91,9 +73,8 @@ static __always_inline int monitored_port(
     return 0;
 }
 
-/*
- * Safely advance past the Ethernet header.
- */
+/* Bounds-checks each header before dereferencing, as the BPF verifier
+ * requires. */
 static __always_inline struct iphdr *
 parse_ipv4(void *data, void *data_end)
 {
@@ -116,9 +97,7 @@ parse_ipv4(void *data, void *data_end)
     return ip;
 }
 
-/*
- * Safely locate the TCP header.
- */
+/* Bounds-checks before dereferencing, as the BPF verifier requires. */
 static __always_inline struct tcphdr *
 parse_tcp(struct iphdr *ip, void *data_end)
 {
@@ -147,13 +126,8 @@ int xdp_ssh_filter(struct xdp_md *ctx)
     if (!tcp)
         return XDP_PASS;
 
-    /*
-     * Only count initial connection attempts.
-     *
-     * Ignore:
-     *   - ACKs from established connections
-     *   - SYN+ACK replies from the server
-     */
+    /* Count only initial SYNs — skip ACKs from established connections
+     * and SYN+ACK server replies. */
     if (!tcp->syn || tcp->ack)
         return XDP_PASS;
 
@@ -166,10 +140,6 @@ int xdp_ssh_filter(struct xdp_md *ctx)
 
     struct ip_key key = make_key(ip->saddr);
 
-    /*
-     * Fast path:
-     * already banned.
-     */
     if (bpf_map_lookup_elem(&banned_map, &key))
         return XDP_DROP;
 
@@ -192,12 +162,9 @@ int xdp_ssh_filter(struct xdp_md *ctx)
     }
 
     /*
-     * Counting only: whether a count crosses a ban threshold is a
-     * userspace policy decision (net_ssh_guard/src/guard.rs polls
-     * ip_map and drives bans through the same ban/expiry path used
-     * for log-based detections). Keeping that decision out of the
-     * kernel program means there is exactly one place — safe Rust —
-     * that decides to ban and later unban an address.
+     * Counting only — ban/unban decisions stay in userspace (guard.rs
+     * polls ip_map via the same path used for log-based bans), so
+     * there's exactly one place that decides to ban an address.
      */
     bpf_map_update_elem(
         &ip_map,

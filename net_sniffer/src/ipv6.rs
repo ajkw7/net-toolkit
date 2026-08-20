@@ -29,11 +29,10 @@ pub fn handle_ipv6(
         return;
     }
 
-    // See the analogous comment in ipv4.rs: clamp to the header's
-    // declared payload length so Ethernet minimum-frame padding
-    // doesn't leak through as payload, falling back to whatever was
-    // actually captured if the declared length exceeds it (truncated
-    // capture).
+    // See the analogous comment in ipv4.rs: clamp to the declared
+    // payload length so Ethernet minimum-frame padding doesn't leak
+    // through, falling back to what was actually captured if the
+    // declared length exceeds it (truncated capture).
     let available = packet.len() - header_len;
     let declared = header.payload_length() as usize;
     let clamped = declared.min(available);
@@ -60,7 +59,7 @@ pub fn handle_ipv6(
     // `Ipv6ExtensionsSlice`) specifically so `exts.fragment` exposes the
     // real fragment offset below — `Ipv6ExtensionsSlice` only keeps a
     // rolled-up "some fragment header fragments this payload" bool that's
-    // true for the first fragment too, which does carry a real header.
+    // also true for the first fragment, which does carry a real header.
     let (exts, next_header, payload) =
         match Ipv6Extensions::from_slice(header.next_header(), payload) {
             Ok((exts, next_header, rest)) => (exts, next_header, rest),
@@ -68,8 +67,8 @@ pub fn handle_ipv6(
         };
 
     // Only a non-first fragment (offset != 0) lacks a transport header —
-    // the first fragment (offset == 0, even with more_fragments set)
-    // always carries the complete one, per RFC 8200. Mirrors ipv4.rs's
+    // the first (offset == 0, even with more_fragments set) always
+    // carries the complete one, per RFC 8200. Mirrors ipv4.rs's
     // `fragments_offset().value() != 0` check.
     let fragment_offset = exts.fragment.map_or(0, |f| f.fragment_offset.value());
     if fragment_offset != 0 {
