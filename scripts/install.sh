@@ -9,6 +9,15 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."   # -> net/
 PREFIX="${NET_TOOLS_PREFIX:-$HOME/.local/share/net-tools}"
 BIN_DIR="${HOME}/.local/bin"
 
+if ! command -v cargo &>/dev/null; then
+    echo "error: cargo not found on PATH — install Rust via https://rustup.rs" >&2
+    exit 1
+fi
+if ! command -v python3 &>/dev/null; then
+    echo "error: python3 not found on PATH — needed for the rns_bridge sidecar" >&2
+    exit 1
+fi
+
 echo "==> building release binaries"
 cargo build --workspace --release
 

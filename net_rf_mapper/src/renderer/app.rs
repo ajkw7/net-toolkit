@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalPosition,
-    event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+    event::{
+        DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent,
+    },
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{KeyCode, PhysicalKey},
     window::{CursorGrabMode, Window, WindowId},
@@ -301,6 +303,114 @@ impl App {
         live.last_poll = finished;
         event_loop.set_control_flow(ControlFlow::WaitUntil(finished + live.poll_interval));
     }
+
+    fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta) {
+        let scroll_lines = match delta {
+            MouseScrollDelta::LineDelta(_, y) => y,
+            MouseScrollDelta::PixelDelta(pos) => (pos.y / 100.0) as f32,
+        };
+
+        match self.camera_mode {
+            CameraMode::Orbit => {
+                let factor = (1.0 - scroll_lines * ZOOM_SENSITIVITY).max(0.1);
+                let Some(running) = &mut self.running else {
+                    return;
+                };
+                running.state.zoom_camera(factor);
+                running.window.request_redraw();
+            }
+            CameraMode::FreeFly => {
+                self.fly_speed = (self.fly_speed * FLY_SPEED_SCROLL_FACTOR.powf(scroll_lines))
+                    .clamp(MIN_FLY_SPEED, MAX_FLY_SPEED);
+            }
+        }
+    }
+
+    fn handle_keyboard_input(&mut self, event: KeyEvent) {
+        if event.state == ElementState::Pressed
+            && !event.repeat
+            && event.physical_key == PhysicalKey::Code(KeyCode::KeyF)
+        {
+            // Clone releases the borrow of self.running before a
+            // call needing &mut self as a whole.
+            let Some(window) = self.running.as_ref().map(|r| r.window.clone()) else {
+                return;
+            };
+            self.toggle_camera_mode(&window);
+            return;
+        }
+
+        if event.state == ElementState::Pressed
+            && !event.repeat
+            && event.physical_key == PhysicalKey::Code(KeyCode::KeyR)
+        {
+            // Free-fly has no bounds; reframes on the data
+            // (same as initial load) without changing mode.
+            let Some(running) = &mut self.running else {
+                return;
+            };
+            running.state.reset_camera(&self.map);
+            running.window.request_redraw();
+            return;
+        }
+
+        if let PhysicalKey::Code(code) = event.physical_key {
+            match event.state {
+                ElementState::Pressed => {
+                    self.pressed_keys.insert(code);
+                }
+                ElementState::Released => {
+                    self.pressed_keys.remove(&code);
+                }
+            }
+
+            // Kicks off the per-frame redraw loop; RedrawRequested
+            // re-requests while a key stays held.
+            if self.camera_mode == CameraMode::FreeFly
+                && let Some(running) = &mut self.running
+            {
+                running.window.request_redraw();
+            }
+        }
+    }
+
+    fn handle_redraw(&mut self) {
+        let now = Instant::now();
+        // Redraws are event-driven, not fixed-rate: after any idle
+        // stretch this would otherwise be one huge dt, teleporting
+        // the free-fly camera on the first frame back.
+        let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
+        self.last_frame = now;
+
+        // Every other change requests its own redraw when it
+        // happens; only continuous movement re-requests here.
+        let mut moving = false;
+
+        let Some(running) = &mut self.running else {
+            return;
+        };
+
+        if self.camera_mode == CameraMode::FreeFly {
+            let (forward, right, up) = fly_input_axes(&self.pressed_keys);
+            if forward != 0.0 || right != 0.0 || up != 0.0 {
+                let distance = self.fly_speed * dt;
+                running
+                    .state
+                    .fly_camera(forward * distance, right * distance, up * distance);
+                moving = true;
+            }
+        }
+
+        running.state.update();
+
+        if let Err(err) = running.state.render() {
+            log::error!("render failed: {err:?}");
+        }
+
+        if moving {
+            running.window.request_redraw();
+        }
+    }
 }
 
 impl ApplicationHandler for App {
@@ -336,7 +446,6 @@ impl ApplicationHandler for App {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let Some(running) = &mut self.running else {
             return;
@@ -405,100 +514,15 @@ impl ApplicationHandler for App {
             }
 
             WindowEvent::MouseWheel { delta, .. } => {
-                let scroll_lines = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(pos) => (pos.y / 100.0) as f32,
-                };
-
-                match self.camera_mode {
-                    CameraMode::Orbit => {
-                        let factor = (1.0 - scroll_lines * ZOOM_SENSITIVITY).max(0.1);
-                        running.state.zoom_camera(factor);
-                        running.window.request_redraw();
-                    }
-                    CameraMode::FreeFly => {
-                        self.fly_speed = (self.fly_speed
-                            * FLY_SPEED_SCROLL_FACTOR.powf(scroll_lines))
-                        .clamp(MIN_FLY_SPEED, MAX_FLY_SPEED);
-                    }
-                }
+                self.handle_mouse_wheel(delta);
             }
 
             WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Pressed
-                    && !event.repeat
-                    && event.physical_key == PhysicalKey::Code(KeyCode::KeyF)
-                {
-                    // Clone releases the borrow of self.running before a
-                    // call needing &mut self as a whole.
-                    let window = running.window.clone();
-                    self.toggle_camera_mode(&window);
-                    return;
-                }
-
-                if event.state == ElementState::Pressed
-                    && !event.repeat
-                    && event.physical_key == PhysicalKey::Code(KeyCode::KeyR)
-                {
-                    // Free-fly has no bounds; reframes on the data
-                    // (same as initial load) without changing mode.
-                    running.state.reset_camera(&self.map);
-                    running.window.request_redraw();
-                    return;
-                }
-
-                if let PhysicalKey::Code(code) = event.physical_key {
-                    match event.state {
-                        ElementState::Pressed => {
-                            self.pressed_keys.insert(code);
-                        }
-                        ElementState::Released => {
-                            self.pressed_keys.remove(&code);
-                        }
-                    }
-
-                    // Kicks off the per-frame redraw loop; RedrawRequested
-                    // re-requests while a key stays held.
-                    if self.camera_mode == CameraMode::FreeFly {
-                        running.window.request_redraw();
-                    }
-                }
+                self.handle_keyboard_input(event);
             }
 
             WindowEvent::RedrawRequested => {
-                let now = Instant::now();
-                // Redraws are event-driven, not fixed-rate: after any idle
-                // stretch this would otherwise be one huge dt, teleporting
-                // the free-fly camera on the first frame back.
-                let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
-                self.last_frame = now;
-
-                // Every other change requests its own redraw when it
-                // happens; only continuous movement re-requests here.
-                let mut moving = false;
-
-                if self.camera_mode == CameraMode::FreeFly {
-                    let (forward, right, up) = fly_input_axes(&self.pressed_keys);
-                    if forward != 0.0 || right != 0.0 || up != 0.0 {
-                        let distance = self.fly_speed * dt;
-                        running.state.fly_camera(
-                            forward * distance,
-                            right * distance,
-                            up * distance,
-                        );
-                        moving = true;
-                    }
-                }
-
-                running.state.update();
-
-                if let Err(err) = running.state.render() {
-                    log::error!("render failed: {err:?}");
-                }
-
-                if moving {
-                    running.window.request_redraw();
-                }
+                self.handle_redraw();
             }
 
             _ => {}

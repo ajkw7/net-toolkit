@@ -1,15 +1,16 @@
 //! RFC 6282 IPv6 header compression (IPHC) and RFC 4944 fragmentation, over
 //! an [`Ieee802154Radio`](crate::ieee802154::Ieee802154Radio).
 //!
-//! Scope: address compression covers both the stateless (link-local,
-//! derived from the L2 address) and stateful (RFC 6282 §3.1.2,
-//! [`AddressContext`]) forms, the latter limited to the common /64
-//! prefix split; next-header compression (LOWPAN_NHC, RFC 6282 §4.3)
-//! covers UDP (§4.3.3) only, not the IPv6 extension headers §4.2 also
-//! defines LOWPAN_NHC forms for (Hop-by-Hop Options, Routing, Fragment,
-//! Destination Options, Mobility) — rare in a constrained 802.15.4 mesh,
-//! where UDP (often carrying CoAP) is the traffic that actually
-//! benefits. Full 128-bit inline address and plain inline next-header
+//! Address compression covers stateless (link-local, derived from the L2
+//! address), stateful (RFC 6282 §3.1.2, [`AddressContext`], any prefix
+//! length 0-128 bits per the RFC's own bit-merge rule, not just /64), and
+//! multicast (RFC 6282 §3.2.3/§3.2.4, both stateless and context-based
+//! unicast-prefix-based forms) addresses. Next-header compression
+//! (LOWPAN_NHC) covers UDP (§4.3.3) and IPv6 Extension Headers (§4.2:
+//! Hop-by-Hop Options, Routing, Fragment, Destination Options, Mobility —
+//! not EID=7's nested IPv6 header, which chains to another LOWPAN_IPHC
+//! header rather than LOWPAN_NHC and is a different, out-of-scope
+//! mechanism). Full 128-bit inline address and plain inline next-header
 //! are always available as a fallback, so [`compress`] never fails to
 //! represent a valid header.
 
@@ -80,34 +81,69 @@ fn iid_from_short_form(short: [u8; 2]) -> [u8; 8] {
 }
 
 /// An RFC 6282 §3.1.2 stateful-compression context: an IPv6 prefix
-/// shared out-of-band (e.g. via RFC 6775 6LoWPAN-ND) that lets an
-/// address's network portion be elided by reference instead of carried
-/// inline or derived from the link-local prefix. This crate only
-/// supports the common case of an exactly 64-bit (/64) prefix — the
-/// same network/interface-identifier split link-local compression
-/// already assumes, and what RFC 6775 6LoWPAN-ND contexts use in
-/// practice.
+/// shared out-of-band (e.g. via RFC 6775 6LoWPAN-ND) that lets part of
+/// an address be elided by reference instead of carried inline or
+/// derived from the link-local prefix. `len` (0-128 bits) is not fixed
+/// at 64: per §3.1.1's own reconstruction rule ("bits covered by context
+/// information are always used... any [IID bits] not covered ... are
+/// taken directly from the corresponding bits carried in-line ... any
+/// remaining bits are zero"), a shorter context leaves the rest of the
+/// network portion zero, and a longer one (past bit 64) also overrides
+/// part of the interface identifier that would otherwise come from the
+/// inline/derived bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AddressContext {
-    /// The context's network prefix; only the first 8 bytes (a /64) matter.
-    pub prefix: [u8; 8],
+    /// The context's prefix; only the top `len` bits matter.
+    pub prefix: [u8; 16],
+    /// How many bits of `prefix` apply (0-128; clamped if larger).
+    pub len: u8,
 }
 
 impl AddressContext {
     fn matches(&self, addr: &Ipv6Addr) -> bool {
-        addr.octets().get(..8) == Some(&self.prefix[..])
+        bits_equal(&addr.octets(), &self.prefix, self.len)
     }
+}
 
-    fn address_with_iid(&self, iid: [u8; 8]) -> Ipv6Addr {
-        let mut octets = [0u8; 16];
-        if let Some(dst) = octets.get_mut(..8) {
-            dst.copy_from_slice(&self.prefix);
+/// A byte mask covering the top `n` (0-8) bits.
+fn mask_for_bits(n: usize) -> u8 {
+    if n >= 8 { 0xFF } else { !(0xFFu8 >> n) }
+}
+
+fn bits_equal(a: &[u8; 16], b: &[u8; 16], len: u8) -> bool {
+    let len = usize::from(len).min(128);
+    for (i, (&av, &bv)) in a.iter().zip(b.iter()).enumerate() {
+        let bit_start = i * 8;
+        if bit_start >= len {
+            break;
         }
-        if let Some(dst) = octets.get_mut(8..16) {
-            dst.copy_from_slice(&iid);
+        let mask = mask_for_bits((len - bit_start).min(8));
+        if av & mask != bv & mask {
+            return false;
         }
-        Ipv6Addr::from(octets)
     }
+    true
+}
+
+/// RFC 6282 §3.1.1's stateful-address reconstruction: `prefix`'s top
+/// `len` bits (0-128, clamped) win; everywhere else, `iid`'s bits apply
+/// within the low 64 bits of the address and zero elsewhere.
+fn merged_address(prefix: &[u8; 16], len: u8, iid: [u8; 8]) -> Ipv6Addr {
+    let len = usize::from(len).min(128);
+    let mut out = [0u8; 16];
+    for (i, (slot, &pbyte)) in out.iter_mut().zip(prefix.iter()).enumerate() {
+        let bit_start = i * 8;
+        let other = iid.get(i.wrapping_sub(8)).copied().unwrap_or(0);
+        *slot = if bit_start >= len {
+            other
+        } else if bit_start + 8 <= len {
+            pbyte
+        } else {
+            let mask = mask_for_bits(len - bit_start);
+            (pbyte & mask) | (other & !mask)
+        };
+    }
+    Ipv6Addr::from(out)
 }
 
 /// Up to 16 [`AddressContext`]s (RFC 6282 §3.1.2's 4-bit Context
@@ -142,13 +178,29 @@ impl AddressContexts {
         self.0.get(usize::from(cid)).copied().flatten()
     }
 
-    /// The first `(cid, context)` whose prefix matches `addr`'s upper 64
-    /// bits, if any — lets [`compress`] pick a context automatically
-    /// instead of the caller naming one explicitly per address.
+    /// The longest-matching `(cid, context)` for `addr`, if any — lets
+    /// [`compress`] pick a context automatically instead of the caller
+    /// naming one explicitly per address.
     fn find(&self, addr: &Ipv6Addr) -> Option<(u8, AddressContext)> {
+        self.0
+            .iter()
+            .enumerate()
+            .filter_map(|(cid, slot)| {
+                let ctx = (*slot)?;
+                ctx.matches(addr).then_some((cid as u8, ctx))
+            })
+            .max_by_key(|(_, ctx)| ctx.len)
+    }
+
+    /// The context whose (length, network-prefix) pair matches `addr`'s
+    /// RFC 3306/3956 Unicast-Prefix-based Multicast fields (byte 3 =
+    /// prefix length, bytes 4..12 = network prefix) — RFC 6282 §3.2.4's
+    /// stateful multicast form.
+    fn find_multicast_prefix(&self, addr: &Ipv6Addr) -> Option<(u8, AddressContext)> {
+        let o = addr.octets();
         self.0.iter().enumerate().find_map(|(cid, slot)| {
             let ctx = (*slot)?;
-            ctx.matches(addr).then_some((cid as u8, ctx))
+            (o[3] == ctx.len && o[4..12] == ctx.prefix[0..8]).then_some((cid as u8, ctx))
         })
     }
 }
@@ -171,9 +223,8 @@ pub struct Ipv6Header {
 }
 
 /// Chooses SAM/DAM (stateless, `SAC`/`DAC` = 0 case only) for `addr`:
-/// `(mode, elided)`. Unchanged from before context support existed —
-/// [`encode_unicast`] tries [`AddressContexts::find`] first and only
-/// falls back to this.
+/// `(mode, elided)`. [`encode_unicast`] tries [`AddressContexts::find`]
+/// first and only falls back to this.
 fn addr_mode(addr: &Ipv6Addr, l2: Option<&L2Addr>) -> (u8, bool) {
     if let Some(l2) = l2
         && *addr == link_local_from_l2(l2)
@@ -339,14 +390,67 @@ fn nhc_udp(payload: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     Some((nhc, udp_payload))
 }
 
-/// The Next Header field's decoded form — either a plain inline value,
-/// or (RFC 6282 §4.3.3) LOWPAN_NHC UDP, whose ports (and checksum, when
-/// not elided) sit in the wire position right after `HLIM`, before the
-/// addresses — see [`nhc_udp`]. Resolving the rest (the trailing UDP
-/// payload, and — only if elided — recomputing the checksum, which
-/// needs the now-fully-resolved addresses) happens after the addresses
-/// are parsed; see [`NextHeaderField::finish`].
-enum NextHeaderField {
+/// RFC 6282 §4.2's 3-bit EID <-> the IANA Protocol Number
+/// (iana.org/assignments/protocol-numbers) it stands for. `7` (nested
+/// IPv6 header) and `5`/`6` (reserved) have no protocol mapping — that
+/// EID chains to another LOWPAN_IPHC header rather than LOWPAN_NHC and
+/// is a different, out-of-scope mechanism (see the module doc).
+const EID_HOP_BY_HOP: u8 = 0;
+const EID_ROUTING: u8 = 1;
+const EID_FRAGMENT: u8 = 2;
+const EID_DESTINATION_OPTIONS: u8 = 3;
+const EID_MOBILITY: u8 = 4;
+const PROTO_HOP_BY_HOP: u8 = 0;
+const PROTO_ROUTING: u8 = 43;
+const PROTO_FRAGMENT: u8 = 44;
+const PROTO_DESTINATION_OPTIONS: u8 = 60;
+const PROTO_MOBILITY: u8 = 135;
+
+fn eid_to_protocol(eid: u8) -> Option<u8> {
+    match eid {
+        EID_HOP_BY_HOP => Some(PROTO_HOP_BY_HOP),
+        EID_ROUTING => Some(PROTO_ROUTING),
+        EID_FRAGMENT => Some(PROTO_FRAGMENT),
+        EID_DESTINATION_OPTIONS => Some(PROTO_DESTINATION_OPTIONS),
+        EID_MOBILITY => Some(PROTO_MOBILITY),
+        _ => None,
+    }
+}
+
+fn protocol_to_eid(protocol: u8) -> Option<u8> {
+    match protocol {
+        PROTO_HOP_BY_HOP => Some(EID_HOP_BY_HOP),
+        PROTO_ROUTING => Some(EID_ROUTING),
+        PROTO_FRAGMENT => Some(EID_FRAGMENT),
+        PROTO_DESTINATION_OPTIONS => Some(EID_DESTINATION_OPTIONS),
+        PROTO_MOBILITY => Some(EID_MOBILITY),
+        _ => None,
+    }
+}
+
+/// A real IPv6 extension header chain is always short; this bounds
+/// [`NextHeaderField::read`]'s parse loop against a malformed/adversarial
+/// chain that never terminates in a `Udp` or inline tail.
+const MAX_NHC_EXT_HEADERS: usize = 8;
+
+/// RFC 2460's own Hdr Ext Len field is 8 bits, so a real (reconstructed)
+/// extension header can never exceed `(255 + 1) * 8` octets.
+const MAX_EXT_HEADER_OCTETS: usize = 2048;
+
+/// One parsed LOWPAN_NHC IPv6 Extension Header layer (RFC 6282 §4.2):
+/// which header it is, and its content (everything but the Next Header
+/// and Hdr Ext Len fields, which [`NextHeaderField::finish`] reconstructs
+/// once the whole chain — and so every layer's resolved Next Header
+/// value — is known).
+struct ExtHeaderLayer {
+    protocol: u8,
+    options: Vec<u8>,
+}
+
+/// What follows the last extension header layer (or the IPv6 header
+/// itself, if there are none): a plain protocol number with uncompressed
+/// data after it, or LOWPAN_NHC UDP (RFC 6282 §4.3).
+enum NextHeaderTail {
     Inline(u8),
     Udp {
         src_port: u16,
@@ -355,67 +459,122 @@ enum NextHeaderField {
     },
 }
 
+/// The Next Header field's decoded form: zero or more chained
+/// [`ExtHeaderLayer`]s (outermost first) followed by a [`NextHeaderTail`].
+/// Resolving each layer's own Next Header byte and (for a `Udp` tail,
+/// only if elided) its checksum happens after the addresses are parsed,
+/// since the checksum needs them; see [`NextHeaderField::finish`].
+struct NextHeaderField {
+    ext_layers: Vec<ExtHeaderLayer>,
+    tail: NextHeaderTail,
+}
+
 impl NextHeaderField {
     /// Reads the Next Header field from its wire position (right after
-    /// `HLIM`, before the addresses): either the plain inline byte
-    /// (`nh == 0`), or a LOWPAN_NHC dispatch byte and whatever it says
-    /// follows (`nh == 1`) — UDP's ports/checksum for this crate's one
-    /// supported NHC form, rejecting the IPv6-extension-header forms
-    /// RFC 6282 §4.2 also defines (see the module doc for why).
+    /// `HLIM`, before the addresses): the plain inline byte (`nh == 0`),
+    /// or a chain of LOWPAN_NHC dispatch bytes (`nh == 1`) — IPv6
+    /// Extension Header forms (§4.2) chaining into either another one,
+    /// UDP (§4.3.3), or a plain inline byte of their own.
     fn read(nh: u8, data: &[u8], idx: &mut usize) -> Result<Self, CodecError> {
         if nh == 0 {
             let &v = data.get(*idx).ok_or(CodecError::Truncated)?;
             *idx += 1;
-            return Ok(Self::Inline(v));
+            return Ok(Self {
+                ext_layers: Vec::new(),
+                tail: NextHeaderTail::Inline(v),
+            });
         }
-        let &dispatch = data.get(*idx).ok_or(CodecError::Truncated)?;
-        *idx += 1;
-        if dispatch & 0xF8 == 0xE0 {
-            return Err(CodecError::InvalidHeader(
-                "IPv6 extension header NHC compression not supported".into(),
-            ));
+        let mut ext_layers = Vec::new();
+        for _ in 0..MAX_NHC_EXT_HEADERS {
+            let &dispatch = data.get(*idx).ok_or(CodecError::Truncated)?;
+            *idx += 1;
+            if dispatch & 0xF8 == 0xF0 {
+                let checksum_elided = (dispatch >> 2) & 1 == 1;
+                let p = dispatch & 0b11;
+                let (src_port, dst_port) = decompress_ports(p, data, idx)?;
+                let checksum = if checksum_elided {
+                    None
+                } else {
+                    Some(read_u16(data, idx)?)
+                };
+                return Ok(Self {
+                    ext_layers,
+                    tail: NextHeaderTail::Udp {
+                        src_port,
+                        dst_port,
+                        checksum,
+                    },
+                });
+            }
+            if dispatch & 0xF0 != 0xE0 {
+                return Err(CodecError::InvalidHeader(
+                    "unrecognized LOWPAN_NHC dispatch".into(),
+                ));
+            }
+            let eid = (dispatch >> 1) & 0b111;
+            let Some(protocol) = eid_to_protocol(eid) else {
+                return Err(CodecError::InvalidHeader(format!(
+                    "unsupported IPv6 extension header NHC EID {eid}"
+                )));
+            };
+            let &length = data.get(*idx).ok_or(CodecError::Truncated)?;
+            *idx += 1;
+            let length = usize::from(length);
+
+            if dispatch & 1 == 0 {
+                let &declared_next = data.get(*idx).ok_or(CodecError::Truncated)?;
+                let options_len = length.checked_sub(1).ok_or_else(|| {
+                    CodecError::InvalidHeader(
+                        "IPv6 extension header NHC length too short for its own Next Header byte"
+                            .into(),
+                    )
+                })?;
+                let options = data
+                    .get(*idx + 1..*idx + 1 + options_len)
+                    .ok_or(CodecError::Truncated)?
+                    .to_vec();
+                *idx += length;
+                ext_layers.push(ExtHeaderLayer { protocol, options });
+                return Ok(Self {
+                    ext_layers,
+                    tail: NextHeaderTail::Inline(declared_next),
+                });
+            }
+
+            let options = data
+                .get(*idx..*idx + length)
+                .ok_or(CodecError::Truncated)?
+                .to_vec();
+            *idx += length;
+            ext_layers.push(ExtHeaderLayer { protocol, options });
         }
-        if dispatch & 0xF8 != 0xF0 {
-            return Err(CodecError::InvalidHeader(
-                "unrecognized LOWPAN_NHC dispatch".into(),
-            ));
-        }
-        let checksum_elided = (dispatch >> 2) & 1 == 1;
-        let p = dispatch & 0b11;
-        let (src_port, dst_port) = decompress_ports(p, data, idx)?;
-        let checksum = if checksum_elided {
-            None
-        } else {
-            Some(read_u16(data, idx)?)
-        };
-        Ok(Self::Udp {
-            src_port,
-            dst_port,
-            checksum,
-        })
+        Err(CodecError::InvalidHeader(
+            "too many chained IPv6 extension header NHC layers".into(),
+        ))
     }
 
-    /// Once the addresses are known (`header`, with `next_header`
-    /// unused so far — safe to fill in provisionally), resolves the
-    /// real `next_header` value and the trailing payload: for
-    /// `Inline`, `data[idx..]` unchanged; for `Udp`, a reconstructed
-    /// plain 8-byte UDP header (recomputing the checksum via
-    /// [`udp_checksum`] if it was elided) followed by the UDP payload
-    /// data, so nothing downstream needs to know NHC was involved.
+    /// Once the addresses are known, resolves the real outermost
+    /// `next_header` value and the trailing payload: every ext-header
+    /// layer's own RFC 2460 shape (Next Header + Hdr Ext Len + options,
+    /// padded to a multiple of 8 octets per §4.2's padding-restoration
+    /// requirement) reconstructed and prepended, innermost first, ending
+    /// in the tail's own bytes (a reconstructed plain UDP header,
+    /// recomputing the checksum via [`udp_checksum`] if elided, or the
+    /// unchanged rest of `data` for an inline tail).
     fn finish<'a>(
         self,
         data: &'a [u8],
         idx: usize,
         header: &Ipv6Header,
     ) -> Result<(u8, std::borrow::Cow<'a, [u8]>), CodecError> {
-        match self {
-            Self::Inline(v) => {
+        let (tail_protocol, tail_bytes) = match self.tail {
+            NextHeaderTail::Inline(v) => {
                 let rest = data
                     .get(idx..)
                     .expect("idx <= data.len(), checked by the caller");
-                Ok((v, std::borrow::Cow::Borrowed(rest)))
+                (v, rest.to_vec())
             }
-            Self::Udp {
+            NextHeaderTail::Udp {
                 src_port,
                 dst_port,
                 checksum,
@@ -431,17 +590,119 @@ impl NextHeaderField {
                 body.extend_from_slice(&((8 + udp_payload.len()) as u16).to_be_bytes());
                 body.extend_from_slice(&checksum.to_be_bytes());
                 body.extend_from_slice(udp_payload);
-                Ok((17, std::borrow::Cow::Owned(body)))
+                (17, body)
             }
+        };
+
+        if self.ext_layers.is_empty() {
+            return Ok((tail_protocol, std::borrow::Cow::Owned(tail_bytes)));
+        }
+        let mut next_protocol = tail_protocol;
+        let mut reconstructed = tail_bytes;
+        for layer in self.ext_layers.into_iter().rev() {
+            let mut header_bytes = reconstruct_ext_header(next_protocol, &layer.options)?;
+            header_bytes.extend_from_slice(&reconstructed);
+            reconstructed = header_bytes;
+            next_protocol = layer.protocol;
+        }
+        Ok((next_protocol, std::borrow::Cow::Owned(reconstructed)))
+    }
+}
+
+fn push_ipv6_padding(out: &mut Vec<u8>, pad: usize) {
+    match pad {
+        0 => {}
+        1 => out.push(0x00),
+        n => {
+            out.push(0x01);
+            out.push((n - 2) as u8);
+            out.resize(out.len() + (n - 2), 0x00);
         }
     }
+}
+
+/// Rebuilds one RFC 2460 IPv6 Extension Header (Next Header, Hdr Ext Len,
+/// options) from a LOWPAN_NHC layer's `options`, restoring trailing
+/// Pad1/PadN if the compressor elided it (RFC 6282 §4.2: "A decompressor
+/// MUST ensure that the containing header is padded out to a multiple of
+/// 8 octets").
+fn reconstruct_ext_header(next_header: u8, options: &[u8]) -> Result<Vec<u8>, CodecError> {
+    let unpadded_len = 2 + options.len();
+    let padded_len = unpadded_len.div_ceil(8) * 8;
+    if padded_len > MAX_EXT_HEADER_OCTETS {
+        return Err(CodecError::InvalidHeader(format!(
+            "reconstructed IPv6 extension header ({padded_len} octets) exceeds the RFC 2460 Hdr Ext Len limit"
+        )));
+    }
+    let mut out = Vec::with_capacity(padded_len);
+    out.push(next_header);
+    out.push(((padded_len / 8) - 1) as u8);
+    out.extend_from_slice(options);
+    push_ipv6_padding(&mut out, padded_len - unpadded_len);
+    debug_assert_eq!(out.len(), padded_len);
+    Ok(out)
+}
+
+/// Parses `payload` as a plain (uncompressed) RFC 2460 IPv6 Extension
+/// Header matching `next_header`, returning its own Next Header byte,
+/// options, and whatever follows it. `None` if `next_header` isn't one
+/// of the 5 protocols RFC 6282 §4.2 covers, or `payload` doesn't parse
+/// as one — [`compress`] falls back to a plain inline Next Header byte
+/// either way, same as [`nhc_udp`]'s fallback.
+fn parse_plain_ext_header(next_header: u8, payload: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    protocol_to_eid(next_header)?;
+    let &inner_next = payload.first()?;
+    let &hdr_ext_len = payload.get(1)?;
+    let total_len = (usize::from(hdr_ext_len) + 1) * 8;
+    let options = payload.get(2..total_len)?;
+    let rest = payload.get(total_len..)?;
+    Some((inner_next, options, rest))
+}
+
+/// Compresses one IPv6 Extension Header (RFC 6282 §4.2) matching
+/// `next_header`, chaining into NHC-UDP for what follows when applicable
+/// — the same opportunistic pattern as [`nhc_udp`]. Never elides this
+/// layer's own trailing Pad1/PadN (always sent inline; the same "never
+/// wrong, only sometimes not maximally compressed" choice already made
+/// for the UDP checksum). At most one layer deep: a second, inner
+/// extension header is left inline rather than NHC-chained further —
+/// [`decompress`] still accepts a longer chain from a peer that does,
+/// via [`NextHeaderField::read`]'s general loop.
+fn nhc_ext_header(next_header: u8, payload: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (inner_next, options, rest) = parse_plain_ext_header(next_header, payload)?;
+    let eid = protocol_to_eid(next_header)?;
+
+    let chained_udp = (inner_next == 17).then(|| nhc_udp(rest)).flatten();
+    let layer_nh = u8::from(chained_udp.is_some());
+    let dispatch = 0xE0 | (eid << 1) | layer_nh;
+
+    let mut layer_body = Vec::with_capacity(1 + options.len());
+    if layer_nh == 0 {
+        layer_body.push(inner_next);
+    }
+    layer_body.extend_from_slice(options);
+    let length: u8 = layer_body.len().try_into().ok()?;
+
+    let mut nhc = Vec::with_capacity(2 + layer_body.len());
+    nhc.push(dispatch);
+    nhc.push(length);
+    nhc.extend_from_slice(&layer_body);
+
+    let tail_payload = match chained_udp {
+        Some((udp_nhc, udp_payload)) => {
+            nhc.extend_from_slice(&udp_nhc);
+            udp_payload.to_vec()
+        }
+        None => rest.to_vec(),
+    };
+    Some((nhc, tail_payload))
 }
 
 /// One unicast address's chosen wire encoding — `stateful` is the
 /// SAC/DAC bit, `mode` the 2-bit SAM/DAM, `context_id` the CID to
 /// record in the extension byte (only meaningful when `stateful`), and
 /// `inline` whatever bytes must follow in the message body.
-struct UnicastEncoding {
+struct AddressEncoding {
     stateful: bool,
     mode: u8,
     context_id: Option<u8>,
@@ -450,8 +711,8 @@ struct UnicastEncoding {
 
 /// Chooses how to encode a unicast `addr` (source, or a non-multicast
 /// destination): context-based (RFC 6282 §3.1.2) if `contexts` has a
-/// matching prefix, else the pre-existing stateless (link-local)
-/// scheme. `unspecified_allowed` opts into RFC 6282 §3.1.1's SAC=1
+/// matching prefix, else the stateless (link-local) scheme.
+/// `unspecified_allowed` opts into RFC 6282 §3.1.1's SAC=1
 /// SAM=00 "the unspecified address `::`" special case — true for a
 /// source address, false for a destination (`DAM=00` with `DAC=1` is
 /// reserved there, not `::`).
@@ -460,9 +721,9 @@ fn encode_unicast(
     l2: Option<&L2Addr>,
     contexts: &AddressContexts,
     unspecified_allowed: bool,
-) -> UnicastEncoding {
+) -> AddressEncoding {
     if unspecified_allowed && *addr == Ipv6Addr::UNSPECIFIED {
-        return UnicastEncoding {
+        return AddressEncoding {
             stateful: true,
             mode: 0b00,
             context_id: None,
@@ -470,27 +731,32 @@ fn encode_unicast(
         };
     }
 
-    if let Some((cid, _)) = contexts.find(addr) {
+    if let Some((cid, ctx)) = contexts.find(addr) {
         let iid = addr_iid(addr);
         if let Some(l2) = l2
-            && iid == iid_from_l2(l2)
+            && merged_address(&ctx.prefix, ctx.len, iid_from_l2(l2)) == *addr
         {
-            return UnicastEncoding {
+            return AddressEncoding {
                 stateful: true,
                 mode: 0b11,
                 context_id: Some(cid),
                 inline: Vec::new(),
             };
         }
-        if let Some(short) = short_iid_form(iid) {
-            return UnicastEncoding {
+        if let Some(short) = short_iid_form(iid)
+            && merged_address(&ctx.prefix, ctx.len, iid_from_short_form(short)) == *addr
+        {
+            return AddressEncoding {
                 stateful: true,
                 mode: 0b10,
                 context_id: Some(cid),
                 inline: short.to_vec(),
             };
         }
-        return UnicastEncoding {
+        // `iid` inline always reconstructs `addr` exactly: `ctx.matches`
+        // already guarantees agreement on the bits `ctx` covers, and the
+        // rest is `addr`'s own real IID bits, sent verbatim.
+        return AddressEncoding {
             stateful: true,
             mode: 0b01,
             context_id: Some(cid),
@@ -499,7 +765,7 @@ fn encode_unicast(
     }
 
     let (mode, elided) = addr_mode(addr, l2);
-    UnicastEncoding {
+    AddressEncoding {
         stateful: false,
         mode,
         context_id: None,
@@ -508,6 +774,121 @@ fn encode_unicast(
         } else {
             addr.octets().to_vec()
         },
+    }
+}
+
+/// RFC 6282 §3.2.3 Figure 9 (`ff02::00XX`, `DAM=11`): the fixed-pattern
+/// bytes an 8-bit compressed multicast address must match.
+fn multicast_8bit(addr: &Ipv6Addr) -> Option<u8> {
+    let o = addr.octets();
+    (o[0] == 0xff && o[1] == 0x02 && o[2..15] == [0u8; 13]).then_some(o[15])
+}
+
+/// Figure 8 (`ffFS::00GG:GGGG`, `DAM=10`).
+fn multicast_32bit(addr: &Ipv6Addr) -> Option<[u8; 4]> {
+    let o = addr.octets();
+    (o[0] == 0xff && o[2..12] == [0u8; 10] && o[12] == 0x00).then_some([o[1], o[13], o[14], o[15]])
+}
+
+/// Figure 7 (`ffFS::00GG:GGGG:GGGG`, `DAM=01`).
+fn multicast_48bit(addr: &Ipv6Addr) -> Option<[u8; 6]> {
+    let o = addr.octets();
+    (o[0] == 0xff && o[2..10] == [0u8; 8] && o[10] == 0x00)
+        .then_some([o[1], o[11], o[12], o[13], o[14], o[15]])
+}
+
+fn multicast_from_8bit(group: u8) -> Ipv6Addr {
+    let mut o = [0u8; 16];
+    o[0] = 0xff;
+    o[1] = 0x02;
+    o[15] = group;
+    Ipv6Addr::from(o)
+}
+
+fn multicast_from_32bit(inline: [u8; 4]) -> Ipv6Addr {
+    let mut o = [0u8; 16];
+    o[0] = 0xff;
+    o[1] = inline[0];
+    o[13] = inline[1];
+    o[14] = inline[2];
+    o[15] = inline[3];
+    Ipv6Addr::from(o)
+}
+
+fn multicast_from_48bit(inline: [u8; 6]) -> Ipv6Addr {
+    let mut o = [0u8; 16];
+    o[0] = 0xff;
+    o[1] = inline[0];
+    o[11] = inline[1];
+    o[12] = inline[2];
+    o[13] = inline[3];
+    o[14] = inline[4];
+    o[15] = inline[5];
+    Ipv6Addr::from(o)
+}
+
+/// RFC 6282 §3.2.4 Figure 10 / RFC 3306/3956 Unicast-Prefix-based
+/// Multicast: `flags`/`scope`/`riid`/`group` are the 6 inline bytes;
+/// the network prefix and its length come from `ctx`.
+fn multicast_from_context(
+    flags: u8,
+    scope: u8,
+    riid: u8,
+    group: [u8; 4],
+    ctx: &AddressContext,
+) -> Ipv6Addr {
+    let mut o = [0u8; 16];
+    o[0] = 0xff;
+    o[1] = (flags << 4) | scope;
+    o[2] = riid;
+    o[3] = ctx.len;
+    o[4..12].copy_from_slice(&ctx.prefix[0..8]);
+    o[12..16].copy_from_slice(&group);
+    Ipv6Addr::from(o)
+}
+
+/// Chooses how to encode a multicast destination (RFC 6282 §3.2.3/§3.2.4):
+/// context-based first (smallest, 6 bytes), then the stateless forms from
+/// smallest to largest, falling back to full 128-bit inline.
+fn encode_multicast(addr: &Ipv6Addr, contexts: &AddressContexts) -> AddressEncoding {
+    if let Some((cid, _)) = contexts.find_multicast_prefix(addr) {
+        let o = addr.octets();
+        return AddressEncoding {
+            stateful: true,
+            mode: 0b00,
+            context_id: Some(cid),
+            inline: vec![o[1], o[2], o[12], o[13], o[14], o[15]],
+        };
+    }
+    if let Some(g) = multicast_8bit(addr) {
+        return AddressEncoding {
+            stateful: false,
+            mode: 0b11,
+            context_id: None,
+            inline: vec![g],
+        };
+    }
+    if let Some(g) = multicast_32bit(addr) {
+        return AddressEncoding {
+            stateful: false,
+            mode: 0b10,
+            context_id: None,
+            inline: g.to_vec(),
+        };
+    }
+    if let Some(g) = multicast_48bit(addr) {
+        return AddressEncoding {
+            stateful: false,
+            mode: 0b01,
+            context_id: None,
+            inline: g.to_vec(),
+        };
+    }
+    AddressEncoding {
+        stateful: false,
+        mode: 0b00,
+        context_id: None,
+        inline: addr.octets().to_vec(),
     }
 }
 
@@ -531,21 +912,20 @@ pub fn compress(
         _ => (0b00, true),
     };
 
-    let nhc = (header.next_header == 17)
-        .then(|| nhc_udp(payload))
-        .flatten();
+    let nhc: Option<(Vec<u8>, Vec<u8>)> =
+        nhc_ext_header(header.next_header, payload).or_else(|| {
+            (header.next_header == 17)
+                .then(|| nhc_udp(payload))
+                .flatten()
+                .map(|(bytes, udp_payload)| (bytes, udp_payload.to_vec()))
+        });
     let nh = u8::from(nhc.is_some());
     let byte0 = 0x60 | (tf << 3) | (nh << 2) | hlim;
 
     let is_multicast = header.dst.is_multicast();
     let src = encode_unicast(&header.src, src_l2, contexts, true);
     let dst = if is_multicast {
-        UnicastEncoding {
-            stateful: false,
-            mode: 0b00,
-            context_id: None,
-            inline: header.dst.octets().to_vec(),
-        }
+        encode_multicast(&header.dst, contexts)
     } else {
         encode_unicast(&header.dst, dst_l2, contexts, false)
     };
@@ -586,7 +966,7 @@ pub fn compress(
     out.extend_from_slice(&dst.inline);
 
     match nhc {
-        Some((_, udp_payload)) => out.extend_from_slice(udp_payload),
+        Some((_, tail_payload)) => out.extend_from_slice(&tail_payload),
         None => out.extend_from_slice(payload),
     }
     out
@@ -637,8 +1017,7 @@ fn read_inline_addr(data: &[u8], idx: &mut usize) -> Result<Ipv6Addr, CodecError
     Ok(Ipv6Addr::from(octets))
 }
 
-/// Parses a stateless (`SAC`/`DAC` = 0) unicast address — the
-/// pre-existing behavior, unchanged.
+/// Parses a stateless (`SAC`/`DAC` = 0) unicast address.
 fn parse_stateless_addr(
     mode: u8,
     data: &[u8],
@@ -708,7 +1087,7 @@ fn parse_stateful_addr(
             iid_from_l2(l2)
         }
     };
-    Ok(context.address_with_iid(iid))
+    Ok(merged_address(&context.prefix, context.len, iid))
 }
 
 /// Decompresses an RFC 6282 IPHC header from the front of `data`,
@@ -805,11 +1184,6 @@ fn parse_iphc_dispatch(byte0: u8, byte1: u8) -> Result<IphcDispatch, CodecError>
         dac: (byte1 >> 2) & 1,
         dam: byte1 & 0b11,
     };
-    if d.m == 1 && d.dac == 1 {
-        return Err(CodecError::InvalidHeader(
-            "stateful (context-based) multicast address compression not supported".into(),
-        ));
-    }
     Ok(d)
 }
 
@@ -830,18 +1204,82 @@ fn parse_decompress_addresses(
         parse_stateful_addr(d.sam, src_cid, data, idx, src_l2, contexts, true)?
     };
     let dst = if d.m == 1 {
-        if d.dam != 0b00 {
-            return Err(CodecError::InvalidHeader(
-                "unsupported multicast DAM mode".into(),
-            ));
+        if d.dac == 0 {
+            parse_stateless_multicast(d.dam, data, idx)?
+        } else {
+            parse_stateful_multicast(d.dam, dst_cid, data, idx, contexts)?
         }
-        read_inline_addr(data, idx)?
     } else if d.dac == 0 {
         parse_stateless_addr(d.dam, data, idx, dst_l2)?
     } else {
         parse_stateful_addr(d.dam, dst_cid, data, idx, dst_l2, contexts, false)?
     };
     Ok((src, dst))
+}
+
+/// Parses a stateless (`DAC=0`) multicast destination (RFC 6282 §3.2.3).
+fn parse_stateless_multicast(
+    dam: u8,
+    data: &[u8],
+    idx: &mut usize,
+) -> Result<Ipv6Addr, CodecError> {
+    match dam {
+        0b00 => read_inline_addr(data, idx),
+        0b01 => {
+            let bytes: [u8; 6] = data
+                .get(*idx..*idx + 6)
+                .ok_or(CodecError::Truncated)?
+                .try_into()
+                .expect("range of width 6");
+            *idx += 6;
+            Ok(multicast_from_48bit(bytes))
+        }
+        0b10 => {
+            let bytes: [u8; 4] = data
+                .get(*idx..*idx + 4)
+                .ok_or(CodecError::Truncated)?
+                .try_into()
+                .expect("range of width 4");
+            *idx += 4;
+            Ok(multicast_from_32bit(bytes))
+        }
+        _ => {
+            let &b = data.get(*idx).ok_or(CodecError::Truncated)?;
+            *idx += 1;
+            Ok(multicast_from_8bit(b))
+        }
+    }
+}
+
+/// Parses a stateful (`DAC=1`) multicast destination (RFC 6282 §3.2.4) —
+/// only `DAM=00` (Unicast-Prefix-based) is defined; `01`/`10`/`11` are
+/// reserved.
+fn parse_stateful_multicast(
+    dam: u8,
+    cid: u8,
+    data: &[u8],
+    idx: &mut usize,
+    contexts: &AddressContexts,
+) -> Result<Ipv6Addr, CodecError> {
+    if dam != 0b00 {
+        return Err(CodecError::InvalidHeader(
+            "reserved stateful multicast DAM mode".into(),
+        ));
+    }
+    let context = contexts.get(cid).ok_or_else(|| {
+        CodecError::InvalidHeader(format!("no address context registered for CID {cid}"))
+    })?;
+    let bytes: [u8; 6] = data
+        .get(*idx..*idx + 6)
+        .ok_or(CodecError::Truncated)?
+        .try_into()
+        .expect("range of width 6");
+    *idx += 6;
+    let flags = bytes[0] >> 4;
+    let scope = bytes[0] & 0x0F;
+    let riid = bytes[1];
+    let group = [bytes[2], bytes[3], bytes[4], bytes[5]];
+    Ok(multicast_from_context(flags, scope, riid, group, &context))
 }
 
 const FRAG_FIRST: u8 = 0xC0;
@@ -1183,7 +1621,10 @@ mod tests {
         (
             3,
             AddressContext {
-                prefix: [0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00],
+                prefix: [
+                    0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
+                ],
+                len: 64,
             },
         )
     }
@@ -1199,7 +1640,7 @@ mod tests {
     fn context_address_fully_elided_when_iid_matches_l2() {
         let (_, ctx) = sample_context();
         let l2 = L2Addr::Extended([0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]);
-        let addr = ctx.address_with_iid(iid_from_l2(&l2));
+        let addr = merged_address(&ctx.prefix, ctx.len, iid_from_l2(&l2));
         let header = Ipv6Header {
             traffic_class: 0,
             flow_label: 0,
@@ -1219,7 +1660,7 @@ mod tests {
     fn context_address_compresses_to_16_bits_for_a_short_address_iid() {
         let (_, ctx) = sample_context();
         let short_l2 = L2Addr::Short([0x12, 0x34]);
-        let addr = ctx.address_with_iid(iid_from_l2(&short_l2));
+        let addr = merged_address(&ctx.prefix, ctx.len, iid_from_l2(&short_l2));
         let header = Ipv6Header {
             traffic_class: 0,
             flow_label: 0,
@@ -1239,7 +1680,7 @@ mod tests {
     #[test]
     fn context_address_falls_back_to_64_bit_inline_iid() {
         let (_, ctx) = sample_context();
-        let addr = ctx.address_with_iid([1, 2, 3, 4, 5, 6, 7, 8]);
+        let addr = merged_address(&ctx.prefix, ctx.len, [1, 2, 3, 4, 5, 6, 7, 8]);
         let header = Ipv6Header {
             traffic_class: 0,
             flow_label: 0,
@@ -1272,7 +1713,7 @@ mod tests {
     #[test]
     fn decompress_rejects_an_unregistered_context_id() {
         let (_, ctx) = sample_context();
-        let addr = ctx.address_with_iid([1, 2, 3, 4, 5, 6, 7, 8]);
+        let addr = merged_address(&ctx.prefix, ctx.len, [1, 2, 3, 4, 5, 6, 7, 8]);
         let header = Ipv6Header {
             traffic_class: 0,
             flow_label: 0,
@@ -1290,13 +1731,110 @@ mod tests {
     }
 
     #[test]
-    fn stateful_multicast_is_rejected_as_unsupported() {
-        // M=1, DAC=1: byte1 = 0b0_0_00_1_1_00 (CID=0,SAC=0,SAM=00,M=1,DAC=1,DAM=00).
-        let data = [0x7A, 0b0000_1100, 0, 6, 0, 0, 0, 0];
+    fn stateful_multicast_reserved_dam_modes_are_rejected() {
+        let data = [0u8; 6];
+        let mut idx = 0;
         assert!(matches!(
-            decompress(&data, None, None, &no_contexts()),
+            parse_stateful_multicast(0b01, 0, &data, &mut idx, &no_contexts()),
             Err(CodecError::InvalidHeader(_))
         ));
+    }
+
+    #[test]
+    fn stateful_multicast_round_trips_via_context() {
+        let (cid, ctx) = sample_context();
+        let mut contexts = AddressContexts::new();
+        contexts.set(cid, ctx);
+        let mut octets = [0u8; 16];
+        octets[0] = 0xff;
+        octets[1] = 0x35; // flags=3, scope=5
+        octets[2] = 0x00; // RIID
+        octets[3] = ctx.len;
+        octets[4..12].copy_from_slice(&ctx.prefix[0..8]);
+        octets[12..16].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let header = Ipv6Header {
+            traffic_class: 0,
+            flow_label: 0,
+            next_header: 17,
+            hop_limit: 1,
+            src: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
+            dst: Ipv6Addr::from(octets),
+        };
+        let compressed = compress(&header, b"m", None, None, &contexts);
+        // Context-based multicast (6 inline bytes) plus a 1-byte payload
+        // must beat sending a full 128-bit inline multicast address.
+        assert!(compressed.len() < 20);
+        let (decoded, _) = decompress(&compressed, None, None, &contexts).unwrap();
+        assert_eq!(decoded.dst, header.dst);
+    }
+
+    #[test]
+    fn stateless_multicast_compresses_to_the_shortest_matching_form() {
+        let header = |dst: Ipv6Addr| Ipv6Header {
+            traffic_class: 0,
+            flow_label: 0,
+            next_header: 6,
+            hop_limit: 1,
+            src: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
+            dst,
+        };
+
+        let addr_8 = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x00ab);
+        let compressed_8 = compress(&header(addr_8), b"", None, None, &no_contexts());
+        let (decoded_8, _) = decompress(&compressed_8, None, None, &no_contexts()).unwrap();
+        assert_eq!(decoded_8.dst, addr_8);
+
+        let addr_32 = Ipv6Addr::new(0xff15, 0, 0, 0, 0, 0, 0x00cd, 0xef01);
+        let compressed_32 = compress(&header(addr_32), b"", None, None, &no_contexts());
+        let (decoded_32, _) = decompress(&compressed_32, None, None, &no_contexts()).unwrap();
+        assert_eq!(decoded_32.dst, addr_32);
+        assert_eq!(compressed_32.len(), compressed_8.len() + 3);
+
+        let addr_48 = Ipv6Addr::new(0xff15, 0, 0, 0, 0, 0x00cd, 0xef01, 0x2345);
+        let compressed_48 = compress(&header(addr_48), b"", None, None, &no_contexts());
+        let (decoded_48, _) = decompress(&compressed_48, None, None, &no_contexts()).unwrap();
+        assert_eq!(decoded_48.dst, addr_48);
+        assert_eq!(compressed_48.len(), compressed_32.len() + 2);
+
+        // A multicast address matching none of the compressible patterns
+        // (nonzero bits outside what any DAM mode elides) stays full inline.
+        let addr_full = Ipv6Addr::new(0xff15, 0x1234, 0, 0, 0, 0x00cd, 0xef01, 0x2345);
+        let compressed_full = compress(&header(addr_full), b"", None, None, &no_contexts());
+        let (decoded_full, _) = decompress(&compressed_full, None, None, &no_contexts()).unwrap();
+        assert_eq!(decoded_full.dst, addr_full);
+        assert!(compressed_full.len() > compressed_48.len());
+    }
+
+    #[test]
+    fn address_context_shorter_than_64_bits_zero_fills_the_remainder() {
+        let ctx = AddressContext {
+            prefix: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            len: 32, // covers only 2001:0db8::/32
+        };
+        let addr = merged_address(&ctx.prefix, ctx.len, [9, 9, 9, 9, 9, 9, 9, 9]);
+        let octets = addr.octets();
+        assert_eq!(&octets[0..4], &[0x20, 0x01, 0x0d, 0xb8]);
+        assert_eq!(
+            &octets[4..8],
+            &[0, 0, 0, 0],
+            "bits 32-63 aren't covered by /32, must be zero"
+        );
+        assert_eq!(&octets[8..16], &[9, 9, 9, 9, 9, 9, 9, 9]);
+    }
+
+    #[test]
+    fn address_context_longer_than_64_bits_overrides_part_of_the_iid() {
+        let mut prefix = [0u8; 16];
+        prefix[0..8].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0]);
+        prefix[8] = 0xaa; // covers 8 more bits into the IID region
+        let ctx = AddressContext { prefix, len: 72 };
+        let addr = merged_address(&ctx.prefix, ctx.len, [0xff, 1, 2, 3, 4, 5, 6, 7]);
+        let octets = addr.octets();
+        assert_eq!(
+            octets[8], 0xaa,
+            "context covers byte 8 (bits 64-71), must win over the inline IID"
+        );
+        assert_eq!(&octets[9..16], &[1, 2, 3, 4, 5, 6, 7]);
     }
 
     fn udp_payload(src_port: u16, dst_port: u16, checksum: u16, data: &[u8]) -> Vec<u8> {
@@ -1540,5 +2078,160 @@ mod tests {
             .unwrap();
         assert_eq!(reasm.pending.len(), MAX_PENDING_REASSEMBLIES);
         assert!(!reasm.pending.contains_key(&(None, None, 0)));
+    }
+
+    fn plain_ext_header(inner_next: u8, options: &[u8]) -> Vec<u8> {
+        assert_eq!(
+            (2 + options.len()) % 8,
+            0,
+            "test fixture must already be padded"
+        );
+        let mut out = vec![inner_next, ((2 + options.len()) / 8 - 1) as u8];
+        out.extend_from_slice(options);
+        out
+    }
+
+    #[test]
+    fn nhc_hop_by_hop_round_trips_and_chains_into_nhc_udp() {
+        let header = Ipv6Header {
+            traffic_class: 0,
+            flow_label: 0,
+            next_header: PROTO_HOP_BY_HOP,
+            hop_limit: 1,
+            src: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
+            dst: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2),
+        };
+        let hbh = plain_ext_header(17, &[0x01, 4, 0, 0, 0, 0]); // PadN(6)
+        let udp = udp_payload(12345, 54321, 0xBEEF, b"coap");
+        let mut payload = hbh.clone();
+        payload.extend_from_slice(&udp);
+
+        let compressed = compress(&header, &payload, None, None, &no_contexts());
+        // Dispatch byte right after the 2-byte IPHC base (TF/HLIM elided):
+        // 1110 000 1 = 0xE1 (EID=0 Hop-by-Hop, NH=1 chained into NHC-UDP).
+        assert_eq!(compressed.get(2).copied(), Some(0xE1));
+
+        let (decoded, rest) = decompress(&compressed, None, None, &no_contexts()).unwrap();
+        assert_eq!(decoded.next_header, PROTO_HOP_BY_HOP);
+        assert_eq!(rest.get(..8).unwrap(), &hbh[..]);
+        assert_eq!(rest.get(8..).unwrap(), &udp[..]);
+    }
+
+    #[test]
+    fn nhc_destination_options_with_a_plain_inline_tail() {
+        let header = Ipv6Header {
+            traffic_class: 0,
+            flow_label: 0,
+            next_header: PROTO_DESTINATION_OPTIONS,
+            hop_limit: 64,
+            src: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
+            dst: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2),
+        };
+        let dstopts = plain_ext_header(6, &[0x01, 4, 0, 0, 0, 0]); // inner: TCP
+        let mut payload = dstopts.clone();
+        payload.extend_from_slice(b"tcp-ish");
+
+        let compressed = compress(&header, &payload, None, None, &no_contexts());
+        assert_eq!(
+            compressed.get(2).copied(),
+            Some(0xE0 | (EID_DESTINATION_OPTIONS << 1))
+        );
+
+        let (decoded, rest) = decompress(&compressed, None, None, &no_contexts()).unwrap();
+        assert_eq!(decoded.next_header, PROTO_DESTINATION_OPTIONS);
+        assert_eq!(rest.get(..8).unwrap(), &dstopts[..]);
+        assert_eq!(rest.get(8..).unwrap(), b"tcp-ish");
+    }
+
+    #[test]
+    fn nhc_decompress_restores_elided_trailing_padding() {
+        // This crate's own compress() never elides trailing Pad1/PadN, so
+        // build the envelope via compress() and then splice out the
+        // padding by hand — the exact shape a peer that does elide it
+        // would send — to verify decompress restores it independently.
+        let header = Ipv6Header {
+            traffic_class: 0,
+            flow_label: 0,
+            next_header: PROTO_HOP_BY_HOP,
+            hop_limit: 64,
+            src: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
+            dst: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2),
+        };
+        let hbh = plain_ext_header(6, &[0x01, 4, 0, 0, 0, 0]);
+        let mut payload = hbh;
+        payload.extend_from_slice(b"x");
+        let mut compressed = compress(&header, &payload, None, None, &no_contexts());
+
+        // Layout right after the 2-byte IPHC base: dispatch(1), length(1,
+        // =7: the inline inner-next byte + 6 PadN bytes), inner-next(1),
+        // PadN(6). Elide just the PadN — length=1, only the inner-next
+        // byte remains — the shape a peer that drops trailing padding
+        // would send.
+        let length_idx = 3;
+        assert_eq!(compressed.get(length_idx).copied(), Some(7));
+        *compressed.get_mut(length_idx).unwrap() = 1;
+        compressed.drain(length_idx + 2..length_idx + 2 + 6);
+
+        let (decoded, rest) = decompress(&compressed, None, None, &no_contexts()).unwrap();
+        assert_eq!(decoded.next_header, PROTO_HOP_BY_HOP);
+        // Reconstructed header must still be padded to 8 octets, with a
+        // decompressor-supplied PadN restoring the elided bytes.
+        assert_eq!(rest.first().copied(), Some(6)); // inner next header
+        assert_eq!(rest.get(1).copied(), Some(0)); // HdrExtLen: (8/8)-1 = 0
+        assert_eq!(rest.get(8..).unwrap(), b"x");
+    }
+
+    #[test]
+    fn nhc_rejects_a_reserved_extension_header_eid() {
+        // Dispatch 0xEA = 1110 101 0 (EID=5, reserved).
+        let data = [0xEA, 0, 0, 0, 0, 0, 0, 0];
+        let mut idx = 0;
+        assert!(matches!(
+            NextHeaderField::read(1, &data, &mut idx),
+            Err(CodecError::InvalidHeader(_))
+        ));
+    }
+
+    #[test]
+    fn nhc_decompress_handles_a_two_layer_chain_compress_never_emits() {
+        // Hand-built chain: Hop-by-Hop (EID=0, NH=1) -> Destination Options
+        // (EID=3, NH=1) -> NHC-UDP, exercising decompress's general chain
+        // even though this crate's own compress() only ever emits one
+        // ext-header layer before handing off to UDP/inline. Drives
+        // NextHeaderField directly (a private, same-module item) so the
+        // test doesn't also have to hand-pack a correct IPHC base.
+        let header = Ipv6Header {
+            traffic_class: 0,
+            flow_label: 0,
+            next_header: 0,
+            hop_limit: 64,
+            src: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
+            dst: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2),
+        };
+        let mut data = vec![
+            0xE1, // Hop-by-Hop, NH=1 (chained)
+            0,    // Length=0 (no options)
+            0xE7, // Destination Options, NH=1 (chained)
+            0,    // Length=0
+            0xF0, // NHC-UDP, ports both-inline, checksum inline
+        ];
+        data.extend_from_slice(&1234u16.to_be_bytes());
+        data.extend_from_slice(&5678u16.to_be_bytes());
+        data.extend_from_slice(&0xBEEFu16.to_be_bytes());
+        data.extend_from_slice(b"payload");
+
+        let mut idx = 0;
+        let field = NextHeaderField::read(1, &data, &mut idx).unwrap();
+        assert_eq!(idx, 5 + 6); // 2 ext-header layers (2 bytes each) + UDP NHC (6 bytes)
+        let (next_header, rest) = field.finish(&data, idx, &header).unwrap();
+
+        assert_eq!(next_header, PROTO_HOP_BY_HOP);
+        // Hop-by-Hop(8) + Destination Options(8) + UDP(8) + "payload"(7).
+        assert_eq!(rest.len(), 8 + 8 + 8 + 7);
+        assert_eq!(rest.first().copied(), Some(PROTO_DESTINATION_OPTIONS));
+        assert_eq!(rest.get(8).copied(), Some(17)); // UDP
+        assert_eq!(rest.get(16..18).unwrap(), &1234u16.to_be_bytes());
+        assert_eq!(rest.get(18..20).unwrap(), &5678u16.to_be_bytes());
+        assert_eq!(rest.get(24..).unwrap(), b"payload");
     }
 }

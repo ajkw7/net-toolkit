@@ -13,9 +13,9 @@ Live capture needs a packet-capture backend (`pnet`/libpcap), wired up
 by default on `cfg(not(target_os = "windows"))`. On Windows it's behind
 the opt-in `npcap` Cargo feature (`cargo build --features npcap`), which
 needs the Npcap SDK to link against and the Npcap runtime — installed
-with "WinPcap API-compatible Mode" — to actually run. Without that
-feature, capture returns an error naming it; unit tests still run on
-every platform.
+with "WinPcap API-compatible Mode" — to run. Without that feature,
+capture returns an error naming it; unit tests still run on every
+platform.
 
 ## `Args`
 
