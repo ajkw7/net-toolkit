@@ -69,8 +69,8 @@ def test_watchdog_does_not_tear_down_a_link_that_established_first():
     _open_link_with_fake_rns(fake_link, timers)
 
     # Establishment happens (RNS invokes our wrapped callback) before the
-    # watchdog ever runs — the exact race the old `link.status`-reading
-    # watchdog could lose.
+    # watchdog ever runs — the race a raw, unsynchronized read of
+    # `link.status` could lose (see link.py's `_state_lock`).
     fake_link.established_cb(fake_link)
     timers[0].fire()
 

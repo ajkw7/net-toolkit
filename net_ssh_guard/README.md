@@ -11,8 +11,8 @@ embedding binary would call.
 
 ## nftables setup
 
-One-time setup for the table/set/rule bans are added to and removed
-from (name these to match `config.toml`'s `[nft]` section):
+One-time setup for the table/set/rule bans use (name these to match
+`config.toml`'s `[nft]` section):
 
 ```sh
 sudo nft add table inet filter
@@ -27,7 +27,7 @@ duration during normal operation (`guard.rs` proactively removes an
 entry once it elapses) — set both to the same value to avoid surprises
 if the guard process is ever down. `firewall.rs` adds/removes bare
 elements (`nft add element <family> <table> <set> { <cidr> }`); no
-per-element timeout is ever passed.
+per-element timeout is passed.
 
 In-kernel XDP/eBPF enforcement (`bpf.rs`) only exists on Linux and needs
 root/`CAP_BPF`. If it can't attach, a warning is logged and nftables

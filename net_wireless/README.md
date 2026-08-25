@@ -61,18 +61,23 @@ assert_eq!(payload.as_ref(), b"payload");
 ```
 
 Passing `next_header: 17` (UDP) instead compresses the payload's own
-8-byte UDP header too (RFC 6282 §4.3.3, ports only — see "Known gaps").
-`AddressContexts::set` registers a `/64` prefix under a 4-bit context ID
-(RFC 6282 §3.1.2) so addresses sharing it elide further than the
-link-local-only case above can.
+8-byte UDP header too (RFC 6282 §4.3.3, ports only — see "Known gaps"),
+and an IPv6 Extension Header (Hop-by-Hop, Routing, Fragment, Destination
+Options, or Mobility) as `next_header` compresses that too (§4.2),
+chaining into NHC-UDP for what follows if applicable.
+`AddressContexts::set` registers a prefix of any length (0-128 bits, not
+just `/64`) under a 4-bit context ID (RFC 6282 §3.1.2) so addresses
+sharing it elide further than the link-local-only case above can.
 
 Bluetooth classic layers on top of `hci`: bring up an ACL connection,
-open an L2CAP channel on it, then an RFCOMM session and data channel:
+open an L2CAP channel on it via a mux (which can hold any number of
+concurrent channels, RFCOMM or otherwise), then an RFCOMM session and
+data channel:
 
 ```rust,no_run
 use std::time::Duration;
 use net_wireless::hci::{HciController, BdAddr, ACL_PACKET_TYPE_ANY, PAGE_SCAN_REPETITION_MODE_R1};
-use net_wireless::l2cap::{L2capChannel, PSM_RFCOMM};
+use net_wireless::l2cap::{L2capMux, PSM_RFCOMM};
 use net_wireless::rfcomm::RfcommSession;
 use net_wireless::serial_transport;
 
@@ -82,11 +87,12 @@ hci.reset()?;
 let peer = BdAddr([0x06, 0x05, 0x04, 0x03, 0x02, 0x01]);
 let handle = hci.create_connection(peer, ACL_PACKET_TYPE_ANY, PAGE_SCAN_REPETITION_MODE_R1)?;
 
-let l2cap = L2capChannel::connect(&mut hci, handle, PSM_RFCOMM)?;
-let mut rfcomm = RfcommSession::open(l2cap, true)?;
+let mut mux = L2capMux::new(&mut hci, handle);
+let channel = mux.connect_channel(PSM_RFCOMM)?;
+let mut rfcomm = RfcommSession::open(mux, channel, true)?;
 rfcomm.open_channel(1)?;
-rfcomm.send(b"AT\r")?;
-let reply = rfcomm.recv()?;
+rfcomm.send(1, b"AT\r")?;
+let reply = rfcomm.recv(1)?;
 # Ok::<(), net_wireless::SerialDriverError>(())
 ```
 
@@ -111,26 +117,38 @@ just to match on a result:
 Documented rather than silently missing:
 
 - **6LoWPAN**: next-header compression (LOWPAN_NHC) covers UDP (RFC 6282
-  §4.3.3) only, not the IPv6 extension headers §4.2 also defines it
-  for — rare in a constrained 802.15.4 mesh, where UDP (often carrying
-  CoAP) is the traffic that actually benefits. The encoder never elides
-  a UDP checksum (always sends the real one, RFC 6282's `C=0`) — it's
-  never wrong to pass one through unchanged, unlike recomputing one and
-  risking a mismatch — but `decompress` still correctly recomputes a
-  peer's elided one. Address-context compression ([`AddressContext`])
-  only supports an exactly `/64` prefix, and stateful (context-based)
-  *multicast* addressing (RFC 6282's `M=1, DAC=1`, RFC 3306/3956
-  unicast-prefix-based multicast) is rejected as unsupported rather than
-  silently mishandled.
-- **Bluetooth classic (L2CAP/RFCOMM)**: one dynamic L2CAP channel and one
-  RFCOMM data DLC at a time — not full multiplexing (concurrently open
-  channels/DLCs), enhanced/streaming L2CAP modes, or the `RPN`/`RLS`/
-  `FCON`/`FCOFF`/`TEST` RFCOMM MCC commands. Credit-based flow control
-  tracks the initial `PN`-negotiated grant but doesn't request
-  replenishment once it's spent. A higher-level profile (e.g. SPP) is the
-  caller's responsibility on top of this. For a simpler path that doesn't
-  need any of this, [`ble`](src/ble.rs) goes through the host OS's
-  complete Bluetooth stack instead.
+  §4.3.3) and IPv6 Extension Headers (§4.2: Hop-by-Hop Options, Routing,
+  Fragment, Destination Options, Mobility) — not EID=7's nested IPv6
+  header, which chains to another LOWPAN_IPHC header rather than
+  LOWPAN_NHC and is a different, out-of-scope mechanism. The encoder
+  never elides a UDP checksum (always sends the real one, RFC 6282's
+  `C=0`) or trailing extension-header Pad1/PadN — it's never wrong to
+  pass either through unchanged, unlike recomputing/eliding one and
+  risking a mismatch — but `decompress` still correctly recomputes an
+  elided checksum and restores elided padding from a peer that does
+  either. `compress` only ever chains one extension-header layer deep
+  before handing off to NHC-UDP or a plain inline tail; `decompress`
+  accepts a longer chain from a peer that emits one. Address-context
+  compression (`AddressContext`) supports any prefix length (0-128
+  bits, RFC 6282 §3.1.1's own bit-merge rule), not just `/64`. Multicast
+  addressing covers both stateless (§3.2.3) and context-based
+  Unicast-Prefix-based (§3.2.4, RFC 3306/3956) forms.
+- **Bluetooth classic (L2CAP/RFCOMM)**: any number of concurrent dynamic
+  L2CAP channels (`L2capMux`) and RFCOMM data DLCs are supported, in
+  either Basic mode or Enhanced Retransmission Mode (`connect_channel_ertm`/
+  `accept_channel_ertm`, with automatic fallback to Basic mode if a peer
+  declines) — not the Extended Control Field/Window Size option (`TxWindow`
+  capped at 63, the standard control field's limit) or Streaming Mode.
+  RFCOMM's `RPN`/`RLS`/`FCON`/`FCOFF`/`TEST` MCC commands are implemented
+  (both sending them and auto-answering a peer's unsolicited ones), and
+  credit-based flow control replenishes past the initial `PN` grant once
+  the low-water mark `rfcomm_process_tx` itself uses is reached. RFCOMM
+  works transparently over an ERTM channel too — it just calls
+  `L2capMux::send`/`recv`, which dispatch on the channel's negotiated
+  mode. A higher-level profile (e.g. SPP) is the caller's responsibility
+  on top of this. For a simpler path that doesn't need any of this,
+  [`ble`](src/ble.rs) goes through the host OS's complete Bluetooth stack
+  instead.
 - **Wi-Fi HaLow**: PHY-band detection only, Linux only (via `iw`) — HaLow
   data traffic is ordinary networking once a vendor driver has associated,
   so there's nothing HaLow-specific left for this crate to carry.

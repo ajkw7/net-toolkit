@@ -20,6 +20,5 @@ cargo +nightly fuzz run pcapng_reader
 
 Needs a nightly toolchain and libFuzzer, which `cargo-fuzz` does not
 support on native Windows — run this from Linux, macOS, or WSL. Not
-build-verified as part of this workspace's normal `cargo build`/`test`
-(the `fuzz/` package deliberately isn't a workspace member, and isn't
-installed on the machine this was written on).
+build-verified as part of this workspace's normal `cargo build`/`test`,
+since the `fuzz/` package deliberately isn't a workspace member.

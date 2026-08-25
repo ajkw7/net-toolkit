@@ -51,7 +51,7 @@ use stats::Stats;
 
 /// Runs one capture session with `args` until interrupted (Ctrl+C) or
 /// `args.max_packets` is reached, printing status lines and a final
-/// summary. This crate no longer ships a CLI binary — build `Args`
+/// summary. This crate ships no CLI binary of its own — build `Args`
 /// directly (or via `clap::Parser::parse()`) to drive this from your own.
 pub fn run(args: Args) -> Result<()> {
     if args.no_color {

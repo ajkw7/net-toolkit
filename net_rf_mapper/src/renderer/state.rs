@@ -76,6 +76,211 @@ fn gpu_step<T>(
     result.map_err(|err| variant(format!("{err:#}")))
 }
 
+async fn create_gpu(
+    window: &Arc<Window>,
+) -> Result<
+    (
+        wgpu::Surface<'static>,
+        wgpu::Adapter,
+        wgpu::Device,
+        wgpu::Queue,
+    ),
+    RendererError,
+> {
+    let instance = wgpu::Instance::default();
+
+    let surface = gpu_step(
+        instance
+            .create_surface(window.clone())
+            .context("failed to create surface for window"),
+        RendererError::SurfaceCreation,
+    )?;
+
+    let adapter = gpu_step(
+        instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                compatible_surface: Some(&surface),
+
+                ..Default::default()
+            })
+            .await
+            .context("no compatible GPU adapter found"),
+        RendererError::AdapterNotFound,
+    )?;
+
+    let (device, queue) = gpu_step(
+        adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("RF Mapper Device"),
+
+                required_features: wgpu::Features::empty(),
+
+                required_limits: wgpu::Limits::default(),
+
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+
+                memory_hints: wgpu::MemoryHints::Performance,
+
+                trace: wgpu::Trace::Off,
+            })
+            .await
+            .context("failed to acquire GPU device"),
+        RendererError::DeviceRequestFailed,
+    )?;
+
+    Ok((surface, adapter, device, queue))
+}
+
+fn configure_surface(
+    surface: &wgpu::Surface<'_>,
+    adapter: &wgpu::Adapter,
+    device: &wgpu::Device,
+    size: PhysicalSize<u32>,
+) -> Result<wgpu::SurfaceConfiguration, RendererError> {
+    let caps = surface.get_capabilities(adapter);
+
+    let format = *gpu_step(
+        caps.formats
+            .first()
+            .context("surface reported no supported texture formats"),
+        RendererError::SurfaceCapabilitiesUnavailable,
+    )?;
+
+    let present_mode = gpu_step(
+        select_present_mode(&caps.present_modes)
+            .context("surface reported no supported present modes"),
+        RendererError::SurfaceCapabilitiesUnavailable,
+    )?;
+
+    let alpha_mode = *gpu_step(
+        caps.alpha_modes
+            .first()
+            .context("surface reported no supported alpha modes"),
+        RendererError::SurfaceCapabilitiesUnavailable,
+    )?;
+
+    let config = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+
+        format,
+
+        width: size.width.max(1),
+
+        height: size.height.max(1),
+
+        present_mode,
+
+        alpha_mode,
+
+        view_formats: vec![],
+
+        desired_maximum_frame_latency: 2,
+
+        color_space: wgpu::SurfaceColorSpace::Srgb,
+    };
+
+    surface.configure(device, &config);
+
+    Ok(config)
+}
+
+/// Frames the camera to `map`'s actual data on load, not a fixed
+/// distance, so it fits whatever's loaded.
+fn frame_camera(config: &wgpu::SurfaceConfiguration, map: &VoxelMap) -> Camera {
+    let aspect = AspectRatio::new(config.width as f32, config.height as f32);
+    match map.bounding_box() {
+        Some(bbox) => Camera::framing(aspect, bbox),
+        None => Camera::new(aspect),
+    }
+}
+
+fn create_camera_binding(
+    device: &wgpu::Device,
+    camera: &Camera,
+) -> (wgpu::Buffer, wgpu::BindGroupLayout, wgpu::BindGroup) {
+    let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Camera Buffer"),
+
+        contents: bytemuck::bytes_of(&camera.uniform()),
+
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    });
+
+    let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Camera Layout"),
+
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+
+            visibility: wgpu::ShaderStages::VERTEX,
+
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+
+                has_dynamic_offset: false,
+
+                min_binding_size: None,
+            },
+
+            count: None,
+        }],
+    });
+
+    let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Camera Bind Group"),
+
+        layout: &camera_layout,
+
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+
+            resource: camera_buffer.as_entire_binding(),
+        }],
+    });
+
+    (camera_buffer, camera_layout, camera_bind_group)
+}
+
+fn create_geometry_buffers(device: &wgpu::Device) -> (wgpu::Buffer, wgpu::Buffer) {
+    let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Voxel Vertex Buffer"),
+
+        contents: bytemuck::cast_slice(&CUBE_VERTICES),
+
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+
+    let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Voxel Index Buffer"),
+
+        contents: bytemuck::cast_slice(&CUBE_INDICES),
+
+        usage: wgpu::BufferUsages::INDEX,
+    });
+
+    (vertex_buffer, index_buffer)
+}
+
+fn create_egui(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    window: &Window,
+) -> (egui::Context, egui_winit::State, egui_wgpu::Renderer) {
+    let egui_ctx = egui::Context::default();
+    let egui_winit = egui_winit::State::new(
+        egui_ctx.clone(),
+        egui::ViewportId::ROOT,
+        window,
+        Some(window.scale_factor() as f32),
+        None,
+        None,
+    );
+    let egui_renderer =
+        egui_wgpu::Renderer::new(device, format, egui_wgpu::RendererOptions::default());
+
+    (egui_ctx, egui_winit, egui_renderer)
+}
+
 /// Owns the GPU device, surface, buffers, and pipeline for one
 /// rendering window.
 pub struct State {
@@ -132,7 +337,6 @@ impl State {
     /// Initializes GPU resources. Returns an error rather than panicking
     /// on adapter/device acquisition failure, since "no compatible GPU"
     /// is expected and recoverable, not a violated invariant.
-    #[allow(clippy::too_many_lines)]
     pub async fn with_config(
         window: Arc<Window>,
         map: &VoxelMap,
@@ -140,160 +344,17 @@ impl State {
     ) -> Result<Self, RendererError> {
         let size = window.inner_size();
 
-        let instance = wgpu::Instance::default();
+        let (surface, adapter, device, queue) = create_gpu(&window).await?;
+        let config = configure_surface(&surface, &adapter, &device, size)?;
 
-        let surface = gpu_step(
-            instance
-                .create_surface(window.clone())
-                .context("failed to create surface for window"),
-            RendererError::SurfaceCreation,
-        )?;
-
-        let adapter = gpu_step(
-            instance
-                .request_adapter(&wgpu::RequestAdapterOptions {
-                    compatible_surface: Some(&surface),
-
-                    ..Default::default()
-                })
-                .await
-                .context("no compatible GPU adapter found"),
-            RendererError::AdapterNotFound,
-        )?;
-
-        let (device, queue) = gpu_step(
-            adapter
-                .request_device(&wgpu::DeviceDescriptor {
-                    label: Some("RF Mapper Device"),
-
-                    required_features: wgpu::Features::empty(),
-
-                    required_limits: wgpu::Limits::default(),
-
-                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
-
-                    memory_hints: wgpu::MemoryHints::Performance,
-
-                    trace: wgpu::Trace::Off,
-                })
-                .await
-                .context("failed to acquire GPU device"),
-            RendererError::DeviceRequestFailed,
-        )?;
-
-        let caps = surface.get_capabilities(&adapter);
-
-        let format = *gpu_step(
-            caps.formats
-                .first()
-                .context("surface reported no supported texture formats"),
-            RendererError::SurfaceCapabilitiesUnavailable,
-        )?;
-
-        let present_mode = gpu_step(
-            select_present_mode(&caps.present_modes)
-                .context("surface reported no supported present modes"),
-            RendererError::SurfaceCapabilitiesUnavailable,
-        )?;
-
-        let alpha_mode = *gpu_step(
-            caps.alpha_modes
-                .first()
-                .context("surface reported no supported alpha modes"),
-            RendererError::SurfaceCapabilitiesUnavailable,
-        )?;
-
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-
-            format,
-
-            width: size.width.max(1),
-
-            height: size.height.max(1),
-
-            present_mode,
-
-            alpha_mode,
-
-            view_formats: vec![],
-
-            desired_maximum_frame_latency: 2,
-
-            color_space: wgpu::SurfaceColorSpace::Srgb,
-        };
-
-        surface.configure(&device, &config);
-
-        let aspect = AspectRatio::new(config.width as f32, config.height as f32);
-
-        // Frame to the actual data on load, not a fixed distance, so
-        // it fits whatever's loaded.
-        let camera = match map.bounding_box() {
-            Some(bbox) => Camera::framing(aspect, bbox),
-            None => Camera::new(aspect),
-        };
-
-        let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Camera Buffer"),
-
-            contents: bytemuck::bytes_of(&camera.uniform()),
-
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-
-        let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Camera Layout"),
-
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-
-                visibility: wgpu::ShaderStages::VERTEX,
-
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-
-                    has_dynamic_offset: false,
-
-                    min_binding_size: None,
-                },
-
-                count: None,
-            }],
-        });
-
-        let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Camera Bind Group"),
-
-            layout: &camera_layout,
-
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-
-                resource: camera_buffer.as_entire_binding(),
-            }],
-        });
+        let camera = frame_camera(&config, map);
+        let (camera_buffer, camera_layout, camera_bind_group) =
+            create_camera_binding(&device, &camera);
 
         let shader = device.create_shader_module(wgpu::include_wgsl!("../../shaders/voxel.wgsl"));
-
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Voxel Vertex Buffer"),
-
-            contents: bytemuck::cast_slice(&CUBE_VERTICES),
-
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Voxel Index Buffer"),
-
-            contents: bytemuck::cast_slice(&CUBE_INDICES),
-
-            usage: wgpu::BufferUsages::INDEX,
-        });
+        let (vertex_buffer, index_buffer) = create_geometry_buffers(&device);
 
         let instances = build_instances(map);
-
         let (instance_buffer, instance_capacity) = create_instance_buffer(&device, &instances);
 
         let sample_count = render_config.antialiasing.sample_count();
@@ -310,20 +371,7 @@ impl State {
 
         let msaa = MsaaTarget::new(&device, &config, sample_count);
 
-        let egui_ctx = egui::Context::default();
-        let egui_winit = egui_winit::State::new(
-            egui_ctx.clone(),
-            egui::ViewportId::ROOT,
-            window.as_ref(),
-            Some(window.scale_factor() as f32),
-            None,
-            None,
-        );
-        let egui_renderer = egui_wgpu::Renderer::new(
-            &device,
-            config.format,
-            egui_wgpu::RendererOptions::default(),
-        );
+        let (egui_ctx, egui_winit, egui_renderer) = create_egui(&device, config.format, &window);
 
         Ok(Self {
             window,

@@ -116,8 +116,7 @@ pub struct Config {
     pub nft_set: String,
 
     /// How long a ban lasts before it's auto-lifted, in seconds; parsed
-    /// from `ssh.timeout` via `merge_nested`. `0` means never, preserving
-    /// pre-`ssh.timeout` behavior.
+    /// from `ssh.timeout` via `merge_nested`. `0` means never.
     #[serde(default)]
     pub ban_seconds: u64,
 

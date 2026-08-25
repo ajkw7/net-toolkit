@@ -1,29 +1,34 @@
 //! RFCOMM (ETSI TS 07.10 / GSM 07.10, profiled by Bluetooth Core Spec
-//! Part F) over an established [`crate::l2cap::L2capChannel`]: the
-//! multiplexer control channel (DLCI 0), one data DLC at a time, and the
-//! `PN`/`MSC` Multiplexer Control Channel (MCC) commands needed to open
-//! one and exchange modem-status signals. Not a full multi-DLC
-//! multiplexer — concurrently open data channels, `RPN`/`RLS`/`FCON`/
-//! `FCOFF`/`TEST` MCC commands, and steady-state credit replenishment
-//! beyond the initial grant are out of scope, the same kind of
-//! documented scope limit as [`crate::l2cap`] supporting one dynamic
-//! channel per ACL link rather than full multiplexing.
+//! Part F) over an established [`crate::l2cap::L2capChannel`] (via
+//! [`crate::l2cap::L2capMux`]): the multiplexer control channel (DLCI
+//! 0), any number of concurrently open data DLCs, the `PN`/`MSC` MCC
+//! commands needed to open one and exchange modem-status signals,
+//! `TEST`/`RPN`/`RLS`/`FCON`/`FCOFF`, and steady-state credit
+//! replenishment past the initial `PN` grant.
 //!
 //! Verified against the Linux kernel's own Bluetooth stack —
 //! `include/net/bluetooth/rfcomm.h` for every struct/constant referenced
-//! below (`RFCOMM_SABM`/`_UA`/`_DM`/`_DISC`/`_UIH`, `RFCOMM_PN`/`_MSC`,
-//! `struct rfcomm_pn`, `struct rfcomm_msc`, the `RFCOMM_V24_*` signal
-//! bits), and `net/bluetooth/rfcomm/core.c` for the wire-level encoding
-//! this header alone doesn't pin down: the Address/Control/MCC-type bit
-//! packing macros (`__addr`, `__ctrl`, `__mcc_type`, `__len8`/`__len16`),
-//! the FCS-8 table and its per-frame-type coverage (`__fcs`/`__fcs2`),
-//! and the credit-based flow control byte values (`0xf0`/`0xe0`) and
-//! placement.
+//! below (`RFCOMM_SABM`/`_UA`/`_DM`/`_DISC`/`_UIH`, `RFCOMM_PN`/`_MSC`/
+//! `_TEST`/`_RPN`/`_RLS`/`_FCON`/`_FCOFF`, `struct rfcomm_pn`/`_msc`/
+//! `_rpn`/`_rls`, the `RFCOMM_V24_*`/`RFCOMM_RPN_*` bits,
+//! `RFCOMM_MAX_CREDITS`), and `net/bluetooth/rfcomm/core.c` for the
+//! wire-level encoding this header alone doesn't pin down: the
+//! Address/Control/MCC-type bit packing macros (`__addr`, `__ctrl`,
+//! `__mcc_type`, `__len8`/`__len16`, `__rpn_line_settings`), the FCS-8
+//! table and its per-frame-type coverage (`__fcs`/`__fcs2`), the
+//! credit-based flow control byte values (`0xf0`/`0xe0`) and the
+//! dedicated credit-grant frame's exact shape (`rfcomm_send_credits`),
+//! `rfcomm_process_tx`'s replenishment low-water mark and ceiling, and
+//! `rfcomm_recv_rpn`'s field-by-field negotiation. RLS's `status` byte is
+//! kept opaque rather than decoded into named bits — neither
+//! `rfcomm.h`/`rfcomm/core.c` nor BlueZ's `monitor/rfcomm.c` name
+//! individual error bits.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 
 use crate::error::SerialDriverError;
-use crate::l2cap::L2capChannel;
+use crate::l2cap::{L2capChannel, L2capMux};
 
 const FRAME_SABM: u8 = 0x2f;
 const FRAME_DISC: u8 = 0x43;
@@ -34,7 +39,12 @@ const FRAME_UIH: u8 = 0xef;
 /// Poll/Final bit (Control field, bit 4).
 const PF_BIT: u8 = 0x10;
 
+const MCC_TEST: u8 = 0x08;
+const MCC_RLS: u8 = 0x14;
+const MCC_FCOFF: u8 = 0x18;
 const MCC_PN: u8 = 0x20;
+const MCC_RPN: u8 = 0x24;
+const MCC_FCON: u8 = 0x28;
 const MCC_MSC: u8 = 0x38;
 
 const V24_RTC: u8 = 0x04;
@@ -48,6 +58,39 @@ const DEFAULT_V24_SIGNALS: u8 = V24_RTC | V24_RTR | V24_DV;
 /// `RFCOMM_DEFAULT_CREDITS` (rfcomm.h) — the initial credit grant a `PN`
 /// exchange requests/accepts when credit-based flow control is enabled.
 const DEFAULT_CREDITS: u8 = 7;
+
+/// `RFCOMM_MAX_CREDITS` (rfcomm.h) — the ceiling this crate replenishes
+/// up to once CFC is enabled, distinct from [`DEFAULT_CREDITS`] (the
+/// initial `PN`-negotiated grant); matches `rfcomm_process_tx`
+/// (rfcomm/core.c), where `d->cfc` is fixed at this value once CFC is
+/// confirmed enabled.
+const RFCOMM_MAX_CREDITS: u8 = 40;
+
+/// `d->cfc >> 2` in `rfcomm_process_tx` — the rx-credit low-water mark
+/// that triggers sending more.
+const CREDIT_REPLENISH_THRESHOLD: u8 = RFCOMM_MAX_CREDITS >> 2;
+
+/// RPN defaults (rfcomm.h): the only line settings this crate (like the
+/// kernel's own `rfcomm_recv_rpn`) ever reports or accepts, since neither
+/// drives a real UART.
+const RFCOMM_RPN_BR_9600: u8 = 0x3;
+const RFCOMM_RPN_DATA_8: u8 = 0x3;
+const RFCOMM_RPN_STOP_1: u8 = 0;
+const RFCOMM_RPN_PARITY_NONE: u8 = 0x0;
+const RFCOMM_RPN_FLOW_NONE: u8 = 0x00;
+const RFCOMM_RPN_XON_CHAR: u8 = 0x11;
+const RFCOMM_RPN_XOFF_CHAR: u8 = 0x13;
+
+const RFCOMM_RPN_PM_BITRATE: u16 = 0x0001;
+const RFCOMM_RPN_PM_DATA: u16 = 0x0002;
+const RFCOMM_RPN_PM_STOP: u16 = 0x0004;
+const RFCOMM_RPN_PM_PARITY: u16 = 0x0008;
+const RFCOMM_RPN_PM_XON: u16 = 0x0020;
+const RFCOMM_RPN_PM_XOFF: u16 = 0x0040;
+const RFCOMM_RPN_PM_FLOW: u16 = 0x3F00;
+/// `RFCOMM_RPN_PM_ALL` — every field valid; what a 1-byte RPN query
+/// response reports (rfcomm/core.c's `rpn_out` path).
+const RFCOMM_RPN_PM_ALL: u16 = 0x3F7F;
 
 /// `flow_ctrl` value in a `PN` command requesting CBFC (rfcomm/core.c:
 /// `rfcomm_send_pn`, confirmed via `rfcomm_apply_pn`'s matching check).
@@ -223,6 +266,12 @@ struct DecodedFrame {
     frame_type: u8,
     pf: bool,
     info: Vec<u8>,
+    /// A trailing credit octet (credit-based flow control): present on
+    /// any UIH frame with `PF=1`, sitting *outside* the Length-declared
+    /// `info` region, right before the FCS — `rfcomm_send_credits`
+    /// (rfcomm/core.c) always declares `Length=0` even though one more
+    /// byte (the credit count) still follows.
+    credit: Option<u8>,
 }
 
 fn decode_frame(bytes: &[u8]) -> Result<DecodedFrame, SerialDriverError> {
@@ -244,7 +293,14 @@ fn decode_frame(bytes: &[u8]) -> Result<DecodedFrame, SerialDriverError> {
     let info = bytes
         .get(info_start..info_start + info_len)
         .ok_or_else(too_short)?;
-    let received_fcs = *bytes.get(info_start + info_len).ok_or_else(too_short)?;
+    let after_info = info_start + info_len;
+
+    let credit_bearing = frame_type == FRAME_UIH && pf;
+    let credit = credit_bearing
+        .then(|| bytes.get(after_info).copied().ok_or_else(too_short))
+        .transpose()?;
+    let fcs_pos = after_info + usize::from(credit_bearing);
+    let received_fcs = *bytes.get(fcs_pos).ok_or_else(too_short)?;
 
     let fcs_span_end = if frame_type == FRAME_UIH {
         2
@@ -264,7 +320,19 @@ fn decode_frame(bytes: &[u8]) -> Result<DecodedFrame, SerialDriverError> {
         frame_type,
         pf,
         info: info.to_vec(),
+        credit,
     })
+}
+
+/// A dedicated credit grant (rfcomm/core.c `rfcomm_send_credits`): a
+/// data-free UIH frame with `PF=1` and `Length=0`, plus one trailing
+/// credit-count byte before the FCS — see [`DecodedFrame::credit`].
+fn encode_credit_frame(dlci: u8, cr: bool, credits: u8) -> Vec<u8> {
+    let addr = encode_address(dlci, cr);
+    let ctrl = encode_control(FRAME_UIH, true);
+    let len = 0x01u8; // __len8(0)
+    let fcs = fcs_byte(&[addr, ctrl]);
+    vec![addr, ctrl, len, credits, fcs]
 }
 
 /// MCC Type field (rfcomm/core.c `__mcc_type`): EA=bit0 (always 1),
@@ -363,17 +431,247 @@ fn decode_msc(bytes: &[u8]) -> Option<(u8, u8)> {
     Some((decode_address(addr_byte).0, v24_sig))
 }
 
+/// `struct rfcomm_rls` (rfcomm.h): the `dlci` field is address-byte-shaped
+/// like [`encode_msc`]'s. `status` is an opaque byte — neither
+/// `rfcomm.h`/`rfcomm/core.c` nor BlueZ's `monitor/rfcomm.c` (whose
+/// `GET_ERROR` macro just masks `& 0x0f`) name individual error bits, so
+/// this crate reports/echoes it verbatim rather than inventing names for
+/// bits it can't verify.
+fn encode_rls(dlci: u8, status: u8) -> [u8; 2] {
+    [encode_address(dlci, true), status]
+}
+
+fn decode_rls(bytes: &[u8]) -> Option<(u8, u8)> {
+    let &[addr_byte, status] = bytes.get(0..2)? else {
+        return None;
+    };
+    Some((decode_address(addr_byte).0, status))
+}
+
+/// RFCOMM line settings (`RPN`, `struct rfcomm_rpn` in rfcomm.h): 8 bytes
+/// — `dlci`, `bit_rate`, a packed `line_settings` byte
+/// (`__rpn_line_settings`: `data_bits` bits0-1, `stop_bits` bit2,
+/// `parity` bits3-5), `flow_ctrl`, `xon_char`, `xoff_char`, then a
+/// little-endian `param_mask`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RpnSettings {
+    /// `RFCOMM_RPN_BR_*` (rfcomm.h): a baud-rate code, not a raw bps value.
+    pub bit_rate: u8,
+    /// `RFCOMM_RPN_DATA_*`: data bits per character.
+    pub data_bits: u8,
+    /// `RFCOMM_RPN_STOP_*`: stop bits.
+    pub stop_bits: u8,
+    /// `RFCOMM_RPN_PARITY_*`.
+    pub parity: u8,
+    /// `RFCOMM_RPN_FLOW_*`.
+    pub flow_ctrl: u8,
+    /// The XON flow-control character.
+    pub xon_char: u8,
+    /// The XOFF flow-control character.
+    pub xoff_char: u8,
+    /// `RFCOMM_RPN_PM_*` bits: which fields above are meaningful.
+    pub param_mask: u16,
+}
+
+fn encode_rpn(dlci: u8, s: RpnSettings) -> [u8; 8] {
+    let line_settings = (s.data_bits & 0x3) | ((s.stop_bits & 0x1) << 2) | ((s.parity & 0x7) << 3);
+    let mask = s.param_mask.to_le_bytes();
+    [
+        dlci,
+        s.bit_rate,
+        line_settings,
+        s.flow_ctrl,
+        s.xon_char,
+        s.xoff_char,
+        mask[0],
+        mask[1],
+    ]
+}
+
+fn decode_rpn_full(bytes: &[u8]) -> Option<(u8, RpnSettings)> {
+    let &[
+        dlci,
+        bit_rate,
+        line_settings,
+        flow_ctrl,
+        xon_char,
+        xoff_char,
+        m0,
+        m1,
+    ] = bytes.get(0..8)?
+    else {
+        return None;
+    };
+    Some((
+        dlci,
+        RpnSettings {
+            bit_rate,
+            data_bits: line_settings & 0x3,
+            stop_bits: (line_settings >> 2) & 0x1,
+            parity: (line_settings >> 3) & 0x7,
+            flow_ctrl,
+            xon_char,
+            xoff_char,
+            param_mask: u16::from_le_bytes([m0, m1]),
+        },
+    ))
+}
+
+/// The only line settings this crate (like the kernel's own
+/// `rfcomm_recv_rpn`) ever reports or accepts — neither drives a real
+/// UART, the same honesty stance as `NullSensor`/`Null*` radios elsewhere
+/// in the workspace.
+fn rpn_defaults() -> RpnSettings {
+    RpnSettings {
+        bit_rate: RFCOMM_RPN_BR_9600,
+        data_bits: RFCOMM_RPN_DATA_8,
+        stop_bits: RFCOMM_RPN_STOP_1,
+        parity: RFCOMM_RPN_PARITY_NONE,
+        flow_ctrl: RFCOMM_RPN_FLOW_NONE,
+        xon_char: RFCOMM_RPN_XON_CHAR,
+        xoff_char: RFCOMM_RPN_XOFF_CHAR,
+        param_mask: RFCOMM_RPN_PM_ALL,
+    }
+}
+
+/// One field of `rfcomm_recv_rpn`'s negotiation rule, applied identically
+/// to every RPN field: unset in `requested_mask`, stays `0` (matching the
+/// kernel, which only initializes fields it's asked about); set and
+/// already `default`, accepted as-is; set but different, corrected to
+/// `default` with its bit cleared in `*out_mask`.
+fn negotiate_rpn_field(
+    out_mask: &mut u16,
+    mask_bit: u16,
+    requested_mask: u16,
+    requested: u8,
+    default: u8,
+) -> u8 {
+    if requested_mask & mask_bit == 0 {
+        return 0;
+    }
+    if requested == default {
+        requested
+    } else {
+        *out_mask ^= mask_bit;
+        default
+    }
+}
+
+fn negotiate_rpn(requested: RpnSettings) -> RpnSettings {
+    let d = rpn_defaults();
+    let mut param_mask = RFCOMM_RPN_PM_ALL;
+    let field = |out_mask: &mut u16, mask_bit, requested_field, default| {
+        negotiate_rpn_field(
+            out_mask,
+            mask_bit,
+            requested.param_mask,
+            requested_field,
+            default,
+        )
+    };
+
+    let bit_rate = field(
+        &mut param_mask,
+        RFCOMM_RPN_PM_BITRATE,
+        requested.bit_rate,
+        d.bit_rate,
+    );
+    let data_bits = field(
+        &mut param_mask,
+        RFCOMM_RPN_PM_DATA,
+        requested.data_bits,
+        d.data_bits,
+    );
+    let stop_bits = field(
+        &mut param_mask,
+        RFCOMM_RPN_PM_STOP,
+        requested.stop_bits,
+        d.stop_bits,
+    );
+    let parity = field(
+        &mut param_mask,
+        RFCOMM_RPN_PM_PARITY,
+        requested.parity,
+        d.parity,
+    );
+    let flow_ctrl = field(
+        &mut param_mask,
+        RFCOMM_RPN_PM_FLOW,
+        requested.flow_ctrl,
+        d.flow_ctrl,
+    );
+    let xon_char = field(
+        &mut param_mask,
+        RFCOMM_RPN_PM_XON,
+        requested.xon_char,
+        d.xon_char,
+    );
+    let xoff_char = field(
+        &mut param_mask,
+        RFCOMM_RPN_PM_XOFF,
+        requested.xoff_char,
+        d.xoff_char,
+    );
+
+    RpnSettings {
+        bit_rate,
+        data_bits,
+        stop_bits,
+        parity,
+        flow_ctrl,
+        xon_char,
+        xoff_char,
+        param_mask,
+    }
+}
+
+/// Builds an `RPN` response for `payload` — either form of an incoming
+/// `RPN` command: a 1-byte query (just the address byte), answered with
+/// [`rpn_defaults`], or a full 8-byte settings request, answered via
+/// [`negotiate_rpn`] (`rfcomm_recv_rpn`'s own `len == 1` branch).
+fn build_rpn_response(payload: &[u8]) -> Option<(u8, RpnSettings)> {
+    if payload.len() == 1 {
+        let &dlci = payload.first()?;
+        return Some((decode_address(dlci).0, rpn_defaults()));
+    }
+    let (dlci, requested) = decode_rpn_full(payload)?;
+    Some((dlci, negotiate_rpn(requested)))
+}
+
+/// The response payload for an unsolicited peer-initiated MCC command
+/// this crate always answers automatically (GSM 07.10 expects a prompt
+/// response to `TEST`/`FCON`/`FCOFF`/`RLS`/`RPN`) — `None` for anything
+/// else (a response to something *we* sent, or an MCC type this crate
+/// doesn't auto-handle).
+fn build_mcc_auto_response(cmd_type: u8, payload: &[u8]) -> Option<Vec<u8>> {
+    match cmd_type {
+        MCC_TEST => Some(payload.to_vec()),
+        MCC_FCON | MCC_FCOFF => Some(Vec::new()),
+        MCC_RLS => {
+            let (dlci, status) = decode_rls(payload)?;
+            Some(encode_rls(dlci, status).to_vec())
+        }
+        MCC_RPN => {
+            let (dlci, settings) = build_rpn_response(payload)?;
+            Some(encode_rpn(dlci, settings).to_vec())
+        }
+        _ => None,
+    }
+}
+
 fn send_frame<T: Read + Write>(
-    l2cap: &mut L2capChannel<'_, T>,
+    mux: &mut L2capMux<'_, T>,
+    channel: &L2capChannel,
     frame: &[u8],
 ) -> Result<(), SerialDriverError> {
-    l2cap.send(frame)
+    mux.send(channel, frame)
 }
 
 fn recv_frame<T: Read + Write>(
-    l2cap: &mut L2capChannel<'_, T>,
+    mux: &mut L2capMux<'_, T>,
+    channel: &L2capChannel,
 ) -> Result<DecodedFrame, SerialDriverError> {
-    let payload = l2cap.recv()?;
+    let payload = mux.recv(channel)?;
     decode_frame(&payload)
 }
 
@@ -391,25 +689,29 @@ fn addr_cr(initiator: bool, frame_type: u8) -> bool {
     }
 }
 
+/// A data DLC's DLCI, given the server channel it was opened on.
 /// `__session_dir(s) = s->initiator ? 0x00 : 0x01` (rfcomm/core.c) — the
-/// direction bit folded into a data DLCI (`__dlci(dir, chn)`) by
-/// whichever side actually originates that channel. This crate only
-/// supports the session initiator originating the (single) data
-/// channel, so it's always `session_dir(true) = 0` in practice; the
-/// acceptor never independently recomputes it — it just echoes back
-/// whatever DLCI arrived in the initiator's SABM.
-fn session_dir(initiator: bool) -> u8 {
-    u8::from(!initiator)
+/// direction bit folded into a DLCI (`__dlci(dir, chn)`) by whichever
+/// side actually originates that channel. This crate only supports the
+/// session initiator originating a data channel, so that bit is always
+/// `0`, fixed by *who originated the channel* — not by which side
+/// (initiator or acceptor) happens to be calling `send`/`recv`/
+/// `close_channel`/`is_channel_open` right now; the acceptor never
+/// independently recomputes it either, it just echoes back whatever
+/// DLCI arrived in the initiator's SABM.
+fn dlci_for_server_channel(server_channel: u8) -> u8 {
+    server_channel << 1
 }
 
 fn await_u_frame<T: Read + Write>(
-    l2cap: &mut L2capChannel<'_, T>,
+    mux: &mut L2capMux<'_, T>,
+    channel: &L2capChannel,
     initiator: bool,
     expected_dlci: u8,
     expected_type: u8,
 ) -> Result<(), SerialDriverError> {
     for _ in 0..MAX_FRAME_ROUNDS {
-        let frame = recv_frame(l2cap)?;
+        let frame = recv_frame(mux, channel)?;
         if frame.dlci != expected_dlci {
             continue;
         }
@@ -436,45 +738,56 @@ fn await_u_frame<T: Read + Write>(
     ))
 }
 
-/// An established RFCOMM multiplexer session (DLCI 0 already up) over an
-/// [`L2capChannel`], plus at most one open data DLC at a time.
-pub struct RfcommSession<'a, T> {
-    l2cap: L2capChannel<'a, T>,
-    initiator: bool,
+/// Per-DLC negotiated state: whether credit-based flow control is on for
+/// this DLC, and (only meaningful when it is) the outgoing/incoming
+/// credit balances — see [`RfcommSession::send`]/[`RfcommSession::recv`].
+struct DlcState {
     cfc_enabled: bool,
-    dlci: Option<u8>,
     tx_credits: u8,
+    rx_credits: u8,
+}
+
+/// An established RFCOMM multiplexer session (DLCI 0 already up) over an
+/// [`L2capChannel`], with any number of concurrently open data DLCs.
+pub struct RfcommSession<'a, T> {
+    mux: L2capMux<'a, T>,
+    channel: L2capChannel,
+    initiator: bool,
+    dlcs: HashMap<u8, DlcState>,
 }
 
 impl<'a, T: Read + Write> RfcommSession<'a, T> {
-    /// Brings up the multiplexer control channel (DLCI 0): SABM/UA in
-    /// the direction dictated by `initiator` (`true` if this device
-    /// opened the underlying L2CAP channel, `false` if it accepted it —
-    /// the two ends of a session must agree, since it fixes every
-    /// subsequent frame's Address-byte C/R for the session's lifetime).
+    /// Brings up the multiplexer control channel (DLCI 0) on `channel`
+    /// (an already-connected L2CAP channel from `mux`): SABM/UA in the
+    /// direction dictated by `initiator` (`true` if this device opened
+    /// the underlying L2CAP channel, `false` if it accepted it — the two
+    /// ends of a session must agree, since it fixes every subsequent
+    /// frame's Address-byte C/R for the session's lifetime).
     pub fn open(
-        mut l2cap: L2capChannel<'a, T>,
+        mut mux: L2capMux<'a, T>,
+        channel: L2capChannel,
         initiator: bool,
     ) -> Result<Self, SerialDriverError> {
         if initiator {
             send_frame(
-                &mut l2cap,
+                &mut mux,
+                &channel,
                 &encode_u_frame(0, addr_cr(initiator, FRAME_SABM), FRAME_SABM, true),
             )?;
-            await_u_frame(&mut l2cap, initiator, 0, FRAME_UA)?;
+            await_u_frame(&mut mux, &channel, initiator, 0, FRAME_UA)?;
         } else {
-            await_u_frame(&mut l2cap, initiator, 0, FRAME_SABM)?;
+            await_u_frame(&mut mux, &channel, initiator, 0, FRAME_SABM)?;
             send_frame(
-                &mut l2cap,
+                &mut mux,
+                &channel,
                 &encode_u_frame(0, addr_cr(initiator, FRAME_UA), FRAME_UA, true),
             )?;
         }
         Ok(Self {
-            l2cap,
+            mux,
+            channel,
             initiator,
-            cfc_enabled: false,
-            dlci: None,
-            tx_credits: 0,
+            dlcs: HashMap::new(),
         })
     }
 
@@ -485,49 +798,75 @@ impl<'a, T: Read + Write> RfcommSession<'a, T> {
         payload: &[u8],
     ) -> Result<(), SerialDriverError> {
         let mcc = encode_mcc(cr, cmd_type, payload);
-        let frame = encode_uih_frame(0, addr_cr(self.initiator, FRAME_UIH), true, &mcc);
-        send_frame(&mut self.l2cap, &frame)
+        // `PF=0`: credit-based flow control's credit octet is the only
+        // meaning `PF=1` ever carries on a UIH frame in this profile
+        // (rfcomm/core.c never sets it on an MCC send), and MCC exchange
+        // (DLCI 0) doesn't use CFC at all.
+        let frame = encode_uih_frame(0, addr_cr(self.initiator, FRAME_UIH), false, &mcc);
+        send_frame(&mut self.mux, &self.channel, &frame)
     }
 
-    fn await_mcc_response(&mut self, cmd_type: u8) -> Result<Vec<u8>, SerialDriverError> {
+    /// Reads the next frame, first transparently answering it if it's an
+    /// unsolicited peer-initiated `TEST`/`FCON`/`FCOFF`/`RLS`/`RPN`
+    /// command (GSM 07.10 expects a prompt response) — every DLCI-0
+    /// frame-wait loop in this module routes through this so a peer
+    /// issuing one of these mid-exchange is never left hanging,
+    /// regardless of what that loop is itself waiting for.
+    fn recv_frame_answering_mcc(&mut self) -> Result<DecodedFrame, SerialDriverError> {
+        let frame = recv_frame(&mut self.mux, &self.channel)?;
+        debug_assert_eq!(
+            frame.credit.is_some(),
+            frame.pf && frame.frame_type == FRAME_UIH,
+            "a credit octet is present if and only if PF=1 on a UIH frame"
+        );
+        if frame.dlci == 0
+            && frame.frame_type == FRAME_UIH
+            && let Some((cmd_type, true, payload)) = decode_mcc(&frame.info)
+            && let Some(response) = build_mcc_auto_response(cmd_type, payload)
+        {
+            self.send_mcc(false, cmd_type, &response)?;
+        }
+        Ok(frame)
+    }
+
+    /// Waits on DLCI 0 for an MCC of `want_type` whose C/R bit is
+    /// `want_cr` (`true` for a command, `false` for a response) and
+    /// whose payload `decode`s, skipping (not erroring on) a matching
+    /// MCC whose payload doesn't — the shared shape behind
+    /// [`Self::await_mcc_response`]/[`Self::await_pn_request`].
+    fn await_mcc<Out>(
+        &mut self,
+        want_type: u8,
+        want_cr: bool,
+        decode: impl Fn(&[u8]) -> Option<Out>,
+    ) -> Result<Out, SerialDriverError> {
         for _ in 0..MAX_FRAME_ROUNDS {
-            let frame = recv_frame(&mut self.l2cap)?;
+            let frame = self.recv_frame_answering_mcc()?;
             if frame.dlci != 0 || frame.frame_type != FRAME_UIH {
                 continue;
             }
             let Some((got_type, cr, payload)) = decode_mcc(&frame.info) else {
                 continue;
             };
-            if got_type != cmd_type || cr {
+            if got_type != want_type || cr != want_cr {
                 continue;
             }
-            return Ok(payload.to_vec());
+            let Some(value) = decode(payload) else {
+                continue;
+            };
+            return Ok(value);
         }
-        Err(SerialDriverError::Malformed(
-            "too many RFCOMM frames waiting for an MCC response".into(),
-        ))
+        Err(SerialDriverError::Malformed(format!(
+            "too many RFCOMM frames waiting for MCC type {want_type:#04x}"
+        )))
+    }
+
+    fn await_mcc_response(&mut self, cmd_type: u8) -> Result<Vec<u8>, SerialDriverError> {
+        self.await_mcc(cmd_type, false, |payload| Some(payload.to_vec()))
     }
 
     fn await_pn_request(&mut self) -> Result<PnParams, SerialDriverError> {
-        for _ in 0..MAX_FRAME_ROUNDS {
-            let frame = recv_frame(&mut self.l2cap)?;
-            if frame.dlci != 0 || frame.frame_type != FRAME_UIH {
-                continue;
-            }
-            let Some((cmd_type, cr, payload)) = decode_mcc(&frame.info) else {
-                continue;
-            };
-            if cmd_type != MCC_PN || !cr {
-                continue;
-            }
-            let Some(pn) = decode_pn(payload) else {
-                continue;
-            };
-            return Ok(pn);
-        }
-        Err(SerialDriverError::Malformed(
-            "too many RFCOMM frames waiting for a PN request".into(),
-        ))
+        self.await_mcc(MCC_PN, true, decode_pn)
     }
 
     fn request_pn(&mut self, dlci: u8) -> Result<PnParams, SerialDriverError> {
@@ -558,7 +897,7 @@ impl<'a, T: Read + Write> RfcommSession<'a, T> {
             if got_response && answered_peer {
                 return Ok(());
             }
-            let frame = recv_frame(&mut self.l2cap)?;
+            let frame = self.recv_frame_answering_mcc()?;
             if frame.dlci != 0 || frame.frame_type != FRAME_UIH {
                 continue;
             }
@@ -589,7 +928,8 @@ impl<'a, T: Read + Write> RfcommSession<'a, T> {
 
     /// Opens a data channel to `server_channel` (initiator role only —
     /// see the module doc's scope note): `PN` negotiation, then
-    /// SABM/UA, then MSC.
+    /// SABM/UA, then MSC. Any number of these can be open at once, each
+    /// on its own `server_channel`.
     pub fn open_channel(&mut self, server_channel: u8) -> Result<(), SerialDriverError> {
         if !self.initiator {
             return Err(SerialDriverError::Malformed(
@@ -602,31 +942,41 @@ impl<'a, T: Read + Write> RfcommSession<'a, T> {
                 "RFCOMM server channel {server_channel} is out of the valid 1-30 range"
             )));
         }
-        if self.dlci.is_some() {
-            return Err(SerialDriverError::Malformed(
-                "an RFCOMM data channel is already open on this session".into(),
-            ));
+        let dlci = dlci_for_server_channel(server_channel);
+        if self.dlcs.contains_key(&dlci) {
+            return Err(SerialDriverError::Malformed(format!(
+                "RFCOMM server channel {server_channel} is already open on this session"
+            )));
         }
-        let dlci = (server_channel << 1) | session_dir(self.initiator);
 
         let peer_pn = self.request_pn(dlci)?;
-        self.cfc_enabled = peer_pn.flow_ctrl == PN_FLOW_CTRL_CFC_ACCEPT;
-        self.tx_credits = if self.cfc_enabled { peer_pn.credits } else { 0 };
+        let cfc_enabled = peer_pn.flow_ctrl == PN_FLOW_CTRL_CFC_ACCEPT;
+        let tx_credits = if cfc_enabled { peer_pn.credits } else { 0 };
+        let rx_credits = if cfc_enabled { DEFAULT_CREDITS } else { 0 };
 
         send_frame(
-            &mut self.l2cap,
+            &mut self.mux,
+            &self.channel,
             &encode_u_frame(dlci, addr_cr(self.initiator, FRAME_SABM), FRAME_SABM, true),
         )?;
-        await_u_frame(&mut self.l2cap, self.initiator, dlci, FRAME_UA)?;
+        await_u_frame(&mut self.mux, &self.channel, self.initiator, dlci, FRAME_UA)?;
 
         self.exchange_msc(dlci)?;
-        self.dlci = Some(dlci);
+        self.dlcs.insert(
+            dlci,
+            DlcState {
+                cfc_enabled,
+                tx_credits,
+                rx_credits,
+            },
+        );
         Ok(())
     }
 
     /// Accepts an incoming data channel (acceptor role only): waits for
     /// `PN`, accepts it, waits for SABM, replies UA, then MSC. Returns
-    /// the server channel number the peer requested.
+    /// the server channel number the peer requested. Callable
+    /// repeatedly to accept several concurrently open data channels.
     pub fn accept_channel(&mut self) -> Result<u8, SerialDriverError> {
         if self.initiator {
             return Err(SerialDriverError::Malformed(
@@ -634,17 +984,17 @@ impl<'a, T: Read + Write> RfcommSession<'a, T> {
                     .into(),
             ));
         }
-        if self.dlci.is_some() {
-            return Err(SerialDriverError::Malformed(
-                "an RFCOMM data channel is already open on this session".into(),
-            ));
-        }
 
         let peer_pn = self.await_pn_request()?;
         let dlci = peer_pn.dlci;
+        if self.dlcs.contains_key(&dlci) {
+            return Err(SerialDriverError::Malformed(format!(
+                "RFCOMM DLCI {dlci} is already open on this session"
+            )));
+        }
         let cfc_enabled = peer_pn.flow_ctrl == PN_FLOW_CTRL_CFC_REQUEST;
-        self.cfc_enabled = cfc_enabled;
-        self.tx_credits = if cfc_enabled { peer_pn.credits } else { 0 };
+        let tx_credits = if cfc_enabled { peer_pn.credits } else { 0 };
+        let rx_credits = if cfc_enabled { DEFAULT_CREDITS } else { 0 };
 
         let response = PnParams {
             dlci,
@@ -661,62 +1011,95 @@ impl<'a, T: Read + Write> RfcommSession<'a, T> {
         };
         self.send_mcc(false, MCC_PN, &encode_pn(response))?;
 
-        await_u_frame(&mut self.l2cap, self.initiator, dlci, FRAME_SABM)?;
+        await_u_frame(
+            &mut self.mux,
+            &self.channel,
+            self.initiator,
+            dlci,
+            FRAME_SABM,
+        )?;
         send_frame(
-            &mut self.l2cap,
+            &mut self.mux,
+            &self.channel,
             &encode_u_frame(dlci, addr_cr(self.initiator, FRAME_UA), FRAME_UA, true),
         )?;
 
         self.exchange_msc(dlci)?;
-        self.dlci = Some(dlci);
+        self.dlcs.insert(
+            dlci,
+            DlcState {
+                cfc_enabled,
+                tx_credits,
+                rx_credits,
+            },
+        );
         Ok(dlci >> 1)
     }
 
-    /// The open data DLC's server channel number, if any.
-    pub fn open_server_channel(&self) -> Option<u8> {
-        self.dlci.map(|dlci| dlci >> 1)
+    /// Whether a data channel is currently open for `server_channel`.
+    pub fn is_channel_open(&self, server_channel: u8) -> bool {
+        let dlci = dlci_for_server_channel(server_channel);
+        self.dlcs.contains_key(&dlci)
     }
 
-    /// Sends one UIH data frame on the open data channel. Always sends
-    /// with P/F=0 and no credit byte, matching the kernel's own TX path
-    /// (`rfcomm_process_tx`) — a credit grant is a wholly separate,
-    /// zero-payload frame this crate doesn't send (see the module doc's
-    /// scope note on steady-state credit replenishment).
-    pub fn send(&mut self, payload: &[u8]) -> Result<(), SerialDriverError> {
-        let dlci = self
-            .dlci
-            .ok_or_else(|| SerialDriverError::Malformed("no RFCOMM data channel is open".into()))?;
-        if self.cfc_enabled {
-            if self.tx_credits == 0 {
+    /// Sends one UIH data frame on the `server_channel` data DLC. Always
+    /// sends with P/F=0 and no credit byte, matching the kernel's own TX
+    /// path (`rfcomm_process_tx`) — a credit grant is always its own,
+    /// data-free frame (see [`Self::recv`]).
+    pub fn send(&mut self, server_channel: u8, payload: &[u8]) -> Result<(), SerialDriverError> {
+        let dlci = dlci_for_server_channel(server_channel);
+        let dlc = self.dlcs.get_mut(&dlci).ok_or_else(|| {
+            SerialDriverError::Malformed(format!(
+                "no RFCOMM data channel open for server channel {server_channel}"
+            ))
+        })?;
+        if dlc.cfc_enabled {
+            if dlc.tx_credits == 0 {
                 return Err(SerialDriverError::CommandFailed(
-                    "no RFCOMM credits available to send (no replenishment beyond the initial PN grant)".into(),
+                    "no RFCOMM credits available to send".into(),
                 ));
             }
-            self.tx_credits -= 1;
+            dlc.tx_credits -= 1;
         }
         let frame = encode_uih_frame(dlci, addr_cr(self.initiator, FRAME_UIH), false, payload);
-        send_frame(&mut self.l2cap, &frame)
+        send_frame(&mut self.mux, &self.channel, &frame)
     }
 
-    /// Waits for the next UIH data frame on the open data channel,
-    /// skipping unrelated traffic. If the peer sends DISC for this
+    /// Waits for the next UIH data frame on the `server_channel` data
+    /// DLC, skipping unrelated traffic (including data for any *other*
+    /// open DLC — this doesn't drain it, just skips past it, matching
+    /// [`crate::l2cap::L2capMux::recv`]'s own per-channel behavior; poll
+    /// each open channel separately). If the peer sends DISC for this
     /// channel while waiting, replies UA and returns an error — the
     /// channel is closed either way afterward.
-    pub fn recv(&mut self) -> Result<Vec<u8>, SerialDriverError> {
-        let dlci = self
-            .dlci
-            .ok_or_else(|| SerialDriverError::Malformed("no RFCOMM data channel is open".into()))?;
+    ///
+    /// Also handles credit-based flow control both ways: a credit octet
+    /// on any frame (`PF=1`) is added to this DLC's outgoing credit
+    /// balance regardless of whether that frame also carried data; once
+    /// enough real data frames have been received since the last grant
+    /// (tracked via the same low-water mark `rfcomm_process_tx` itself
+    /// uses), this crate sends a grant of its own before returning. A
+    /// pure credit-grant frame (no data) is absorbed and the loop
+    /// continues rather than returning an empty payload.
+    pub fn recv(&mut self, server_channel: u8) -> Result<Vec<u8>, SerialDriverError> {
+        let dlci = dlci_for_server_channel(server_channel);
+        if !self.dlcs.contains_key(&dlci) {
+            return Err(SerialDriverError::Malformed(format!(
+                "no RFCOMM data channel open for server channel {server_channel}"
+            )));
+        }
         for _ in 0..MAX_FRAME_ROUNDS {
-            let frame = recv_frame(&mut self.l2cap)?;
+            let frame = self.recv_frame_answering_mcc()?;
             if frame.dlci != dlci {
                 continue;
             }
             if frame.frame_type == FRAME_DISC {
                 send_frame(
-                    &mut self.l2cap,
+                    &mut self.mux,
+                    &self.channel,
                     &encode_u_frame(dlci, addr_cr(self.initiator, FRAME_UA), FRAME_UA, true),
                 )?;
-                self.dlci = None;
+                self.dlcs.remove(&dlci);
                 return Err(SerialDriverError::CommandFailed(
                     "peer closed the RFCOMM data channel".into(),
                 ));
@@ -724,50 +1107,126 @@ impl<'a, T: Read + Write> RfcommSession<'a, T> {
             if frame.frame_type != FRAME_UIH {
                 continue;
             }
-            let mut info = frame.info;
-            if frame.pf {
-                if info.is_empty() {
-                    return Err(SerialDriverError::Malformed(
-                        "credit-bearing RFCOMM frame missing its credit byte".into(),
-                    ));
-                }
-                info.remove(0);
+            let dlc = self
+                .dlcs
+                .get_mut(&dlci)
+                .expect("checked contains_key above; not removed since (DISC returns early)");
+            if let Some(credit) = frame.credit {
+                dlc.tx_credits = dlc.tx_credits.saturating_add(credit);
             }
-            return Ok(info);
+            if frame.info.is_empty() {
+                continue; // a pure credit grant, not real data
+            }
+            if dlc.cfc_enabled {
+                dlc.rx_credits = dlc.rx_credits.saturating_sub(1);
+                if dlc.rx_credits <= CREDIT_REPLENISH_THRESHOLD {
+                    debug_assert!(
+                        dlc.rx_credits <= RFCOMM_MAX_CREDITS,
+                        "rx_credits only ever counts down from RFCOMM_MAX_CREDITS"
+                    );
+                    let grant = RFCOMM_MAX_CREDITS - dlc.rx_credits;
+                    dlc.rx_credits = RFCOMM_MAX_CREDITS;
+                    let credit_frame =
+                        encode_credit_frame(dlci, addr_cr(self.initiator, FRAME_UIH), grant);
+                    send_frame(&mut self.mux, &self.channel, &credit_frame)?;
+                }
+            }
+            return Ok(frame.info);
         }
         Err(SerialDriverError::Malformed(
             "too many unrelated RFCOMM frames while waiting for channel data".into(),
         ))
     }
 
-    /// Closes the open data channel: DISC/UA on its DLCI.
-    pub fn close_channel(&mut self) -> Result<(), SerialDriverError> {
-        let dlci = self
-            .dlci
-            .ok_or_else(|| SerialDriverError::Malformed("no RFCOMM data channel is open".into()))?;
+    /// Sends an RFCOMM `TEST` command (loopback pattern check,
+    /// `rfcomm_send_test`) and returns the peer's echoed payload.
+    pub fn send_test(&mut self, pattern: &[u8]) -> Result<Vec<u8>, SerialDriverError> {
+        self.send_mcc(true, MCC_TEST, pattern)?;
+        self.await_mcc_response(MCC_TEST)
+    }
+
+    /// Queries the peer's current RFCOMM line settings (`RPN`, 1-byte
+    /// query form).
+    pub fn query_rpn(&mut self, dlci: u8) -> Result<RpnSettings, SerialDriverError> {
+        self.send_mcc(true, MCC_RPN, &[encode_address(dlci, true)])?;
+        let response = self.await_mcc_response(MCC_RPN)?;
+        decode_rpn_full(&response)
+            .map(|(_, settings)| settings)
+            .ok_or_else(|| SerialDriverError::Malformed("malformed RFCOMM RPN response".into()))
+    }
+
+    /// Requests new RFCOMM line settings for `dlci` and returns what the
+    /// peer actually accepted — a field it doesn't support comes back
+    /// corrected, with its bit cleared in the returned
+    /// [`RpnSettings::param_mask`], per GSM 07.10's own negotiation
+    /// semantics, not as an error.
+    pub fn set_rpn(
+        &mut self,
+        dlci: u8,
+        requested: RpnSettings,
+    ) -> Result<RpnSettings, SerialDriverError> {
+        self.send_mcc(true, MCC_RPN, &encode_rpn(dlci, requested))?;
+        let response = self.await_mcc_response(MCC_RPN)?;
+        decode_rpn_full(&response)
+            .map(|(_, settings)| settings)
+            .ok_or_else(|| SerialDriverError::Malformed("malformed RFCOMM RPN response".into()))
+    }
+
+    /// Reports RFCOMM line status (`RLS`) for `dlci` and waits for the
+    /// peer's acknowledgement (GSM 07.10 requires echoing it back;
+    /// verified against `rfcomm_recv_rls`'s `rfcomm_send_rls(s, 0, dlci,
+    /// rls->status)`).
+    pub fn send_rls(&mut self, dlci: u8, status: u8) -> Result<(), SerialDriverError> {
+        self.send_mcc(true, MCC_RLS, &encode_rls(dlci, status))?;
+        self.await_mcc_response(MCC_RLS).map(|_| ())
+    }
+
+    /// Sends an RFCOMM `FCON` (flow control on) command and waits for
+    /// the peer's acknowledgement.
+    pub fn send_fcon(&mut self) -> Result<(), SerialDriverError> {
+        self.send_mcc(true, MCC_FCON, &[])?;
+        self.await_mcc_response(MCC_FCON).map(|_| ())
+    }
+
+    /// Sends an RFCOMM `FCOFF` (flow control off) command and waits for
+    /// the peer's acknowledgement.
+    pub fn send_fcoff(&mut self) -> Result<(), SerialDriverError> {
+        self.send_mcc(true, MCC_FCOFF, &[])?;
+        self.await_mcc_response(MCC_FCOFF).map(|_| ())
+    }
+
+    /// Closes the `server_channel` data channel: DISC/UA on its DLCI.
+    pub fn close_channel(&mut self, server_channel: u8) -> Result<(), SerialDriverError> {
+        let dlci = dlci_for_server_channel(server_channel);
+        if !self.dlcs.contains_key(&dlci) {
+            return Err(SerialDriverError::Malformed(format!(
+                "no RFCOMM data channel open for server channel {server_channel}"
+            )));
+        }
         send_frame(
-            &mut self.l2cap,
+            &mut self.mux,
+            &self.channel,
             &encode_u_frame(dlci, addr_cr(self.initiator, FRAME_DISC), FRAME_DISC, true),
         )?;
-        await_u_frame(&mut self.l2cap, self.initiator, dlci, FRAME_UA)?;
-        self.dlci = None;
+        await_u_frame(&mut self.mux, &self.channel, self.initiator, dlci, FRAME_UA)?;
+        self.dlcs.remove(&dlci);
         Ok(())
     }
 
-    /// Closes the multiplexer session: DISC/UA on DLCI 0. The data
-    /// channel (if any) must already be closed via
-    /// [`Self::close_channel`].
+    /// Closes the multiplexer session: DISC/UA on DLCI 0. Every data
+    /// channel must already be closed via [`Self::close_channel`].
     pub fn close(mut self) -> Result<(), SerialDriverError> {
-        if self.dlci.is_some() {
+        if !self.dlcs.is_empty() {
             return Err(SerialDriverError::Malformed(
-                "close the RFCOMM data channel before closing the session".into(),
+                "close every RFCOMM data channel before closing the session".into(),
             ));
         }
         send_frame(
-            &mut self.l2cap,
+            &mut self.mux,
+            &self.channel,
             &encode_u_frame(0, addr_cr(self.initiator, FRAME_DISC), FRAME_DISC, true),
         )?;
-        await_u_frame(&mut self.l2cap, self.initiator, 0, FRAME_UA)?;
+        await_u_frame(&mut self.mux, &self.channel, self.initiator, 0, FRAME_UA)?;
         Ok(())
     }
 }
@@ -840,9 +1299,20 @@ mod tests {
     #[test]
     fn uih_frame_round_trips_with_a_long_information_field_using_2_byte_length() {
         let payload = vec![0xABu8; 200];
-        let frame = encode_uih_frame(1, true, true, &payload);
+        let frame = encode_uih_frame(1, true, false, &payload);
         let decoded = decode_frame(&frame).unwrap();
         assert_eq!(decoded.info, payload);
+    }
+
+    #[test]
+    fn uih_frame_with_pf_carries_a_trailing_credit_octet_outside_the_length_field() {
+        let frame = encode_credit_frame(3, true, 9);
+        let decoded = decode_frame(&frame).unwrap();
+        assert_eq!(decoded.dlci, 3);
+        assert_eq!(decoded.frame_type, FRAME_UIH);
+        assert!(decoded.pf);
+        assert!(decoded.info.is_empty());
+        assert_eq!(decoded.credit, Some(9));
     }
 
     #[test]
@@ -911,6 +1381,108 @@ mod tests {
     }
 
     #[test]
+    fn rls_round_trips_dlci_and_status() {
+        let encoded = encode_rls(5, 0x0e);
+        let (dlci, status) = decode_rls(&encoded).unwrap();
+        assert_eq!(dlci, 5);
+        assert_eq!(status, 0x0e);
+    }
+
+    fn sample_rpn(param_mask: u16) -> RpnSettings {
+        RpnSettings {
+            bit_rate: RFCOMM_RPN_BR_9600,
+            data_bits: RFCOMM_RPN_DATA_8,
+            stop_bits: RFCOMM_RPN_STOP_1,
+            parity: RFCOMM_RPN_PARITY_NONE,
+            flow_ctrl: RFCOMM_RPN_FLOW_NONE,
+            xon_char: RFCOMM_RPN_XON_CHAR,
+            xoff_char: RFCOMM_RPN_XOFF_CHAR,
+            param_mask,
+        }
+    }
+
+    #[test]
+    fn rpn_round_trips_all_fields() {
+        let settings = sample_rpn(RFCOMM_RPN_PM_ALL);
+        let encoded = encode_rpn(2, settings);
+        let (dlci, decoded) = decode_rpn_full(&encoded).unwrap();
+        assert_eq!(dlci, 2);
+        assert_eq!(decoded, settings);
+    }
+
+    #[test]
+    fn negotiate_rpn_accepts_a_request_matching_the_only_supported_values() {
+        let requested = sample_rpn(RFCOMM_RPN_PM_BITRATE | RFCOMM_RPN_PM_DATA);
+        let result = negotiate_rpn(requested);
+        assert_eq!(result.bit_rate, RFCOMM_RPN_BR_9600);
+        assert_eq!(result.data_bits, RFCOMM_RPN_DATA_8);
+        // Both requested fields matched, so neither bit is cleared.
+        assert_eq!(
+            result.param_mask,
+            RFCOMM_RPN_PM_ALL // untouched fields stay in the response mask
+        );
+    }
+
+    #[test]
+    fn negotiate_rpn_corrects_an_unsupported_value_and_clears_its_mask_bit() {
+        let mut requested = sample_rpn(RFCOMM_RPN_PM_BITRATE);
+        requested.bit_rate = 0x7; // RFCOMM_RPN_BR_115200, not the supported 9600
+        let result = negotiate_rpn(requested);
+        assert_eq!(result.bit_rate, RFCOMM_RPN_BR_9600);
+        assert_eq!(result.param_mask & RFCOMM_RPN_PM_BITRATE, 0);
+    }
+
+    #[test]
+    fn negotiate_rpn_leaves_unset_fields_at_zero() {
+        let requested = sample_rpn(RFCOMM_RPN_PM_STOP);
+        let result = negotiate_rpn(requested);
+        assert_eq!(result.bit_rate, 0);
+        assert_eq!(result.xon_char, 0);
+        assert_eq!(result.stop_bits, RFCOMM_RPN_STOP_1);
+    }
+
+    #[test]
+    fn build_rpn_response_answers_a_1_byte_query_with_defaults() {
+        let (dlci, settings) = build_rpn_response(&[encode_address(4, true)]).unwrap();
+        assert_eq!(dlci, 4);
+        assert_eq!(settings, rpn_defaults());
+    }
+
+    #[test]
+    fn build_mcc_auto_response_echoes_test_verbatim() {
+        let response = build_mcc_auto_response(MCC_TEST, b"ping").unwrap();
+        assert_eq!(response, b"ping");
+    }
+
+    #[test]
+    fn build_mcc_auto_response_is_empty_for_fcon_and_fcoff() {
+        assert_eq!(
+            build_mcc_auto_response(MCC_FCON, &[]).unwrap(),
+            Vec::<u8>::new()
+        );
+        assert_eq!(
+            build_mcc_auto_response(MCC_FCOFF, &[]).unwrap(),
+            Vec::<u8>::new()
+        );
+    }
+
+    #[test]
+    fn build_mcc_auto_response_echoes_rls_status_unmodified() {
+        let request = encode_rls(6, 0x02);
+        let response = build_mcc_auto_response(MCC_RLS, &request).unwrap();
+        assert_eq!(decode_rls(&response), Some((6, 0x02)));
+    }
+
+    #[test]
+    fn build_mcc_auto_response_is_none_for_pn_and_msc() {
+        // PN/MSC are only ever exchanged as part of an explicit channel
+        // open/accept, driven by request_pn/await_pn_request/exchange_msc
+        // directly — not auto-answered as unsolicited commands.
+        assert!(build_mcc_auto_response(MCC_PN, &[0u8; 8]).is_none());
+        assert!(build_mcc_auto_response(MCC_MSC, &encode_msc(1, DEFAULT_V24_SIGNALS)).is_none());
+    }
+
+    #[test]
     fn is_valid_server_channel_accepts_only_1_through_30() {
         assert!(!is_valid_server_channel(0));
         assert!(is_valid_server_channel(1));
@@ -922,7 +1494,7 @@ mod tests {
     // RFCOMM stack against a MockTransport. ---
 
     use crate::hci::HciController;
-    use crate::l2cap::{self, L2capChannel};
+    use crate::l2cap;
     use crate::serial_transport::mock::MockTransport;
 
     const ACL_HANDLE: u16 = 0x0042;
@@ -969,6 +1541,13 @@ mod tests {
         acl_packet(ACL_HANDLE, &l2cap_pdu(LOCAL_L2CAP_CID, payload))
     }
 
+    /// The shape of a frame *we* send: addressed to the peer's channel
+    /// (`REMOTE_L2CAP_CID`), unlike [`data_frame`] (inbound, addressed
+    /// to our own `LOCAL_L2CAP_CID`).
+    fn outbound_data_frame(payload: &[u8]) -> Vec<u8> {
+        acl_packet(ACL_HANDLE, &l2cap_pdu(REMOTE_L2CAP_CID, payload))
+    }
+
     /// Connection Response (success), Configuration Response (success),
     /// and Configuration Request (from the peer): enough for
     /// [`L2capChannel::connect`] to complete.
@@ -1008,7 +1587,7 @@ mod tests {
 
     fn peer_mcc_frame(peer_initiator: bool, cr: bool, cmd_type: u8, payload: &[u8]) -> Vec<u8> {
         let mcc = encode_mcc(cr, cmd_type, payload);
-        encode_uih_frame(0, addr_cr(peer_initiator, FRAME_UIH), true, &mcc)
+        encode_uih_frame(0, addr_cr(peer_initiator, FRAME_UIH), false, &mcc)
     }
 
     fn peer_data_frame(peer_initiator: bool, dlci: u8, payload: &[u8]) -> Vec<u8> {
@@ -1051,14 +1630,15 @@ mod tests {
 
         let mut transport = MockTransport::new(&inbound);
         let mut hci = HciController::new(&mut transport);
-        let l2cap = L2capChannel::connect(&mut hci, ACL_HANDLE, l2cap::PSM_RFCOMM).unwrap();
-        let mut session = RfcommSession::open(l2cap, true).unwrap();
+        let mut mux = l2cap::L2capMux::new(&mut hci, ACL_HANDLE);
+        let channel = mux.connect_channel(l2cap::PSM_RFCOMM).unwrap();
+        let mut session = RfcommSession::open(mux, channel, true).unwrap();
 
         session.open_channel(SERVER_CHANNEL).unwrap();
-        assert_eq!(session.open_server_channel(), Some(SERVER_CHANNEL));
-        assert_eq!(session.recv().unwrap(), b"hello rfcomm");
-        session.close_channel().unwrap();
-        assert_eq!(session.open_server_channel(), None);
+        assert!(session.is_channel_open(SERVER_CHANNEL));
+        assert_eq!(session.recv(SERVER_CHANNEL).unwrap(), b"hello rfcomm");
+        session.close_channel(SERVER_CHANNEL).unwrap();
+        assert!(!session.is_channel_open(SERVER_CHANNEL));
         session.close().unwrap();
     }
 
@@ -1130,14 +1710,15 @@ mod tests {
 
         let mut transport = MockTransport::new(&inbound);
         let mut hci = HciController::new(&mut transport);
-        let l2cap = L2capChannel::accept(&mut hci, ACL_HANDLE, l2cap::PSM_RFCOMM).unwrap();
-        let mut session = RfcommSession::open(l2cap, false).unwrap();
+        let mut mux = l2cap::L2capMux::new(&mut hci, ACL_HANDLE);
+        let channel = mux.accept_channel(l2cap::PSM_RFCOMM).unwrap();
+        let mut session = RfcommSession::open(mux, channel, false).unwrap();
 
         let accepted_channel = session.accept_channel().unwrap();
         assert_eq!(accepted_channel, SERVER_CHANNEL);
-        assert_eq!(session.recv().unwrap(), b"ping");
-        session.send(b"pong").unwrap();
-        session.close_channel().unwrap();
+        assert_eq!(session.recv(SERVER_CHANNEL).unwrap(), b"ping");
+        session.send(SERVER_CHANNEL, b"pong").unwrap();
+        session.close_channel(SERVER_CHANNEL).unwrap();
     }
 
     #[test]
@@ -1147,8 +1728,9 @@ mod tests {
 
         let mut transport = MockTransport::new(&inbound);
         let mut hci = HciController::new(&mut transport);
-        let l2cap = L2capChannel::connect(&mut hci, ACL_HANDLE, l2cap::PSM_RFCOMM).unwrap();
-        let mut session = RfcommSession::open(l2cap, true).unwrap();
+        let mut mux = l2cap::L2capMux::new(&mut hci, ACL_HANDLE);
+        let channel = mux.connect_channel(l2cap::PSM_RFCOMM).unwrap();
+        let mut session = RfcommSession::open(mux, channel, true).unwrap();
         assert!(matches!(
             session.open_channel(0),
             Err(SerialDriverError::Malformed(_))
@@ -1166,8 +1748,9 @@ mod tests {
 
         let mut transport = MockTransport::new(&inbound);
         let mut hci = HciController::new(&mut transport);
-        let l2cap = L2capChannel::accept(&mut hci, ACL_HANDLE, l2cap::PSM_RFCOMM).unwrap();
-        let mut session = RfcommSession::open(l2cap, false).unwrap();
+        let mut mux = l2cap::L2capMux::new(&mut hci, ACL_HANDLE);
+        let channel = mux.accept_channel(l2cap::PSM_RFCOMM).unwrap();
+        let mut session = RfcommSession::open(mux, channel, false).unwrap();
         assert!(matches!(
             session.open_channel(1),
             Err(SerialDriverError::Malformed(_))
@@ -1207,14 +1790,15 @@ mod tests {
 
         let mut transport = MockTransport::new(&inbound);
         let mut hci = HciController::new(&mut transport);
-        let l2cap = L2capChannel::connect(&mut hci, ACL_HANDLE, l2cap::PSM_RFCOMM).unwrap();
-        let mut session = RfcommSession::open(l2cap, true).unwrap();
+        let mut mux = l2cap::L2capMux::new(&mut hci, ACL_HANDLE);
+        let channel = mux.connect_channel(l2cap::PSM_RFCOMM).unwrap();
+        let mut session = RfcommSession::open(mux, channel, true).unwrap();
         session.open_channel(SERVER_CHANNEL).unwrap();
 
-        session.send(b"one").unwrap();
-        session.send(b"two").unwrap();
+        session.send(SERVER_CHANNEL, b"one").unwrap();
+        session.send(SERVER_CHANNEL, b"two").unwrap();
         assert!(matches!(
-            session.send(b"three"),
+            session.send(SERVER_CHANNEL, b"three"),
             Err(SerialDriverError::CommandFailed(_))
         ));
     }
@@ -1226,11 +1810,281 @@ mod tests {
 
         let mut transport = MockTransport::new(&inbound);
         let mut hci = HciController::new(&mut transport);
-        let l2cap = L2capChannel::connect(&mut hci, ACL_HANDLE, l2cap::PSM_RFCOMM).unwrap();
-        let mut session = RfcommSession::open(l2cap, true).unwrap();
+        let mut mux = l2cap::L2capMux::new(&mut hci, ACL_HANDLE);
+        let channel = mux.connect_channel(l2cap::PSM_RFCOMM).unwrap();
+        let mut session = RfcommSession::open(mux, channel, true).unwrap();
         assert!(matches!(
-            session.send(b"data"),
+            session.send(1, b"data"),
             Err(SerialDriverError::Malformed(_))
         ));
+    }
+
+    fn no_cfc_handshake_bytes(dlci: u8) -> Vec<u8> {
+        let mut bytes = l2cap_handshake_bytes();
+        bytes.extend_from_slice(&data_frame(&peer_u_frame(false, 0, FRAME_UA)));
+        let peer_pn_response = PnParams {
+            dlci,
+            flow_ctrl: 0,
+            priority: 0,
+            ack_timer: 0,
+            mtu: DEFAULT_FRAME_MTU,
+            max_retrans: 0,
+            credits: 0,
+        };
+        bytes.extend_from_slice(&data_frame(&peer_mcc_frame(
+            false,
+            false,
+            MCC_PN,
+            &encode_pn(peer_pn_response),
+        )));
+        bytes.extend_from_slice(&data_frame(&peer_u_frame(false, dlci, FRAME_UA)));
+        bytes.extend_from_slice(&data_frame(&peer_mcc_frame(false, false, MCC_MSC, &[])));
+        bytes.extend_from_slice(&data_frame(&peer_mcc_frame(
+            false,
+            true,
+            MCC_MSC,
+            &encode_msc(dlci, DEFAULT_V24_SIGNALS),
+        )));
+        bytes
+    }
+
+    #[test]
+    fn send_test_round_trips_the_pattern() {
+        const SERVER_CHANNEL: u8 = 1;
+        const DLCI: u8 = SERVER_CHANNEL << 1;
+
+        let mut inbound = no_cfc_handshake_bytes(DLCI);
+        inbound.extend_from_slice(&data_frame(&peer_mcc_frame(
+            false, false, MCC_TEST, b"ping",
+        )));
+
+        let mut transport = MockTransport::new(&inbound);
+        let mut hci = HciController::new(&mut transport);
+        let mut mux = l2cap::L2capMux::new(&mut hci, ACL_HANDLE);
+        let channel = mux.connect_channel(l2cap::PSM_RFCOMM).unwrap();
+        let mut session = RfcommSession::open(mux, channel, true).unwrap();
+        session.open_channel(SERVER_CHANNEL).unwrap();
+        assert_eq!(session.send_test(b"ping").unwrap(), b"ping");
+    }
+
+    #[test]
+    fn query_rpn_returns_the_peers_defaults() {
+        const SERVER_CHANNEL: u8 = 1;
+        const DLCI: u8 = SERVER_CHANNEL << 1;
+
+        let mut inbound = no_cfc_handshake_bytes(DLCI);
+        inbound.extend_from_slice(&data_frame(&peer_mcc_frame(
+            false,
+            false,
+            MCC_RPN,
+            &encode_rpn(DLCI, rpn_defaults()),
+        )));
+
+        let mut transport = MockTransport::new(&inbound);
+        let mut hci = HciController::new(&mut transport);
+        let mut mux = l2cap::L2capMux::new(&mut hci, ACL_HANDLE);
+        let channel = mux.connect_channel(l2cap::PSM_RFCOMM).unwrap();
+        let mut session = RfcommSession::open(mux, channel, true).unwrap();
+        session.open_channel(SERVER_CHANNEL).unwrap();
+        assert_eq!(session.query_rpn(DLCI).unwrap(), rpn_defaults());
+    }
+
+    #[test]
+    fn set_rpn_reports_a_corrected_field_with_its_mask_bit_cleared() {
+        const SERVER_CHANNEL: u8 = 1;
+        const DLCI: u8 = SERVER_CHANNEL << 1;
+
+        let mut requested = sample_rpn(RFCOMM_RPN_PM_BITRATE);
+        requested.bit_rate = 0x7; // unsupported
+        let corrected = negotiate_rpn(requested);
+
+        let mut inbound = no_cfc_handshake_bytes(DLCI);
+        inbound.extend_from_slice(&data_frame(&peer_mcc_frame(
+            false,
+            false,
+            MCC_RPN,
+            &encode_rpn(DLCI, corrected),
+        )));
+
+        let mut transport = MockTransport::new(&inbound);
+        let mut hci = HciController::new(&mut transport);
+        let mut mux = l2cap::L2capMux::new(&mut hci, ACL_HANDLE);
+        let channel = mux.connect_channel(l2cap::PSM_RFCOMM).unwrap();
+        let mut session = RfcommSession::open(mux, channel, true).unwrap();
+        session.open_channel(SERVER_CHANNEL).unwrap();
+        let result = session.set_rpn(DLCI, requested).unwrap();
+        assert_eq!(result.bit_rate, RFCOMM_RPN_BR_9600);
+        assert_eq!(result.param_mask & RFCOMM_RPN_PM_BITRATE, 0);
+    }
+
+    #[test]
+    fn send_rls_and_flow_signals_round_trip_an_acknowledgement() {
+        const SERVER_CHANNEL: u8 = 1;
+        const DLCI: u8 = SERVER_CHANNEL << 1;
+
+        let mut inbound = no_cfc_handshake_bytes(DLCI);
+        inbound.extend_from_slice(&data_frame(&peer_mcc_frame(
+            false,
+            false,
+            MCC_RLS,
+            &encode_rls(DLCI, 0x02),
+        )));
+        inbound.extend_from_slice(&data_frame(&peer_mcc_frame(false, false, MCC_FCON, &[])));
+        inbound.extend_from_slice(&data_frame(&peer_mcc_frame(false, false, MCC_FCOFF, &[])));
+
+        let mut transport = MockTransport::new(&inbound);
+        let mut hci = HciController::new(&mut transport);
+        let mut mux = l2cap::L2capMux::new(&mut hci, ACL_HANDLE);
+        let channel = mux.connect_channel(l2cap::PSM_RFCOMM).unwrap();
+        let mut session = RfcommSession::open(mux, channel, true).unwrap();
+        session.open_channel(SERVER_CHANNEL).unwrap();
+        session.send_rls(DLCI, 0x02).unwrap();
+        session.send_fcon().unwrap();
+        session.send_fcoff().unwrap();
+    }
+
+    #[test]
+    fn recv_auto_answers_an_unsolicited_peer_initiated_test_command() {
+        const SERVER_CHANNEL: u8 = 1;
+        const DLCI: u8 = SERVER_CHANNEL << 1;
+
+        let mut inbound = no_cfc_handshake_bytes(DLCI);
+        // The peer issues an unsolicited TEST command on DLCI 0 while we
+        // wait for data, then follows up with the real data.
+        inbound.extend_from_slice(&data_frame(&peer_mcc_frame(false, true, MCC_TEST, b"ping")));
+        inbound.extend_from_slice(&data_frame(&peer_data_frame(false, DLCI, b"real data")));
+
+        let mut transport = MockTransport::new(&inbound);
+        let mut hci = HciController::new(&mut transport);
+        let mut mux = l2cap::L2capMux::new(&mut hci, ACL_HANDLE);
+        let channel = mux.connect_channel(l2cap::PSM_RFCOMM).unwrap();
+        let mut session = RfcommSession::open(mux, channel, true).unwrap();
+        session.open_channel(SERVER_CHANNEL).unwrap();
+        assert_eq!(session.recv(SERVER_CHANNEL).unwrap(), b"real data");
+
+        // `peer_mcc_frame(true, ...)` builds the same bytes our own
+        // initiator-role response would (`addr_cr(true, FRAME_UIH)`).
+        let expected_response =
+            outbound_data_frame(&peer_mcc_frame(true, false, MCC_TEST, b"ping"));
+        assert!(
+            transport
+                .outbound
+                .windows(expected_response.len())
+                .any(|w| w == expected_response)
+        );
+    }
+
+    #[test]
+    fn recv_sends_a_credit_grant_once_the_low_water_mark_is_reached() {
+        const SERVER_CHANNEL: u8 = 1;
+        const DLCI: u8 = SERVER_CHANNEL << 1;
+
+        let mut inbound = l2cap_handshake_bytes();
+        inbound.extend_from_slice(&data_frame(&peer_u_frame(false, 0, FRAME_UA)));
+        let peer_pn_response = PnParams {
+            dlci: DLCI,
+            flow_ctrl: PN_FLOW_CTRL_CFC_ACCEPT,
+            priority: 0,
+            ack_timer: 0,
+            mtu: DEFAULT_FRAME_MTU,
+            max_retrans: 0,
+            credits: DEFAULT_CREDITS,
+        };
+        inbound.extend_from_slice(&data_frame(&peer_mcc_frame(
+            false,
+            false,
+            MCC_PN,
+            &encode_pn(peer_pn_response),
+        )));
+        inbound.extend_from_slice(&data_frame(&peer_u_frame(false, DLCI, FRAME_UA)));
+        inbound.extend_from_slice(&data_frame(&peer_mcc_frame(false, false, MCC_MSC, &[])));
+        inbound.extend_from_slice(&data_frame(&peer_mcc_frame(
+            false,
+            true,
+            MCC_MSC,
+            &encode_msc(DLCI, DEFAULT_V24_SIGNALS),
+        )));
+        inbound.extend_from_slice(&data_frame(&peer_data_frame(false, DLCI, b"x")));
+
+        let mut transport = MockTransport::new(&inbound);
+        let mut hci = HciController::new(&mut transport);
+        let mut mux = l2cap::L2capMux::new(&mut hci, ACL_HANDLE);
+        let channel = mux.connect_channel(l2cap::PSM_RFCOMM).unwrap();
+        let mut session = RfcommSession::open(mux, channel, true).unwrap();
+        session.open_channel(SERVER_CHANNEL).unwrap();
+
+        assert_eq!(session.recv(SERVER_CHANNEL).unwrap(), b"x");
+
+        // rx_credits started at DEFAULT_CREDITS(7), dropped to 6 on this
+        // one data frame — already at/under the low-water mark (10) — so
+        // a grant of RFCOMM_MAX_CREDITS(40) - 6 = 34 must have been sent.
+        let expected_grant =
+            outbound_data_frame(&encode_credit_frame(DLCI, addr_cr(true, FRAME_UIH), 34));
+        assert!(
+            transport
+                .outbound
+                .windows(expected_grant.len())
+                .any(|w| w == expected_grant)
+        );
+    }
+
+    #[test]
+    fn recv_applies_a_peer_sent_credit_grant_to_tx_credits() {
+        const SERVER_CHANNEL: u8 = 1;
+        const DLCI: u8 = SERVER_CHANNEL << 1;
+
+        let mut inbound = l2cap_handshake_bytes();
+        inbound.extend_from_slice(&data_frame(&peer_u_frame(false, 0, FRAME_UA)));
+        let peer_pn_response = PnParams {
+            dlci: DLCI,
+            flow_ctrl: PN_FLOW_CTRL_CFC_ACCEPT,
+            priority: 0,
+            ack_timer: 0,
+            mtu: DEFAULT_FRAME_MTU,
+            max_retrans: 0,
+            credits: 2,
+        };
+        inbound.extend_from_slice(&data_frame(&peer_mcc_frame(
+            false,
+            false,
+            MCC_PN,
+            &encode_pn(peer_pn_response),
+        )));
+        inbound.extend_from_slice(&data_frame(&peer_u_frame(false, DLCI, FRAME_UA)));
+        inbound.extend_from_slice(&data_frame(&peer_mcc_frame(false, false, MCC_MSC, &[])));
+        inbound.extend_from_slice(&data_frame(&peer_mcc_frame(
+            false,
+            true,
+            MCC_MSC,
+            &encode_msc(DLCI, DEFAULT_V24_SIGNALS),
+        )));
+        // Peer grants 5 more tx credits (data-free UIH, PF=1), then sends
+        // real data.
+        inbound.extend_from_slice(&data_frame(&encode_credit_frame(
+            DLCI,
+            addr_cr(false, FRAME_UIH),
+            5,
+        )));
+        inbound.extend_from_slice(&data_frame(&peer_data_frame(false, DLCI, b"hi")));
+
+        let mut transport = MockTransport::new(&inbound);
+        let mut hci = HciController::new(&mut transport);
+        let mut mux = l2cap::L2capMux::new(&mut hci, ACL_HANDLE);
+        let channel = mux.connect_channel(l2cap::PSM_RFCOMM).unwrap();
+        let mut session = RfcommSession::open(mux, channel, true).unwrap();
+        session.open_channel(SERVER_CHANNEL).unwrap();
+
+        session.send(SERVER_CHANNEL, b"one").unwrap();
+        session.send(SERVER_CHANNEL, b"two").unwrap();
+        assert!(matches!(
+            session.send(SERVER_CHANNEL, b"three"),
+            Err(SerialDriverError::CommandFailed(_))
+        ));
+
+        assert_eq!(session.recv(SERVER_CHANNEL).unwrap(), b"hi");
+        // The 5-credit grant absorbed during recv() must have replenished
+        // tx_credits — previously silently discarded, leaving `send`
+        // permanently stuck once the initial PN grant ran out.
+        session.send(SERVER_CHANNEL, b"now-works").unwrap();
     }
 }

@@ -15,6 +15,26 @@ versus a documented extension point.
 | [`net_rns_file_transfer`](net_rns_file_transfer) | A Reticulum (RNS) file transfer client library, driving the RNS Python library over a JSON bridge subprocess. |
 | [`rns_bridge`](rns_bridge) | The Python sidecar `net_rns_file_transfer` drives — RNS has no Rust implementation, so this wraps upstream RNS's Link/Resource API as a stdio JSON protocol. |
 
+## Prerequisites
+
+On a machine with nothing installed yet, you need:
+
+- **Rust**, via [rustup](https://rustup.rs) — MSRV is `1.97` (see [MSRV](#msrv)
+  below).
+- **Python 3.9+** — only needed for `net_rns_file_transfer`'s bridge sidecar
+  (`rns_bridge/`); the rest of the workspace is pure Rust.
+- **On Linux only**, system packages for `pcsc` (NFC), `btleplug`'s D-Bus/
+  udev backend (BLE), and `net_ssh_guard`'s eBPF/XDP build:
+
+  ```sh
+  sudo apt-get install -y clang libelf-dev zlib1g-dev libpcsclite-dev libdbus-1-dev pkg-config libudev-dev
+  ```
+
+  (Debian/Ubuntu package names shown; use your distro's equivalents.)
+  macOS and Windows need no extra system packages — `pcsc` and BLE use the
+  OS's native frameworks, and the eBPF/XDP path is compiled out entirely
+  outside Linux.
+
 ## Building
 
 ```sh
@@ -34,6 +54,12 @@ for specifics.
 ```sh
 pip install -r rns_bridge/requirements.txt
 ```
+
+`scripts/build.sh` and `scripts/install.sh` do both of the above for you
+(Rust build + sidecar `pip install`) in one step, and fail with a clear
+message if `cargo` or `python3` isn't on `PATH`. They're bash, so on Windows
+run them from Git Bash or WSL — or just run `cargo build --workspace` and
+the `pip install` line above directly, which work in any shell.
 
 ## Testing
 
