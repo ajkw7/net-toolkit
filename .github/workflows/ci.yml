@@ -104,3 +104,13 @@ jobs:
         working-directory: net_sniffer
       - run: cargo +nightly fuzz build
         working-directory: net_rns_file_transfer
+      - run: cargo +nightly fuzz build
+        working-directory: net_wireguard
+      - run: cargo +nightly fuzz build
+        working-directory: net_mdns
+      - run: cargo +nightly fuzz build
+        working-directory: net_resolver
+      - run: cargo +nightly fuzz build
+        working-directory: net_scanner
+      - run: cargo +nightly fuzz build
+        working-directory: net_traceroute

@@ -49,20 +49,7 @@ pub fn handle_tcp(
         return;
     }
 
-    let is_http = sport == 80 || dport == 80 || sport == 8080 || dport == 8080;
-
-    if is_http && http::handle_http(src, dst, sport, dport, payload, args, stats) {
-        flows.update(
-            FlowKey::new(Protocol::Tcp, src, Some(sport), dst, Some(dport)),
-            payload.len(),
-        );
-
-        return;
-    }
-
-    let is_tls = sport == 443 || dport == 443;
-
-    if is_tls && tls::handle_tls(src, dst, sport, dport, payload, args, stats) {
+    if dispatch_specific_protocol(src, dst, sport, dport, payload, args, stats) {
         flows.update(
             FlowKey::new(Protocol::Tcp, src, Some(sport), dst, Some(dport)),
             payload.len(),
@@ -117,6 +104,32 @@ pub fn handle_tcp(
         FlowKey::new(Protocol::Tcp, src, Some(sport), dst, Some(dport)),
         payload.len(),
     );
+}
+
+/// Tries each protocol-specific TCP dissector in turn (HTTP, then TLS, on
+/// their well-known ports); `true` if one recognized and handled (already
+/// counted/logged) the payload. Mirrors `udp.rs`'s
+/// `dispatch_specific_protocol`.
+fn dispatch_specific_protocol(
+    src: IpAddr,
+    dst: IpAddr,
+    sport: u16,
+    dport: u16,
+    payload: &[u8],
+    args: &Args,
+    stats: &Arc<Stats>,
+) -> bool {
+    let is_http = sport == 80 || dport == 80 || sport == 8080 || dport == 8080;
+    if is_http && http::handle_http(src, dst, sport, dport, payload, args, stats) {
+        return true;
+    }
+
+    let is_tls = sport == 443 || dport == 443;
+    if is_tls && tls::handle_tls(src, dst, sport, dport, payload, args, stats) {
+        return true;
+    }
+
+    false
 }
 
 fn tcp_flags_byte(tcp: &TcpHeaderSlice) -> u8 {

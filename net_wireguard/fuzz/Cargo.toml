@@ -1,0 +1,26 @@
+[package]
+name = "net_wireguard-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.net_wireguard]
+path = ".."
+
+[[bin]]
+name = "parse_wire_message"
+path = "fuzz_targets/parse_wire_message.rs"
+test = false
+doc = false
+bench = false
+
+# Detaches this from the parent workspace: libfuzzer-sys and the
+# sanitizer build flags cargo-fuzz needs have no business affecting how
+# the main workspace resolves or builds.
+[workspace]

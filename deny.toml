@@ -6,6 +6,18 @@ targets = []
 
 [advisories]
 yanked = "deny"
+ignore = [
+    # `paste` (a proc-macro, compile-time only — never present in the
+    # built binary) is pulled in transitively by `tun-rs`'s Linux
+    # netlink stack (net_wireguard's TUN device support), via
+    # netconfig-rs/route_manager -> netlink-packet-core/-route.
+    # RUSTSEC-2024-0436 flags it as unmaintained (not a known
+    # vulnerability), and states "no safe upgrade is available" —
+    # nothing in this workspace depends on it directly. Revisit if
+    # tun-rs's own dependency chain ever drops it or replaces it with
+    # a maintained fork (e.g. `pastey`).
+    "RUSTSEC-2024-0436",
+]
 
 [licenses]
 version = 2
@@ -21,6 +33,11 @@ allow = [
     "BSD-3-Clause",
     "BSL-1.0",
     "CC0-1.0",
+    # `webpki-roots`' own license for its compiled-in Mozilla root cert
+    # bundle (net_resolver) — a data-licensing agreement, not a
+    # software copyleft: permissive, no share-alike obligation, only
+    # requires preserving the license notice.
+    "CDLA-Permissive-2.0",
     "ISC",
     "MIT",
     "MPL-2.0",
@@ -53,7 +70,17 @@ expression = "LicenseRef-net-toolkit-1.0"
 license-files = [{ path = "../LICENSE", hash = 0xc95197f7 }]
 
 [[licenses.clarify]]
+crate = "net_resolver"
+expression = "LicenseRef-net-toolkit-1.0"
+license-files = [{ path = "../LICENSE", hash = 0xc95197f7 }]
+
+[[licenses.clarify]]
 crate = "net_rns_file_transfer"
+expression = "LicenseRef-net-toolkit-1.0"
+license-files = [{ path = "../LICENSE", hash = 0xc95197f7 }]
+
+[[licenses.clarify]]
+crate = "net_scanner"
 expression = "LicenseRef-net-toolkit-1.0"
 license-files = [{ path = "../LICENSE", hash = 0xc95197f7 }]
 
@@ -71,6 +98,16 @@ license-files = [{ path = "../LICENSE", hash = 0xc95197f7 }]
 crate = "net_ssh_guard_bpf_sys"
 expression = "LicenseRef-net-toolkit-1.0"
 license-files = [{ path = "../../LICENSE", hash = 0xc95197f7 }]
+
+[[licenses.clarify]]
+crate = "net_traceroute"
+expression = "LicenseRef-net-toolkit-1.0"
+license-files = [{ path = "../LICENSE", hash = 0xc95197f7 }]
+
+[[licenses.clarify]]
+crate = "net_wireguard"
+expression = "LicenseRef-net-toolkit-1.0"
+license-files = [{ path = "../LICENSE", hash = 0xc95197f7 }]
 
 [[licenses.clarify]]
 crate = "net_wireless"

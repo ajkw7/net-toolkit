@@ -1,0 +1,33 @@
+[package]
+name = "net_scanner"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Active network scanning: ARP sweep, ICMP ping sweep, and TCP connect-scan for LAN host/service discovery."
+readme = "README.md"
+keywords = ["scanner", "arp", "ping", "port-scan", "network"]
+categories = ["network-programming"]
+
+[features]
+# Same feature/gating shape as net_sniffer's own `npcap`: ARP scanning
+# needs raw layer-2 frame access, which on Windows needs the Npcap
+# SDK/runtime — see net_sniffer/README.md and this crate's own README.
+npcap = ["dep:pnet"]
+
+[lints]
+workspace = true
+
+[dependencies]
+clap = { workspace = true }
+etherparse = { workspace = true }
+ipnetwork = { workspace = true }
+socket2 = { workspace = true, features = ["all"] }
+thiserror = { workspace = true }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+pnet = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+pnet = { workspace = true, optional = true }

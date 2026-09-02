@@ -524,32 +524,99 @@ impl State {
         };
     }
 
+    /// Acquires the next surface texture to render into, handling every
+    /// transient/non-drawable outcome inline. `Ok(None)` means the frame
+    /// was already fully handled (reconfigured, or a benign transient
+    /// condition) — [`State::render`] should return `Ok(())` without
+    /// drawing.
+    fn acquire_frame(&mut self) -> Result<Option<wgpu::SurfaceTexture>, RendererError> {
+        match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) => Ok(Some(frame)),
+
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Ok(Some(frame)),
+
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                self.surface.configure(&self.device, &self.config);
+                self.window.request_redraw();
+                Ok(None)
+            }
+
+            wgpu::CurrentSurfaceTexture::Timeout => {
+                self.window.request_redraw();
+                Ok(None)
+            }
+
+            wgpu::CurrentSurfaceTexture::Occluded => Ok(None),
+
+            wgpu::CurrentSurfaceTexture::Validation => Err(RendererError::SurfaceValidationFailed),
+        }
+    }
+
+    /// Records the 3D voxel draw call as its own render pass, clearing
+    /// the color/depth targets first. Split out of [`State::render`] to
+    /// mirror [`State::render_egui`] — one method per render pass.
+    fn render_voxels(
+        &self,
+        color_view: &wgpu::TextureView,
+        resolve_target: Option<&wgpu::TextureView>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Voxel Pass"),
+
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color_view,
+
+                depth_slice: None,
+
+                resolve_target,
+
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(self.clear_color),
+
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.depth.view,
+
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+
+                    store: wgpu::StoreOp::Store,
+                }),
+
+                stencil_ops: None,
+            }),
+
+            occlusion_query_set: None,
+
+            timestamp_writes: None,
+
+            multiview_mask: None,
+        });
+
+        pass.set_pipeline(&self.pipeline);
+
+        pass.set_bind_group(0, &self.camera_bind_group, &[]);
+
+        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+
+        pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+
+        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+
+        pass.draw_indexed(0..self.index_count, 0, 0..self.instance_count);
+    }
+
     /// Renders a frame. Returns `Ok(())` on success or on a transient
     /// surface condition (lost/outdated/timeout/occluded) — those
     /// request their own redraw so a dropped frame is retried instead
     /// of silently vanishing.
     pub fn render(&mut self) -> Result<(), RendererError> {
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
-
-            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-
-            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                self.surface.configure(&self.device, &self.config);
-                self.window.request_redraw();
-                return Ok(());
-            }
-
-            wgpu::CurrentSurfaceTexture::Timeout => {
-                self.window.request_redraw();
-                return Ok(());
-            }
-
-            wgpu::CurrentSurfaceTexture::Occluded => return Ok(()),
-
-            wgpu::CurrentSurfaceTexture::Validation => {
-                return Err(RendererError::SurfaceValidationFailed);
-            }
+        let Some(frame) = self.acquire_frame()? else {
+            return Ok(());
         };
 
         let surface_view = frame
@@ -569,55 +636,7 @@ impl State {
                 label: Some("Render Encoder"),
             });
 
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Voxel Pass"),
-
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: color_view,
-
-                    depth_slice: None,
-
-                    resolve_target,
-
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(self.clear_color),
-
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth.view,
-
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-
-                        store: wgpu::StoreOp::Store,
-                    }),
-
-                    stencil_ops: None,
-                }),
-
-                occlusion_query_set: None,
-
-                timestamp_writes: None,
-
-                multiview_mask: None,
-            });
-
-            pass.set_pipeline(&self.pipeline);
-
-            pass.set_bind_group(0, &self.camera_bind_group, &[]);
-
-            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-
-            pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-
-            pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-
-            pass.draw_indexed(0..self.index_count, 0, 0..self.instance_count);
-        }
+        self.render_voxels(color_view, resolve_target, &mut encoder);
 
         self.render_egui(&surface_view, &mut encoder);
 

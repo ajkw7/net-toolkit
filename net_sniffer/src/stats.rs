@@ -94,7 +94,7 @@ impl Stats {
     }
 
     pub fn icmpv6(&self) {
-        self.icmpv6.fetch_add(1, Ordering::Relaxed);
+        Self::inc(&self.icmpv6);
     }
 
     pub fn arp(&self) {

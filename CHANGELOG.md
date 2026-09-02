@@ -9,6 +9,17 @@ versioned independently (all currently `0.1.0`) per
 
 ### Workspace
 
+- `net_wireguard`, `net_mdns`, `net_resolver`, `net_scanner`, and
+  `net_traceroute` now ship `cargo-fuzz` targets covering every parser
+  that runs directly on untrusted network bytes, closing the gap with
+  `net_wireless`/`net_sniffer`/`net_rns_file_transfer`'s existing
+  coverage — wired into `ci.yml`'s `fuzz-build` job and `fuzz-wf.yml`'s
+  scheduled/manual run.
+- Fixed `net_rns_file_transfer/fuzz/target/` (hundreds of local build
+  artifacts) having been accidentally committed — that `fuzz/` never got
+  the `.gitignore` the other two fuzz directories have. Untracked, not
+  deleted from disk.
+
 ### net_sniffer
 
 - Packet sniffer with protocol dissection (Ethernet, ARP, IPv4/IPv6

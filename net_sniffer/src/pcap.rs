@@ -187,11 +187,12 @@ impl<R: Read> PcapReader<R> {
 }
 
 /// Reads a little-endian `u32` from `header[offset..offset+4]`. `header`
-/// is always one of this module's fixed-size record/global-header
-/// arrays and `offset` a compile-time-constant field position, so the
-/// range is provably in bounds — the `expect` documents that instead of
-/// threading `Option`/`?` through callers that can never see `None`.
-fn u32_le_at(header: &[u8], offset: usize) -> u32 {
+/// is always one of this module's (or `pcapng`'s, which shares this
+/// helper) fixed-size record/global-header arrays and `offset` a
+/// compile-time-constant field position, so the range is provably in
+/// bounds — the `expect` documents that instead of threading
+/// `Option`/`?` through callers that can never see `None`.
+pub(crate) fn u32_le_at(header: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(
         header
             .get(offset..offset + 4)

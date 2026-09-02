@@ -1,0 +1,27 @@
+[package]
+name = "net_mdns-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+dns-parser = "0.8"
+
+[dependencies.net_mdns]
+path = ".."
+
+[[bin]]
+name = "merge_records"
+path = "fuzz_targets/merge_records.rs"
+test = false
+doc = false
+bench = false
+
+# Detaches this from the parent workspace: libfuzzer-sys and the
+# sanitizer build flags cargo-fuzz needs have no business affecting how
+# the main workspace resolves or builds.
+[workspace]

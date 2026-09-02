@@ -30,4 +30,23 @@ proptest! {
         let login = parse(&line).expect("well-formed line must parse");
         prop_assert_eq!(login.ip, ip);
     }
+
+    /// Every auth method sshd can reject must be counted, not just
+    /// "password" — see parser.rs's `login_regex` doc comment.
+    #[test]
+    fn any_rejected_auth_method_is_still_counted(
+        method in prop_oneof![
+            Just("password"),
+            Just("publickey"),
+            Just("keyboard-interactive/pam"),
+            Just("none"),
+            Just("gssapi-with-mic"),
+        ],
+        ip in ip_addr(),
+        port in any::<u16>(),
+    ) {
+        let line = format!("Failed {method} for root from {ip} port {port} ssh2");
+        let login = parse(&line).expect("well-formed line must parse");
+        prop_assert_eq!(login.ip, ip);
+    }
 }

@@ -563,7 +563,14 @@ struct BanPolicy<'a> {
 
 /// Mutable ban-tracking state carried across every watcher tick.
 struct BanState {
+    // Bounded by eviction, not by cap: an entry (and each `Instant` in its
+    // list) survives only while at least one attempt is within
+    // `window_seconds` — `sweep_stale_attempts` retires the rest every
+    // tick, so size tracks live offenders in the trailing window, not
+    // total attempts ever seen.
     attempts: HashMap<IpAddr, Vec<Instant>>,
+    // Same eviction policy as `attempts`, per subnet — see
+    // `sweep_stale_subnet_attempts`.
     subnet_attempts: HashMap<IpNetwork, HashMap<IpAddr, Instant>>,
     enforcer: BanEnforcer,
 }

@@ -34,6 +34,13 @@ const DECISION_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// nothing else prunes it.
 const MAX_DECLINED_TRACKED: usize = 1024;
 
+/// Caps `Receiver::closed` for the same reason `MAX_DECLINED_TRACKED`
+/// caps `declined`: a resource_id recorded here (see `handle_link_closed`)
+/// is only ever removed once a matching `resource.concluded` shows up, and
+/// a peer that repeatedly opens links and lets them close before
+/// concluding could otherwise grow it without bound.
+const MAX_CLOSED_TRACKED: usize = 1024;
+
 /// Decides whether an incoming file offer should be accepted, given its
 /// name and size. Callers wire this to either "always accept", an
 /// allowlist, or an interactive prompt.
@@ -45,6 +52,14 @@ pub struct Receiver {
     active: HashMap<String, ProgressBar>, // resource_id -> progress bar
     declined: std::collections::HashSet<String>, // resource_id, so completion isn't misreported as saved
     resource_links: HashMap<String, String>, // resource_id -> link_id, for cleanup on link.closed
+    // resource_id, so a `resource.concluded` that arrives *after* its link
+    // already closed isn't reported as a successful save. The bridge's
+    // `resource.concluded` callback does real disk I/O (writing/reassembling
+    // chunks — see `rns_bridge/bridge.py::_on_resource_concluded`) while
+    // `link.closed` fires independently off RNS's own link-closed callback,
+    // so a link timing out or being torn down while that I/O is still in
+    // flight can genuinely deliver `link.closed` first.
+    closed: std::collections::HashSet<String>,
 }
 
 impl Receiver {
@@ -55,6 +70,7 @@ impl Receiver {
             active: HashMap::new(),
             declined: std::collections::HashSet::new(),
             resource_links: HashMap::new(),
+            closed: std::collections::HashSet::new(),
         }
     }
 
@@ -104,6 +120,7 @@ impl Receiver {
         }
         self.resource_links.clear();
         self.declined.clear();
+        self.closed.clear();
     }
 
     /// Cleans up every resource that was still tracked against
@@ -122,8 +139,20 @@ impl Receiver {
             self.declined.remove(&resource_id);
             if let Some(bar) = self.active.remove(&resource_id) {
                 bar.finish_with_message("link closed before transfer completed");
+                // A `resource.concluded` for this resource_id may still be
+                // in flight (see `closed`'s doc comment) — remember that
+                // its link already closed so `handle_concluded` doesn't
+                // report a stale "complete" as a successful save.
+                if self.closed.len() >= MAX_CLOSED_TRACKED {
+                    self.closed.clear();
+                }
+                self.closed.insert(resource_id);
             }
         }
+        debug_assert!(
+            self.closed.len() <= MAX_CLOSED_TRACKED,
+            "closed set exceeded its documented cap"
+        );
     }
 
     fn handle_incoming(
@@ -202,6 +231,14 @@ impl Receiver {
             // not report a declined transfer as "saved".
             return None;
         }
+        if self.closed.remove(resource_id) {
+            // `handle_link_closed` already reported this resource's link
+            // closing before the transfer completed (see `closed`'s doc
+            // comment); a late "complete" here is stale and must not be
+            // reported as a successful save on top of that.
+            log::info!("ignoring late resource.concluded for {resource_id} (link already closed)");
+            return None;
+        }
         match status {
             "complete" => {
                 if let Some(bar) = bar {
@@ -237,12 +274,14 @@ mod tests {
             .resource_links
             .insert("res_1".to_string(), "link_1".to_string());
         receiver.declined.insert("res_2".to_string());
+        receiver.closed.insert("res_3".to_string());
 
         receiver.mark_disconnected();
 
         assert!(receiver.active.is_empty());
         assert!(receiver.resource_links.is_empty());
         assert!(receiver.declined.is_empty());
+        assert!(receiver.closed.is_empty());
     }
 
     #[test]
@@ -250,5 +289,55 @@ mod tests {
         let mut receiver = Receiver::new(always_accept());
         receiver.mark_disconnected();
         assert!(receiver.active.is_empty());
+    }
+
+    #[test]
+    fn late_concluded_after_link_closed_is_not_reported_as_saved() {
+        // Event-ordering bug: `resource.concluded` for a file's final chunk
+        // does real disk I/O on the bridge side (see
+        // `rns_bridge/bridge.py::_on_resource_concluded`), while
+        // `link.closed` fires independently off RNS's own link-closed
+        // callback. A link that times out or gets torn down while that I/O
+        // is still in flight can genuinely deliver `link.closed` before the
+        // matching `resource.concluded` for the same resource_id. Before
+        // this fix, `handle_concluded` still returned `Some(path)` in that
+        // case, and `Session::dispatch` logs that as "saved incoming file"
+        // even though the transfer had already been reported as failed via
+        // "link closed before transfer completed".
+        let mut receiver = Receiver::new(always_accept());
+        receiver
+            .active
+            .insert("res_1".to_string(), ProgressBar::new("f", 100));
+        receiver
+            .resource_links
+            .insert("res_1".to_string(), "link_1".to_string());
+
+        receiver.handle_link_closed("link_1");
+        assert!(!receiver.active.contains_key("res_1"));
+
+        let result = receiver.handle_concluded("res_1", "complete", Some("/tmp/f"));
+
+        assert_eq!(
+            result, None,
+            "a resource whose link already closed must not be reported as saved"
+        );
+    }
+
+    #[test]
+    fn concluded_before_link_closed_still_reports_success() {
+        // Sanity check on the fix above: the ordinary (non-racing) case —
+        // `resource.concluded` arriving while the link is still open — must
+        // keep working exactly as before.
+        let mut receiver = Receiver::new(always_accept());
+        receiver
+            .active
+            .insert("res_1".to_string(), ProgressBar::new("f", 100));
+        receiver
+            .resource_links
+            .insert("res_1".to_string(), "link_1".to_string());
+
+        let result = receiver.handle_concluded("res_1", "complete", Some("/tmp/f"));
+
+        assert_eq!(result, Some("/tmp/f".to_string()));
     }
 }

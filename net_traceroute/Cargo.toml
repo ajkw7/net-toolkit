@@ -1,0 +1,20 @@
+[package]
+name = "net_traceroute"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "IPv4 ICMP traceroute: sends real Echo Requests with increasing TTL and reports each hop's Time Exceeded/Echo Reply."
+readme = "README.md"
+keywords = ["traceroute", "icmp", "network", "diagnostics"]
+categories = ["network-programming"]
+
+[lints]
+workspace = true
+
+[dependencies]
+clap = { workspace = true }
+etherparse = { workspace = true }
+socket2 = { workspace = true, features = ["all"] }
+thiserror = { workspace = true }
