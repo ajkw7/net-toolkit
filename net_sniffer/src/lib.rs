@@ -88,6 +88,29 @@ pub fn run(args: Args) -> Result<()> {
 
     println!();
 
+    print_startup_info(&args, &engine);
+
+    println!();
+
+    println!("{}", colors::info("Capturing... Press Ctrl+C to stop."));
+
+    println!();
+
+    engine.run(&running)?;
+
+    println!();
+
+    stats.print_summary();
+
+    flows.print_flows();
+
+    Ok(())
+}
+
+/// Prints the interface/host-filter/port-filter/protocol-filter/output-path
+/// summary [`run`] shows once at the start of a capture session, before
+/// any packets are dissected.
+fn print_startup_info(args: &Args, engine: &CaptureEngine) {
     println!(
         "{} {}",
         colors::title("Interface:"),
@@ -127,20 +150,4 @@ pub fn run(args: Args) -> Result<()> {
     if let Some(path) = &args.write {
         println!("{} {}", colors::title("Writing pcap:"), path.display());
     }
-
-    println!();
-
-    println!("{}", colors::info("Capturing... Press Ctrl+C to stop."));
-
-    println!();
-
-    engine.run(&running)?;
-
-    println!();
-
-    stats.print_summary();
-
-    flows.print_flows();
-
-    Ok(())
 }

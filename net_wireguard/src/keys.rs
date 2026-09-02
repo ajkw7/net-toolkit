@@ -1,0 +1,71 @@
+//! X25519 (RFC 7748) keypairs — WireGuard's `DH-Generate`/`DH` (§5.4).
+//! `x25519_dalek` does the actual curve math (already verified against
+//! RFC 7748 by that crate's own test suite); this module just gives it
+//! WireGuard-shaped names and a `[u8; 32]` public-key representation
+//! that fits directly into this crate's message structs.
+
+use x25519_dalek::{PublicKey, StaticSecret};
+
+/// A static (long-term) or ephemeral X25519 keypair. WireGuard reuses
+/// the same key type for both roles — only how long a caller keeps one
+/// around differs.
+pub struct KeyPair {
+    secret: StaticSecret,
+    public: [u8; 32],
+}
+
+impl KeyPair {
+    /// Generates a new keypair from the OS CSPRNG.
+    #[must_use]
+    pub fn generate() -> Self {
+        let secret = StaticSecret::random();
+        let public = PublicKey::from(&secret).to_bytes();
+        Self { secret, public }
+    }
+
+    /// Loads a keypair from an existing 32-byte static secret (e.g. one
+    /// read from a config file).
+    #[must_use]
+    pub fn from_secret_bytes(secret: [u8; 32]) -> Self {
+        let secret = StaticSecret::from(secret);
+        let public = PublicKey::from(&secret).to_bytes();
+        Self { secret, public }
+    }
+
+    /// This keypair's public key.
+    #[must_use]
+    pub fn public(&self) -> [u8; 32] {
+        self.public
+    }
+
+    /// `DH(self, peer_public)` (whitepaper §5.4): the raw X25519 shared
+    /// secret. WireGuard's own KDF chain (`crate::crypto::kdf1`/`kdf2`)
+    /// always runs this through `Hmac` before use — this function
+    /// itself doesn't, so it's `pub(crate)` rather than exposed as a
+    /// general-purpose primitive a caller could misuse directly.
+    pub(crate) fn dh(&self, peer_public: &[u8; 32]) -> [u8; 32] {
+        self.secret
+            .diffie_hellman(&PublicKey::from(*peer_public))
+            .to_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dh_agrees_between_both_sides() {
+        let alice = KeyPair::generate();
+        let bob = KeyPair::generate();
+
+        assert_eq!(alice.dh(&bob.public()), bob.dh(&alice.public()));
+    }
+
+    #[test]
+    fn from_secret_bytes_reproduces_the_same_public_key() {
+        let original = KeyPair::generate();
+        let reloaded = KeyPair::from_secret_bytes(original.secret.to_bytes());
+        assert_eq!(original.public(), reloaded.public());
+    }
+}

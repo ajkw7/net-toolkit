@@ -10,9 +10,13 @@ versus a documented extension point.
 | [`net_mdns`](net_mdns) | mDNS (RFC 6762) / DNS-SD (RFC 6763) service discovery — browse for services and advertise your own over real multicast. |
 | [`net_sniffer`](net_sniffer) | Cross-platform packet sniffer: protocol dissection (Ethernet, ARP, IPv4/IPv6, TCP, UDP, ICMP/ICMPv6, DNS, mDNS, DHCP, HTTP, TLS, QUIC), flow tracking, `.pcap` export. |
 | [`net_ssh_guard`](net_ssh_guard) | SSH brute-force guard — tails an sshd auth log and bans offending IPs via nftables or, on Linux, eBPF/XDP, with GeoIP-aware and subnet-escalation policy. |
+| [`net_traceroute`](net_traceroute) | IPv4 ICMP traceroute — sends real Echo Requests with increasing TTL and reports each hop's Time Exceeded/Echo Reply. |
+| [`net_wireguard`](net_wireguard) | A WireGuard-compatible VPN tunnel — real Noise_IKpsk2 handshake, AEAD transport, and a cross-platform TUN device. |
 | [`net_wireless`](net_wireless) | Protocol logic and host-driver bindings for a dozen wireless modes: BLE, LoRaWAN, 6LoWPAN, Zigbee/EZSP, Thread, NFC, cellular, and more. |
 | [`net_rf_mapper`](net_rf_mapper) | Renders RF signal-strength readings as a live 3D voxel map (`wgpu` + `winit`). |
+| [`net_resolver`](net_resolver) | A DNS-over-HTTPS (RFC 8484) and DNS-over-TLS (RFC 7858) resolver client. |
 | [`net_rns_file_transfer`](net_rns_file_transfer) | A Reticulum (RNS) file transfer client library, driving the RNS Python library over a JSON bridge subprocess. |
+| [`net_scanner`](net_scanner) | Active network scanning — ARP sweep, ICMP ping sweep, TCP connect-scan — for LAN host/service discovery. |
 | [`rns_bridge`](rns_bridge) | The Python sidecar `net_rns_file_transfer` drives — RNS has no Rust implementation, so this wraps upstream RNS's Link/Resource API as a stdio JSON protocol. |
 
 ## Prerequisites
@@ -75,11 +79,13 @@ something private/renamed/removed) doesn't fail `build`/`clippy`/`test`/
 `fmt`, only `cargo doc`. `scripts/ci.sh` runs all four, matching CI's
 `linux` job.
 
-`net_wireless`, `net_sniffer`, and `net_rns_file_transfer` also ship
-`cargo-fuzz` targets under their own `fuzz/`; see each crate's
-`fuzz/README.md` for running them by hand, or
-[`fuzz-scheduled.yml`](.github/workflows/fuzz-scheduled.yml) for the
-weekly scheduled run (`workflow_dispatch` to trigger it manually).
+`net_wireless`, `net_sniffer`, `net_rns_file_transfer`, `net_wireguard`,
+`net_mdns`, `net_resolver`, `net_scanner`, and `net_traceroute` also
+ship `cargo-fuzz` targets under their own `fuzz/`, covering every parser
+in the workspace that runs directly on untrusted network bytes; see each
+crate's `fuzz/README.md` for running them by hand, or
+[`fuzz-wf.yml`](.github/workflows/fuzz-wf.yml) (`workflow_dispatch`) to
+run them all for real wall-clock time in CI.
 
 ## MSRV
 

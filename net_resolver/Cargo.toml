@@ -1,0 +1,21 @@
+[package]
+name = "net_resolver"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "A DNS-over-HTTPS (RFC 8484) and DNS-over-TLS (RFC 7858) resolver client."
+readme = "README.md"
+keywords = ["dns", "doh", "dot", "tls", "network"]
+categories = ["network-programming"]
+
+[lints]
+workspace = true
+
+[dependencies]
+clap = { workspace = true }
+dns-parser = { workspace = true }
+rustls = { version = "0.23.43", default-features = false, features = ["ring", "std", "tls12"] }
+thiserror = { workspace = true }
+webpki-roots = "1.0.9"

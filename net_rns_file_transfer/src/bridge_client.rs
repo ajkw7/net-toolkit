@@ -35,28 +35,8 @@ impl BridgeClient {
     pub fn spawn(net_dir: &std::path::Path) -> Result<Self> {
         let mut child = spawn_python(net_dir).map_err(FtError::Io)?;
 
-        // `Child::drop` only closes our pipe handles, it doesn't kill the
-        // process — an early return here must kill it explicitly or it leaks.
-        let stdin = match child.stdin.take() {
-            Some(stdin) => stdin,
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(FtError::Protocol(
-                    "bridge stdin pipe was not created".to_string(),
-                ));
-            }
-        };
-        let stdout = match child.stdout.take() {
-            Some(stdout) => stdout,
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(FtError::Protocol(
-                    "bridge stdout pipe was not created".to_string(),
-                ));
-            }
-        };
+        let stdin = take_pipe(child.stdin.take(), &mut child, "stdin")?;
+        let stdout = take_pipe(child.stdout.take(), &mut child, "stdout")?;
 
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (event_tx, event_rx) = channel();
@@ -140,11 +120,12 @@ impl BridgeClient {
 
 /// A request already sent to the bridge, not yet waited on —
 /// [`BridgeClient::call_async`]'s result. Dropping one without calling
-/// [`PendingCall::wait`]/[`PendingCall::try_wait`] leaves its entry in
-/// `BridgeClient`'s pending map until the response eventually arrives
-/// (harmless — [`BridgeClient::call_async`]'s `PendingMap` insert is the
-/// only thing keeping it alive, and the response is then just dropped on
-/// the floor) or the bridge shuts down (`fail_all_pending` drains it).
+/// [`PendingCall::wait`]/[`PendingCall::try_wait`] removes its entry from
+/// `BridgeClient`'s pending map (see `Drop` below), so a caller that
+/// abandons a request mid-flight — rather than always eventually calling
+/// `wait`/`try_wait` to completion — can't grow the map without bound. If
+/// the bridge's response does still arrive afterward, `handle_bridge_line`
+/// just finds no entry to correlate it to and drops it on the floor.
 pub struct PendingCall {
     id: u64,
     cmd: &'static str,
@@ -190,6 +171,26 @@ impl PendingCall {
     }
 }
 
+/// Guarantees `pending`'s growth is bounded by "currently in-flight
+/// requests," regardless of whether the caller ever calls
+/// [`PendingCall::wait`]/[`PendingCall::try_wait`] to completion. Runs on
+/// every drop, including after `wait` consumes `self` — by then the entry
+/// is normally already gone (`wait`/`try_wait` remove it themselves on
+/// every path that observes it: `handle_bridge_line` on a real response,
+/// `wait` on timeout), so this is typically a harmless no-op second
+/// removal (`HashMap::remove` on an absent key just returns `None`), not a
+/// double free or a re-lock of anything still held — `wait`/`try_wait`
+/// never hold `pending`'s lock past their own return. The one path where
+/// this is load-bearing is a `PendingCall` dropped without ever being
+/// waited on at all.
+impl Drop for PendingCall {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&self.id);
+        }
+    }
+}
+
 /// Sends `message` as an error to every request still waiting on a
 /// response, and forgets it. Without this, a thread blocked in `call`'s
 /// `recv_timeout` at the moment the bridge is killed or crashes has no
@@ -209,6 +210,19 @@ impl Drop for BridgeClient {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Takes `pipe` or, if it's `None`, kills `child` and returns a
+/// `Protocol` error naming which pipe was missing.
+///
+/// `Child::drop` only closes our pipe handles, it doesn't kill the
+/// process — a missing pipe here must kill it explicitly or it leaks.
+fn take_pipe<T>(pipe: Option<T>, child: &mut Child, which: &str) -> Result<T> {
+    pipe.ok_or_else(|| {
+        let _ = child.kill();
+        let _ = child.wait();
+        FtError::Protocol(format!("bridge {which} pipe was not created"))
+    })
 }
 
 /// Tries `python3` (the common Unix name) first, falling back to
@@ -402,5 +416,52 @@ mod tests {
             call.wait(Duration::from_secs(1)).unwrap(),
             serde_json::json!(42)
         );
+    }
+
+    #[test]
+    fn dropping_a_pending_call_without_waiting_removes_it_from_the_pending_map() {
+        let (call, _tx) = pending_call_with(1);
+        let pending = call.pending.clone();
+        assert!(pending.lock().unwrap().contains_key(&1));
+
+        drop(call);
+
+        assert!(
+            !pending.lock().unwrap().contains_key(&1),
+            "an abandoned call must not linger in the pending map forever"
+        );
+    }
+
+    #[test]
+    fn drop_after_a_timed_out_wait_does_not_panic_on_the_already_removed_entry() {
+        // `wait`'s timeout path already removes the entry itself; `Drop`
+        // then runs on top when `self` goes out of scope at the end of
+        // `wait`. This must be a harmless no-op, not a double-remove panic
+        // or a re-lock of anything `wait` still held.
+        let (call, _tx) = pending_call_with(1);
+        let pending = call.pending.clone();
+
+        let err = call.wait(Duration::from_millis(10));
+
+        assert!(matches!(err, Err(FtError::Timeout("test.cmd"))));
+        assert!(!pending.lock().unwrap().contains_key(&1));
+    }
+
+    #[test]
+    fn drop_after_try_wait_observes_a_response_is_a_harmless_no_op() {
+        // Once `handle_bridge_line` (simulated here by inserting straight
+        // into the channel and separately removing from `pending`, since
+        // this test doesn't run a real reader thread) has already removed
+        // the entry, `Drop` finding nothing left to remove must not panic
+        // or otherwise misbehave.
+        let (call, tx) = pending_call_with(1);
+        let pending = call.pending.clone();
+        tx.send(Ok(serde_json::json!(42))).unwrap();
+        pending.lock().unwrap().remove(&1);
+
+        assert_eq!(call.try_wait().unwrap(), Some(serde_json::json!(42)));
+        drop(call);
+
+        assert!(!pending.lock().unwrap().contains_key(&1));
     }
 }

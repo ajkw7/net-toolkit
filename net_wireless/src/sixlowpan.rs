@@ -309,16 +309,11 @@ fn decompress_ports(p: u8, data: &[u8], idx: &mut usize) -> Result<(u16, u16), C
 /// `00 01 f2 03 f4 f5 f6 f7` sum (before complementing) to `0xddf2`.
 fn internet_checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
-    let mut chunks = data.chunks_exact(2);
-    for chunk in &mut chunks {
-        let word = u16::from_be_bytes(
-            chunk
-                .try_into()
-                .expect("chunks_exact(2) always yields 2-byte slices"),
-        );
-        sum += u32::from(word);
+    let (chunks, remainder) = data.as_chunks::<2>();
+    for chunk in chunks {
+        sum += u32::from(u16::from_be_bytes(*chunk));
     }
-    if let [last] = *chunks.remainder() {
+    if let [last] = *remainder {
         sum += u32::from(last) << 8;
     }
     while sum > 0xFFFF {

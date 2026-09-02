@@ -30,7 +30,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 
-use crate::pcap::{LINKTYPE_ETHERNET, PcapRecord, SNAPLEN, open_new};
+use crate::pcap::{LINKTYPE_ETHERNET, PcapRecord, SNAPLEN, open_new, u32_le_at};
 
 const SHB_TYPE: u32 = 0x0A0D_0D0A;
 const SHB_BYTE_ORDER_MAGIC: u32 = 0x1A2B_3C4D;
@@ -348,15 +348,6 @@ impl<R: Read> Iterator for PcapNgReader<R> {
     fn next(&mut self) -> Option<Self::Item> {
         self.next_record().transpose()
     }
-}
-
-fn u32_le_at(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(
-        bytes
-            .get(offset..offset + 4)
-            .and_then(|s| s.try_into().ok())
-            .expect("offset is a valid field position within a fixed-size header"),
-    )
 }
 
 fn u16_le_at(bytes: &[u8]) -> u16 {

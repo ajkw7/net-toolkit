@@ -700,7 +700,12 @@ const MAX_TRACKED_INSTANCES: usize = 4096;
 /// records for the same hostname can't grow the list without bound.
 const MAX_ADDRESSES_PER_INSTANCE: usize = 64;
 
-type AddressMap<A> = std::collections::HashMap<String, Vec<A>>;
+/// Each collected address paired with its own record's TTL — needed so
+/// [`attach_addresses`] can tell an ordinary address (attach it) from a
+/// goodbye for one (RFC 6762 §10.1: TTL 0 — remove it instead), which
+/// `collect_records` can't decide on its own since it hasn't matched the
+/// address to an instance's `host` yet.
+type AddressMap<A> = std::collections::HashMap<String, Vec<(A, u32)>>;
 
 /// Scans a parsed mDNS/DNS message's answer and additional sections for
 /// DNS-SD records, folding them into `instances` (keyed by instance
@@ -713,7 +718,16 @@ type AddressMap<A> = std::collections::HashMap<String, Vec<A>>;
 /// touching the same instance twice in one packet just overwrites the
 /// TTL (always equal in a real response, so it doesn't matter which
 /// "wins"). [`crate::browse`]'s one-shot use has a fixed timeout instead
-/// and passes a scratch map it discards afterward.
+/// and passes a scratch map it discards afterward. An instance
+/// [`MAX_TRACKED_INSTANCES`] turned away is turned away from
+/// `instance_ttls` too (see [`collect_records`]) — `Browser` feeds this
+/// straight into its own persistent expiry/re-query maps, so leaving a
+/// name in `instance_ttls` uncapped would let it grow those without
+/// bound even while `instances` itself stayed capped. A/AAAA records are
+/// handled separately by [`attach_addresses`]: an ordinary one attaches to
+/// every instance sharing its `host`, while one with TTL 0 (RFC 6762
+/// §10.1 goodbye) removes that specific address instead — independent of
+/// whether the instance itself is being withdrawn via its PTR/SRV/TXT.
 pub(crate) fn merge_records_into(
     instances: &mut std::collections::HashMap<String, ServiceInstance>,
     instance_ttls: &mut std::collections::HashMap<String, u32>,
@@ -723,11 +737,28 @@ pub(crate) fn merge_records_into(
     attach_addresses(instances, &addresses_v4, &addresses_v6);
 }
 
+/// Fuzz-only entry point for `merge_records_into`, which `fuzz/`'s
+/// external `cargo fuzz` build can't otherwise reach (`pub(crate)`, not
+/// `pub`) — this crate's real public API is `browse()`/`Browser`, not
+/// raw record merging.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn fuzz_merge_records_into(
+    instances: &mut std::collections::HashMap<String, ServiceInstance>,
+    instance_ttls: &mut std::collections::HashMap<String, u32>,
+    packet: &Packet,
+) {
+    merge_records_into(instances, instance_ttls, packet);
+}
+
 /// First pass over `packet`'s records: creates/updates instances from
 /// PTR/SRV/TXT answers (capped at [`MAX_TRACKED_INSTANCES`]), and
 /// collects A/AAAA addresses by hostname for [`attach_addresses`] — a
 /// record's name may not match any instance's `host` yet if the linking
-/// SRV hasn't been seen.
+/// SRV hasn't been seen. `instance_ttls` only gets an entry when
+/// [`touch_instance`] actually returns one — a name the cap turned away
+/// records no TTL either, so it can't grow a caller's expiry tracking
+/// (e.g. [`crate::browse::Browser`]'s) past the same cap.
 fn collect_records(
     instances: &mut std::collections::HashMap<String, ServiceInstance>,
     instance_ttls: &mut std::collections::HashMap<String, u32>,
@@ -749,30 +780,34 @@ fn collect_records(
         match data {
             RData::PTR(ptr) => {
                 let instance_name = ptr.0.to_string();
-                touch_instance(instances, instance_name.clone());
-                instance_ttls.insert(instance_name, *ttl);
+                if touch_instance(instances, instance_name.clone()).is_some() {
+                    instance_ttls.insert(instance_name, *ttl);
+                }
             }
             RData::SRV(srv) => {
                 if let Some(entry) = touch_instance(instances, name.to_string()) {
                     entry.host = Some(srv.target.to_string());
                     entry.port = Some(srv.port);
+                    instance_ttls.insert(name.to_string(), *ttl);
                 }
-                instance_ttls.insert(name.to_string(), *ttl);
             }
             RData::TXT(txt) => {
                 if let Some(entry) = touch_instance(instances, name.to_string()) {
                     entry.txt = decode_txt(txt);
+                    instance_ttls.insert(name.to_string(), *ttl);
                 }
-                instance_ttls.insert(name.to_string(), *ttl);
             }
             RData::A(a) => {
-                addresses_v4.entry(name.to_string()).or_default().push(a.0);
+                addresses_v4
+                    .entry(name.to_string())
+                    .or_default()
+                    .push((a.0, *ttl));
             }
             RData::AAAA(aaaa) => {
                 addresses_v6
                     .entry(name.to_string())
                     .or_default()
-                    .push(aaaa.0);
+                    .push((aaaa.0, *ttl));
             }
             _ => {}
         }
@@ -800,9 +835,17 @@ fn touch_instance(
     )
 }
 
-/// Second pass: attaches each collected address to every instance whose
-/// `host` matches, deduplicating and capping each instance's address
-/// lists at [`MAX_ADDRESSES_PER_INSTANCE`].
+/// Second pass: applies each collected address to every instance whose
+/// `host` matches — attaching an ordinary (TTL != 0) address, deduplicated
+/// and capped at [`MAX_ADDRESSES_PER_INSTANCE`], or removing one whose
+/// record carried TTL 0 (RFC 6762 §10.1: a goodbye for that specific
+/// address, e.g. a host's IP changing, distinct from a goodbye for the
+/// whole instance via its PTR/SRV/TXT — see [`merge_records_into`]'s
+/// docs). Without this, a withdrawn address would otherwise either be
+/// silently ignored (already present) or, worse, added as if it were
+/// still live (not yet present) — [`collect_records`] can't apply the
+/// removal itself since it hasn't matched the address to an instance's
+/// `host` yet.
 fn attach_addresses(
     instances: &mut std::collections::HashMap<String, ServiceInstance>,
     addresses_v4: &AddressMap<Ipv4Addr>,
@@ -813,21 +856,27 @@ fn attach_addresses(
             continue;
         };
         if let Some(v4) = addresses_v4.get(host) {
-            extend_capped(&mut instance.addresses_v4, v4, MAX_ADDRESSES_PER_INSTANCE);
+            apply_addresses(&mut instance.addresses_v4, v4, MAX_ADDRESSES_PER_INSTANCE);
         }
         if let Some(v6) = addresses_v6.get(host) {
-            extend_capped(&mut instance.addresses_v6, v6, MAX_ADDRESSES_PER_INSTANCE);
+            apply_addresses(&mut instance.addresses_v6, v6, MAX_ADDRESSES_PER_INSTANCE);
         }
     }
 }
 
-/// Appends the addresses in `new` to `existing` that aren't already
-/// present, stopping once `existing` reaches `cap` — used by
-/// [`attach_addresses`] to bound growth per instance per address family.
-fn extend_capped<A: PartialEq + Copy>(existing: &mut Vec<A>, new: &[A], cap: usize) {
-    for &addr in new {
+/// Applies each `(address, ttl)` pair in `new` to `existing`: TTL 0
+/// removes that address immediately (RFC 6762 §10.1 goodbye); any other
+/// TTL appends it unless already present, stopping once `existing`
+/// reaches `cap` — used by [`attach_addresses`] to bound growth per
+/// instance per address family.
+fn apply_addresses<A: PartialEq + Copy>(existing: &mut Vec<A>, new: &[(A, u32)], cap: usize) {
+    for &(addr, ttl) in new {
+        if ttl == 0 {
+            existing.retain(|&a| a != addr);
+            continue;
+        }
         if existing.len() >= cap {
-            return;
+            continue;
         }
         if !existing.contains(&addr) {
             existing.push(addr);
@@ -1329,6 +1378,39 @@ mod tests {
     }
 
     #[test]
+    fn merge_records_into_caps_instance_ttls_along_with_instances() {
+        // A name the MAX_TRACKED_INSTANCES cap turns away must not still grow
+        // instance_ttls — Browser::merge_into_state feeds that map straight
+        // into its own persistent expiry/re-query maps, so an uncapped
+        // instance_ttls would defeat the cap for those too (see
+        // merge_records_into's and collect_records's docs).
+        let mut answers = Vec::new();
+        let mut answer_count: u16 = 0;
+        for i in 0..(MAX_TRACKED_INSTANCES + 1) {
+            let mut ptr_rdata = Vec::new();
+            write_name(&mut ptr_rdata, &format!("instance-{i}._flood._tcp.local")).unwrap();
+            write_record(
+                &mut answers,
+                &mut NameCompressor::new(),
+                "_flood._tcp.local",
+                12,
+                OTHER_TTL_SECS,
+                &ptr_rdata,
+            )
+            .unwrap();
+            answer_count += 1;
+        }
+        let message = build_message(0, 0x8400, (0, &[]), (answer_count, &answers), (0, &[]));
+        let packet = Packet::parse(&message).unwrap();
+
+        let mut instances = std::collections::HashMap::new();
+        let mut instance_ttls = std::collections::HashMap::new();
+        merge_records_into(&mut instances, &mut instance_ttls, &packet);
+
+        assert_eq!(instance_ttls.len(), MAX_TRACKED_INSTANCES);
+    }
+
+    #[test]
     fn merge_records_into_caps_addresses_per_instance() {
         let record = sample_record();
         let mut instances = std::collections::HashMap::new();
@@ -1379,5 +1461,109 @@ mod tests {
 
         let instance = instances.get(&record.full_instance_name()).unwrap();
         assert_eq!(instance.addresses_v4.len(), MAX_ADDRESSES_PER_INSTANCE);
+    }
+
+    /// Builds a message carrying a single A record for `host` at `ttl`
+    /// (0 for an RFC 6762 §10.1 goodbye of that one address).
+    fn a_record_message(host: &str, addr: Ipv4Addr, ttl: u32) -> Vec<u8> {
+        let mut a_only = Vec::new();
+        write_record(
+            &mut a_only,
+            &mut NameCompressor::new(),
+            host,
+            1, /* A */
+            ttl,
+            &addr.octets(),
+        )
+        .unwrap();
+        build_message(0, 0x8400, (0, &[]), (1, &a_only), (0, &[]))
+    }
+
+    #[test]
+    fn merge_records_into_removes_an_address_on_its_own_goodbye() {
+        // RFC 6762 §10.1: a TTL-0 goodbye for one specific A record must
+        // remove that address, independent of whether the owning
+        // instance's PTR/SRV/TXT are being withdrawn at all — e.g. a host
+        // whose IP changed, still fully alive and answering.
+        let record = sample_record();
+        let mut instances = std::collections::HashMap::new();
+
+        let full = build_response(&record, OTHER_TTL_SECS).unwrap();
+        merge_records_into(
+            &mut instances,
+            &mut std::collections::HashMap::new(),
+            &Packet::parse(&full).unwrap(),
+        );
+        let addr = *record
+            .addresses_v4
+            .first()
+            .expect("sample_record() always has one v4 address");
+        assert_eq!(
+            instances
+                .get(&record.full_instance_name())
+                .unwrap()
+                .addresses_v4,
+            vec![addr]
+        );
+
+        let goodbye = a_record_message(&record.host, addr, 0);
+        merge_records_into(
+            &mut instances,
+            &mut std::collections::HashMap::new(),
+            &Packet::parse(&goodbye).unwrap(),
+        );
+
+        let instance = instances
+            .get(&record.full_instance_name())
+            .expect("only the address was withdrawn, not the instance itself");
+        assert!(
+            instance.addresses_v4.is_empty(),
+            "a goodbye for the address must remove it, not leave it stale or re-add it"
+        );
+        // Everything else about the instance is untouched by the address goodbye.
+        assert_eq!(instance.host.as_deref(), Some(record.host.as_str()));
+        assert_eq!(instance.port, Some(record.port));
+    }
+
+    #[test]
+    fn merge_records_into_ignores_a_goodbye_for_an_address_never_seen() {
+        // A TTL-0 record for an address this instance never had must not
+        // add it — a goodbye withdraws data, it never introduces new data.
+        let record = sample_record();
+        let mut instances = std::collections::HashMap::new();
+
+        let srv_and_txt = build_response(&record, OTHER_TTL_SECS).unwrap();
+        let mut packet_bytes = srv_and_txt;
+        // Reuse the full response to establish host, but first confirm
+        // the never-seen address isn't already present.
+        let never_seen = Ipv4Addr::new(203, 0, 113, 9);
+        merge_records_into(
+            &mut instances,
+            &mut std::collections::HashMap::new(),
+            &Packet::parse(&packet_bytes).unwrap(),
+        );
+        assert!(
+            !instances
+                .get(&record.full_instance_name())
+                .unwrap()
+                .addresses_v4
+                .contains(&never_seen)
+        );
+
+        packet_bytes = a_record_message(&record.host, never_seen, 0);
+        merge_records_into(
+            &mut instances,
+            &mut std::collections::HashMap::new(),
+            &Packet::parse(&packet_bytes).unwrap(),
+        );
+
+        assert!(
+            !instances
+                .get(&record.full_instance_name())
+                .unwrap()
+                .addresses_v4
+                .contains(&never_seen),
+            "a goodbye must never add the address it withdraws"
+        );
     }
 }

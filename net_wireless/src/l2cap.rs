@@ -268,6 +268,19 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
         self.inboxes.get_mut(&cid).and_then(VecDeque::pop_front)
     }
 
+    /// Discards any per-channel state this mux still holds for `cid` —
+    /// its stashed inbox and, if it was an ERTM channel, its
+    /// retransmission/reassembly state. Called whenever the mux itself
+    /// determines a channel is permanently unusable (the peer closed
+    /// it, or ERTM's own retry budget is exhausted), since neither
+    /// case leaves the caller able to run [`Self::disconnect`]'s own
+    /// cleanup — there's no live peer left to complete that handshake
+    /// with. Idempotent: safe to call on a `cid` with nothing cached.
+    fn forget_channel(&mut self, cid: u16) {
+        self.inboxes.remove(&cid);
+        self.ertm_states.remove(&cid);
+    }
+
     /// Reads the next signaling-channel command, stashing (not
     /// discarding) any non-signaling PDU it passes over — see the
     /// struct doc.
@@ -502,11 +515,7 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
             }
             if cid == CID_SIGNALING {
                 if let Some((CODE_DISCONNECTION_REQUEST, ident, data)) = parse_command(&payload) {
-                    let closed_cid = data
-                        .get(0..2)
-                        .and_then(|b| b.try_into().ok())
-                        .map(u16::from_le_bytes);
-                    self.reply_to_disconnect(ident, data)?;
+                    let closed_cid = self.handle_disconnect_request(ident, data)?;
                     if closed_cid == Some(channel.local_cid) {
                         return Err(SerialDriverError::CommandFailed(
                             "peer closed the L2CAP channel".into(),
@@ -540,7 +549,7 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
             let (cid, payload) = self.read_pdu()?;
             if cid == CID_SIGNALING {
                 if let Some((CODE_DISCONNECTION_REQUEST, ident, data)) = parse_command(&payload) {
-                    self.reply_to_disconnect(ident, data)?;
+                    self.handle_disconnect_request(ident, data)?;
                 }
                 continue;
             }
@@ -559,6 +568,33 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
         self.send_command(CODE_DISCONNECTION_RESPONSE, ident, &echo)
     }
 
+    /// Handles a received Disconnection Request naming *any* channel —
+    /// not necessarily the one the caller (`recv`/`recv_ertm`/
+    /// `recv_any`) is itself waiting on. Replies (required either way)
+    /// and, since the peer just told us this channel is gone and
+    /// nothing will ever call [`Self::disconnect`] for it now,
+    /// immediately forgets whatever this mux still cached for it —
+    /// otherwise that state would sit in `inboxes`/`ertm_states`
+    /// forever, freed only when the whole mux is dropped. Returns the
+    /// closed CID, if the request parsed well enough to identify one,
+    /// so a caller waiting specifically on that channel can still
+    /// report it as an error.
+    fn handle_disconnect_request(
+        &mut self,
+        ident: u8,
+        data: &[u8],
+    ) -> Result<Option<u16>, SerialDriverError> {
+        let closed_cid = data
+            .get(0..2)
+            .and_then(|b| b.try_into().ok())
+            .map(u16::from_le_bytes);
+        self.reply_to_disconnect(ident, data)?;
+        if let Some(cid) = closed_cid {
+            self.forget_channel(cid);
+        }
+        Ok(closed_cid)
+    }
+
     /// Closes `channel`: sends Disconnection Request and waits for the
     /// matching Disconnection Response. Consumes `channel` — it isn't
     /// usable afterward either way, successful teardown or not.
@@ -572,8 +608,7 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
         for _ in 0..MAX_SIGNALING_ROUNDS {
             let (code, cmd_ident, _data) = self.read_command()?;
             if code == CODE_DISCONNECTION_RESPONSE && cmd_ident == ident {
-                self.inboxes.remove(&channel.local_cid);
-                self.ertm_states.remove(&channel.local_cid);
+                self.forget_channel(channel.local_cid);
                 return Ok(());
             }
         }
@@ -1466,6 +1501,7 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
                 {
                     unacked.retry_count += 1;
                     if unacked.retry_count > state.params.max_transmit {
+                        self.forget_channel(channel.local_cid);
                         return Err(SerialDriverError::CommandFailed(
                             "ERTM peer stopped acknowledging; exceeded max_transmit retries".into(),
                         ));
@@ -1505,6 +1541,7 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
             };
             unacked.retry_count += 1;
             if unacked.retry_count > max_transmit {
+                self.forget_channel(channel.local_cid);
                 return Err(SerialDriverError::CommandFailed(
                     "ERTM peer stopped acknowledging; exceeded max_transmit retries".into(),
                 ));
@@ -1523,11 +1560,15 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
         self.send_pdu(channel.remote_cid, &frame)
     }
 
-    /// Applies one received I-frame: in order, delivers it (and drains
-    /// any now-contiguous buffered frames behind it) and sends `RR`; out
-    /// of order but within the negotiated window, buffers it and sends
-    /// `SREJ` for the still-missing sequence (only once per gap, tracked
-    /// via `srej_sent`); outside the window, ignores it as stale.
+    /// Applies one received I-frame: in order, delivers it and drains any
+    /// now-contiguous buffered frames behind it, then sends `RR` — unless
+    /// that drain itself stops at a *new* gap for which a later sequence
+    /// is already buffered (proof it's a real loss, not just a frame not
+    /// yet sent), in which case it sends `SREJ` for that gap instead; out
+    /// of order but within the negotiated window, buffers the frame and
+    /// sends `SREJ` for the still-missing sequence; outside the window,
+    /// ignores it as stale. Never sends more than one `SREJ` per
+    /// outstanding gap (tracked via `srej_sent`).
     fn process_i_frame(
         &mut self,
         channel: &L2capChannel,
@@ -1565,8 +1606,24 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
                     state.srej_sent &= !(1u64 << state.expected_rx_seq);
                     state.expected_rx_seq = state.expected_rx_seq.wrapping_add(1) & SEQ_MASK;
                 }
-                Outcome::Delivered {
-                    ack_seq: state.expected_rx_seq,
+                // The cascade above can expose a *new* gap distinct from
+                // the one (if any) that originally caused a frame to be
+                // buffered out of order: it stops as soon as
+                // `expected_rx_seq` itself isn't buffered, but a *later*
+                // sequence still might be — concrete evidence that this
+                // new gap is a real loss, not simply a frame not yet
+                // sent. Left unrequested, that gap would never resolve
+                // once the peer has no further reason to send anything
+                // (no new out-of-order arrival ever revisits it, since
+                // this is the only place that checks).
+                let missing = state.expected_rx_seq;
+                let bit = 1u64 << missing;
+                let gap_confirmed = state.out_of_order.iter().any(Option::is_some);
+                if gap_confirmed && state.srej_sent & bit == 0 {
+                    state.srej_sent |= bit;
+                    Outcome::Buffered { srej_seq: missing }
+                } else {
+                    Outcome::Delivered { ack_seq: missing }
                 }
             } else {
                 let idx = usize::from(tx_seq);
@@ -1674,6 +1731,7 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
             }
             state.total_retries += 1;
             if state.total_retries > u32::from(state.params.max_transmit) {
+                self.forget_channel(channel.local_cid);
                 return Err(SerialDriverError::CommandFailed(
                     "ERTM retransmission timer expired too many times without a response".into(),
                 ));
@@ -1814,13 +1872,8 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
                 Some((cid, payload)) if cid == CID_SIGNALING => {
                     if let Some((CODE_DISCONNECTION_REQUEST, ident, data)) = parse_command(&payload)
                     {
-                        let closed_cid = data
-                            .get(0..2)
-                            .and_then(|b| b.try_into().ok())
-                            .map(u16::from_le_bytes);
-                        self.reply_to_disconnect(ident, data)?;
+                        let closed_cid = self.handle_disconnect_request(ident, data)?;
                         if closed_cid == Some(channel.local_cid) {
-                            self.ertm_states.remove(&channel.local_cid);
                             return Err(SerialDriverError::CommandFailed(
                                 "peer closed the L2CAP channel".into(),
                             ));
@@ -2469,6 +2522,113 @@ mod tests {
         assert_eq!(mux.recv(&second).unwrap(), b"second");
     }
 
+    /// A Disconnection Request naming a channel *other* than the one a
+    /// `recv` call is waiting on must still forget that other channel's
+    /// state — not just reply and move on. Regression test for a leak:
+    /// the mux only ever forgot a closed channel's stashed inbox when
+    /// the closed CID happened to match whatever `recv` call detected
+    /// the close, so a channel closed while a *different* channel's
+    /// `recv` was in progress kept its inbox entry for the rest of the
+    /// mux's lifetime — permanent, unbounded growth as more channels
+    /// got opened and closed that way over a long-lived ACL link.
+    #[test]
+    fn recv_forgets_a_different_channels_state_when_the_peer_closes_it_meanwhile() {
+        let second_local_cid = LOCAL_CID + 1;
+        let second_remote_cid = REMOTE_CID + 1;
+
+        let mut inbound = acl_packet(
+            ACL_HANDLE,
+            &l2cap_pdu(
+                CID_SIGNALING,
+                &command(
+                    CODE_CONNECTION_RESPONSE,
+                    1,
+                    &conn_rsp(REMOTE_CID, LOCAL_CID, CONN_RESULT_SUCCESS),
+                ),
+            ),
+        );
+        inbound.extend_from_slice(&acl_packet(
+            ACL_HANDLE,
+            &l2cap_pdu(
+                CID_SIGNALING,
+                &command(
+                    CODE_CONFIGURATION_RESPONSE,
+                    2,
+                    &conf_rsp(REMOTE_CID, CONF_RESULT_SUCCESS),
+                ),
+            ),
+        ));
+        inbound.extend_from_slice(&acl_packet(
+            ACL_HANDLE,
+            &l2cap_pdu(
+                CID_SIGNALING,
+                &command(CODE_CONFIGURATION_REQUEST, 9, &conf_req(LOCAL_CID, None)),
+            ),
+        ));
+        inbound.extend_from_slice(&acl_packet(
+            ACL_HANDLE,
+            &l2cap_pdu(
+                CID_SIGNALING,
+                &command(
+                    CODE_CONNECTION_RESPONSE,
+                    1,
+                    &conn_rsp(second_remote_cid, second_local_cid, CONN_RESULT_SUCCESS),
+                ),
+            ),
+        ));
+        inbound.extend_from_slice(&acl_packet(
+            ACL_HANDLE,
+            &l2cap_pdu(
+                CID_SIGNALING,
+                &command(
+                    CODE_CONFIGURATION_RESPONSE,
+                    2,
+                    &conf_rsp(second_remote_cid, CONF_RESULT_SUCCESS),
+                ),
+            ),
+        ));
+        inbound.extend_from_slice(&acl_packet(
+            ACL_HANDLE,
+            &l2cap_pdu(
+                CID_SIGNALING,
+                &command(
+                    CODE_CONFIGURATION_REQUEST,
+                    10,
+                    &conf_req(second_local_cid, None),
+                ),
+            ),
+        ));
+
+        // While a caller waits on `first`, `second` gets some data
+        // stashed (queued, per the mux's own documented behavior), and
+        // only then does the peer close `second` outright — all before
+        // `first`'s own data shows up.
+        inbound.extend_from_slice(&acl_packet(
+            ACL_HANDLE,
+            &l2cap_pdu(second_local_cid, b"stashed"),
+        ));
+        let mut disconn_req = Vec::new();
+        disconn_req.extend_from_slice(&second_local_cid.to_le_bytes());
+        disconn_req.extend_from_slice(&second_remote_cid.to_le_bytes());
+        inbound.extend_from_slice(&acl_packet(
+            ACL_HANDLE,
+            &l2cap_pdu(
+                CID_SIGNALING,
+                &command(CODE_DISCONNECTION_REQUEST, 20, &disconn_req),
+            ),
+        ));
+        inbound.extend_from_slice(&acl_packet(ACL_HANDLE, &l2cap_pdu(LOCAL_CID, b"first")));
+
+        let mut transport = MockTransport::new(&inbound);
+        let mut hci = HciController::new(&mut transport);
+        let mut mux = L2capMux::new(&mut hci, ACL_HANDLE);
+        let first = mux.connect_channel(PSM_RFCOMM).unwrap();
+        let second = mux.connect_channel(PSM_RFCOMM).unwrap();
+
+        assert_eq!(mux.recv(&first).unwrap(), b"first");
+        assert!(!mux.inboxes.contains_key(&second.local_cid()));
+    }
+
     // --- Enhanced Retransmission Mode ---
 
     thread_local! {
@@ -2884,6 +3044,62 @@ mod tests {
         assert_eq!(transport.outbound, expected_srej);
     }
 
+    /// A second, non-contiguous loss exposed only *after* a cascade
+    /// delivery must get its own `SREJ` — otherwise, once the peer has no
+    /// more data to send, the connection stalls forever: nothing ever
+    /// re-triggers a request for the newly-exposed gap. Sequence: tx_seq
+    /// 1, 3, 4 arrive out of order (only tx_seq 0's gap is requested, via
+    /// `SREJ(0)`, matching the single documented outstanding SREJ);
+    /// tx_seq 0 then arrives, cascading delivery through 0 and 1 and
+    /// exposing a fresh gap at 2 — with 3 and 4 already buffered as
+    /// concrete evidence 2 was really lost, not merely late.
+    #[test]
+    fn ertm_new_gap_exposed_by_cascade_gets_its_own_srej() {
+        let mut inbound = ertm_data_frame(&encode_i_frame(1, 0, SAR_UNSEGMENTED, None, b"b", true));
+        inbound.extend_from_slice(&ertm_data_frame(&encode_i_frame(
+            3,
+            0,
+            SAR_UNSEGMENTED,
+            None,
+            b"d",
+            true,
+        )));
+        inbound.extend_from_slice(&ertm_data_frame(&encode_i_frame(
+            4,
+            0,
+            SAR_UNSEGMENTED,
+            None,
+            b"e",
+            true,
+        )));
+        inbound.extend_from_slice(&ertm_data_frame(&encode_i_frame(
+            0,
+            0,
+            SAR_UNSEGMENTED,
+            None,
+            b"a",
+            true,
+        )));
+        let mut transport = MockTransport::new(&inbound);
+        let mut hci = HciController::new(&mut transport);
+        let mut mux = L2capMux::new(&mut hci, ACL_HANDLE);
+        let channel = ertm_channel(LOCAL_CID, REMOTE_CID);
+        install_ertm_state(&mut mux, &channel, default_ertm_params());
+
+        assert_eq!(mux.recv(&channel).unwrap(), b"a");
+
+        let state = mux.ertm_states.get(&channel.local_cid).unwrap();
+        assert_eq!(state.expected_rx_seq, 2);
+        assert!(state.out_of_order[3].is_some());
+        assert!(state.out_of_order[4].is_some());
+
+        let mut expected = ertm_outbound_frame(&encode_s_frame(0, SUPER_SREJ, false, false, true));
+        expected.extend_from_slice(&ertm_outbound_frame(&encode_s_frame(
+            2, SUPER_SREJ, false, false, true,
+        )));
+        assert_eq!(transport.outbound, expected);
+    }
+
     #[test]
     fn ertm_filling_the_missing_frame_delivers_both_in_order() {
         let mut inbound = ertm_data_frame(&encode_i_frame(
@@ -3066,5 +3282,49 @@ mod tests {
         let mut expected = frame.clone();
         expected.extend_from_slice(&frame);
         assert_eq!(transport.outbound, expected);
+    }
+
+    /// Regression test for a leak: once ERTM's own retry budget is
+    /// exhausted (the peer has definitively stopped acknowledging),
+    /// nothing will ever call `disconnect()` for that channel — there's
+    /// no live peer left to complete that handshake with — so the mux
+    /// must forget the channel's state itself right there, or it sits
+    /// in `ertm_states` for the rest of the mux's lifetime. Same
+    /// scenario and setup as
+    /// [`ertm_retransmission_timer_fires_after_the_deadline_and_gives_up_past_max_transmit`],
+    /// checking the mux's own bookkeeping instead of the wire traffic.
+    #[test]
+    fn ertm_forgets_channel_state_once_the_peer_stops_acknowledging() {
+        let mut transport = MockTransport::new(&[]);
+        let mut hci = HciController::new(&mut transport);
+        let mut mux = L2capMux::new(&mut hci, ACL_HANDLE);
+        let channel = ertm_channel(LOCAL_CID, REMOTE_CID);
+        set_fake_now(Instant::now());
+        install_ertm_state(
+            &mut mux,
+            &channel,
+            ErtmParams {
+                max_transmit: 1,
+                ..default_ertm_params()
+            },
+        );
+        mux.send(&channel, b"one").unwrap();
+        assert!(mux.ertm_states.contains_key(&channel.local_cid));
+
+        // First deadline: one retry allowed (max_transmit=1) and taken.
+        advance_fake_clock(Duration::from_millis(2500));
+        assert!(mux.recv(&channel).is_err());
+        assert!(mux.ertm_states.contains_key(&channel.local_cid));
+
+        // Second deadline, still no ack: retry budget exhausted — a
+        // hard, unrecoverable failure for this channel.
+        advance_fake_clock(Duration::from_millis(2500));
+        assert!(matches!(
+            mux.recv(&channel),
+            Err(SerialDriverError::CommandFailed(_))
+        ));
+
+        assert!(!mux.ertm_states.contains_key(&channel.local_cid));
+        assert!(!mux.inboxes.contains_key(&channel.local_cid));
     }
 }

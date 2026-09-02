@@ -408,11 +408,43 @@ const MAX_FRAMES_BEFORE_RSTACK: u32 = 16;
 /// [`AshHost::connect_with_window`] for a wider one.
 const DEFAULT_WINDOW_SIZE: u8 = 1;
 
+/// The hard ceiling [`AshHost::connect_with_window`] clamps a
+/// caller-requested window to. `frmNum`/`ackNum` are 3-bit fields — a
+/// mod-8 sequence space (`% 8` throughout this module, e.g.
+/// [`AshHost::send_data`]'s `acknowledges_us`) — and [`AshHost::send_batch`]'s
+/// window is a plain FIFO of `(frm_num, payload)` pairs keyed by that
+/// field. Once more than 8 frames can be genuinely outstanding at once,
+/// the same wire-level `frmNum` would have to be reused by a second,
+/// different frame before the first's ever acknowledged, and a peer's
+/// single cumulative `ack_num` can no longer tell "nothing new
+/// acknowledged yet" from "everything but the newest, coincidentally
+/// same-numbered frame is" — an ambiguity in what's representable on the
+/// wire itself, not merely a bookkeeping detail this driver could paper
+/// over. A window at exactly the sequence space's size (8) stays
+/// unambiguous: `send_batch`'s FIFO never holds more than `window_size`
+/// entries at once, so at most 8 (all-distinct) `frmNum` values are ever
+/// outstanding together.
+const MAX_WINDOW_SIZE: u8 = 8;
+
 /// Bounds how many read attempts [`AshHost::wait_while_flow_paused`]
 /// makes waiting for an `XON` to clear a prior `XOFF`, so a peer that
 /// pauses flow control and never resumes it can't hang a send forever —
 /// the same bounded-wait philosophy as `MAX_RESYNCS`/`MAX_RETRANSMITS`.
 const MAX_XOFF_WAITS: u32 = 64;
+
+/// Bounds how many frames [`AshHost::receive_data`] will skip that aren't
+/// the `DATA` frame it's waiting for (a stray `ACK`/`NAK`), and how many
+/// consecutive rounds of [`AshHost::send_batch`]'s read loop can pass with
+/// no acknowledgment progress (an `RST`/`RSTACK`/`ERROR` frame, or an
+/// `ACK`/`DATA` whose `ack_num` doesn't advance the window). Without this,
+/// a peer that never sends the frame kind actually being waited for could
+/// keep either call reading forever instead of ever reaching
+/// `MAX_RETRANSMITS` — the same bounded-skip idiom as
+/// `spinel::MAX_UNRELATED_FRAMES`/`ezsp::MAX_UNRELATED_FRAMES`. Genuine
+/// progress in `send_batch` (the window actually shrinking) resets its own
+/// counter, so this doesn't cap how many payloads one `send_batch` call
+/// can carry.
+const MAX_STRAY_FRAMES: u32 = 64;
 
 /// A real ASH host-side connection over any `Read + Write` UART-like
 /// transport: the `RST`/`RSTACK` reset handshake, then either
@@ -466,7 +498,7 @@ impl<T: Read + Write> AshHost<T> {
                     io,
                     next_frm_num: 0,
                     expected_frm_num: 0,
-                    window_size: window_size.max(1),
+                    window_size: window_size.clamp(1, MAX_WINDOW_SIZE),
                     flow_paused,
                     pending_frames: VecDeque::new(),
                 });
@@ -585,6 +617,7 @@ impl<T: Read + Write> AshHost<T> {
         let mut to_send: VecDeque<Vec<u8>> = payloads.iter().map(|p| p.to_vec()).collect();
         let mut window: VecDeque<(u8, Vec<u8>)> = VecDeque::new();
         let mut rounds = 0u32;
+        let mut stray_frames = 0u32;
 
         loop {
             while window.len() < usize::from(self.window_size) {
@@ -606,6 +639,7 @@ impl<T: Read + Write> AshHost<T> {
                 return Ok(()); // everything sent and acknowledged
             }
 
+            let window_len_before_read = window.len();
             match self.read_one_frame() {
                 Ok(Frame::Ack { ack_num }) => apply_cumulative_ack(&mut window, ack_num),
                 Ok(data @ Frame::Data { ack_num, .. }) => {
@@ -629,6 +663,23 @@ impl<T: Read + Write> AshHost<T> {
                     self.resend_window(&mut window)?;
                 }
                 Err(e) => return Err(e),
+            }
+
+            // A frame that didn't shrink the window (an RST/RSTACK/ERROR,
+            // or an ACK/DATA whose ack_num just re-acknowledges the same
+            // front entry) made no real progress; an endless stream of
+            // those must not spin this loop forever. Real progress resets
+            // the count, so this only bounds *consecutive* no-progress
+            // reads, not the total payloads one call can carry.
+            if window.len() < window_len_before_read {
+                stray_frames = 0;
+            } else {
+                stray_frames += 1;
+                if stray_frames > MAX_STRAY_FRAMES {
+                    return Err(SerialDriverError::Malformed(
+                        "too many ASH frames without acknowledgment progress in send_batch".into(),
+                    ));
+                }
             }
         }
     }
@@ -657,7 +708,7 @@ impl<T: Read + Write> AshHost<T> {
     /// waiting otherwise — e.g. a duplicate the peer resent because our
     /// previous `ACK` was lost.
     pub fn receive_data(&mut self) -> Result<Vec<u8>, SerialDriverError> {
-        loop {
+        for _ in 0..MAX_STRAY_FRAMES {
             let frame = self.read_one_frame()?;
             let Frame::Data {
                 frm_num, payload, ..
@@ -678,6 +729,9 @@ impl<T: Read + Write> AshHost<T> {
                 ack_num: self.expected_frm_num,
             })?;
         }
+        Err(SerialDriverError::Malformed(
+            "too many unrelated ASH frames while waiting for DATA".into(),
+        ))
     }
 }
 
@@ -927,6 +981,17 @@ mod tests {
     }
 
     #[test]
+    fn connect_with_window_clamps_a_caller_requested_window_to_the_ash_sequence_space() {
+        // frmNum/ackNum are 3-bit (mod-8) fields: a window of 9 or more
+        // would let `send_batch` hold two genuinely different
+        // outstanding frames sharing the same wire-level frmNum, which a
+        // peer's single cumulative ack_num field can't disambiguate.
+        let mut transport = MockTransport::new(&rstack_bytes());
+        let host = AshHost::connect_with_window(&mut transport, 200).unwrap();
+        assert_eq!(host.window_size, MAX_WINDOW_SIZE);
+    }
+
+    #[test]
     fn connect_sends_a_cancel_byte_before_the_rst_frame() {
         let mut transport = MockTransport::new(&rstack_bytes());
         AshHost::connect(&mut transport).unwrap();
@@ -1094,6 +1159,26 @@ mod tests {
     }
 
     #[test]
+    fn send_batch_gives_up_after_too_many_frames_without_ack_progress() {
+        let mut inbound = rstack_bytes();
+        // The peer only ever re-sends RSTACK — never an ACK/NAK/DATA that
+        // would actually acknowledge our pending frame. None of these make
+        // window progress, so MAX_STRAY_FRAMES bounds the spin instead of
+        // looping forever (distinct from MAX_RETRANSMITS, which only
+        // counts NAK/timeout rounds).
+        for _ in 0..=MAX_STRAY_FRAMES {
+            inbound.extend(rstack_bytes());
+        }
+        let mut transport = MockTransport::new(&inbound);
+        let mut host = AshHost::connect(&mut transport).unwrap();
+
+        assert!(matches!(
+            host.send_batch(&[&[1]]),
+            Err(SerialDriverError::Malformed(_))
+        ));
+    }
+
+    #[test]
     fn connect_with_window_of_one_behaves_like_stop_and_wait() {
         let mut inbound = rstack_bytes();
         inbound.extend(Frame::Ack { ack_num: 1 }.encode());
@@ -1196,6 +1281,23 @@ mod tests {
 
         let payload = host.receive_data().unwrap();
         assert_eq!(payload, vec![0xAB]);
+    }
+
+    #[test]
+    fn receive_data_gives_up_after_too_many_stray_frames_instead_of_hanging_forever() {
+        let mut inbound = rstack_bytes();
+        // Only ever ACKs, never a DATA frame: MAX_STRAY_FRAMES bounds the
+        // skip instead of looping forever.
+        for ack_num in 0..=MAX_STRAY_FRAMES as u8 {
+            inbound.extend(Frame::Ack { ack_num }.encode());
+        }
+        let mut transport = MockTransport::new(&inbound);
+        let mut host = AshHost::connect(&mut transport).unwrap();
+
+        assert!(matches!(
+            host.receive_data(),
+            Err(SerialDriverError::Malformed(_))
+        ));
     }
 
     #[test]

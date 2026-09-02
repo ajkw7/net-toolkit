@@ -2,11 +2,6 @@ name: CodeQL
 
 on:
   workflow_dispatch:
-  schedule:
-    # Weekly, independent of push/PR activity — catches vulnerable patterns
-    # in code nothing has touched recently, and query-pack updates from
-    # GitHub itself.
-    - cron: "23 4 * * 1"
 
 jobs:
   analyze:

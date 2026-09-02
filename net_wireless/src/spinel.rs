@@ -50,8 +50,12 @@ pub const PROP_INTERFACE_TYPE: u32 = 3;
 /// encode as a single byte with the same bit pattern as the value itself.
 #[must_use]
 pub fn pack_uint(mut value: u32) -> Vec<u8> {
+    // A u32 always finishes encoding within 5 base-128 digits (5*7 = 35
+    // covers the full 32-bit range) — the same bound `unpack_uint` checks
+    // on the way back in.
+    const MAX_BYTES: u32 = 5;
     let mut out = Vec::with_capacity(1);
-    loop {
+    for _ in 0..MAX_BYTES {
         let mut byte = (value & 0x7F) as u8;
         value >>= 7;
         if value != 0 {
@@ -62,6 +66,7 @@ pub fn pack_uint(mut value: u32) -> Vec<u8> {
             return out;
         }
     }
+    unreachable!("a u32 always finishes encoding within MAX_BYTES digits")
 }
 
 /// Decodes a Spinel "Packed Unsigned Integer" from the start of `bytes`,

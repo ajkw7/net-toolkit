@@ -3,10 +3,14 @@ resolver = "3"
 members = [
     "net_mdns",
     "net_rf_mapper",
+    "net_resolver",
     "net_rns_file_transfer",
+    "net_scanner",
     "net_sniffer",
     "net_ssh_guard",
     "net_ssh_guard/bpf-sys",
+    "net_traceroute",
+    "net_wireguard",
     "net_wireless",
 ]
 
@@ -75,6 +79,15 @@ criterion = "0.8.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+# `net_wireguard`/`net_traceroute`/`net_resolver`/`net_mdns`/`net_scanner`
+# gate their otherwise-private wire-format parsers `pub` under
+# `cfg(fuzzing)` so their `fuzz/` targets (a separate crate, built by
+# `cargo fuzz`, which sets this cfg) can reach them without widening
+# each crate's real public API in a normal build. `fuzzing` isn't one of
+# rustc's own well-known cfg names, so it needs declaring here or every
+# one of those `#[cfg(fuzzing)]`s trips `unexpected_cfgs` under this
+# workspace's `-D warnings` CI gate.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
