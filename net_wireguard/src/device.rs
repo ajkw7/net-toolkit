@@ -29,9 +29,11 @@ use std::time::Duration;
 const MAX_PACKET_LEN: usize = 65535;
 
 /// How long a UDP read blocks before the event loop rechecks `running`
-/// and drains any queued TUN packets — mirrors this workspace's
-/// existing capture-loop pattern (`net_sniffer::capture`, `net_mdns::socket`).
-const POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// and drains any queued TUN packets. This also bounds the added latency
+/// of an outbound TUN packet that arrives while the loop is blocked in
+/// `recv_from`, so it is kept short (a 200 ms value delayed every idle-
+/// start outbound packet by up to 200 ms).
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// A running WireGuard tunnel: one local identity, a UDP socket, a TUN
 /// device, and a table of peers.
@@ -182,6 +184,11 @@ impl Device {
             let Some(peer) = self.peers.get_mut(peer_index) else {
                 continue;
             };
+            // Drop the routing entry of the timed-out Initiation we are
+            // about to replace, so retries don't leak index-table entries.
+            if let Some(stale) = peer.pending_index() {
+                self.peer_by_local_index.remove(&stale);
+            }
             let Some(endpoint) = peer.endpoint else {
                 continue;
             };
@@ -314,12 +321,16 @@ impl Device {
             return Ok(());
         };
         let key = mac::cookie_key(&peer.static_public);
-        // The mac1 this cookie replies to isn't tracked per-peer in this
-        // simplified device (see README "Known gaps"); WireGuard servers
-        // in practice only send a Cookie Reply under load, which this
-        // device never triggers, so accepting one from a real peer here
-        // is already a rare path this crate mostly only needs to parse.
-        let cookie = mac::decrypt_cookie(&key, &reply.nonce, &reply.encrypted_cookie, &[0u8; 16])?;
+        // The cookie is AEAD-bound to the mac1 of the Initiation it
+        // answers (whitepaper §5.4.7); a reply with no Initiation sent
+        // is unsolicited.
+        let Some(provoking_mac1) = peer.last_init_mac1() else {
+            return Err(WireGuardError::UnexpectedMessage(
+                "cookie reply without a prior initiation",
+            ));
+        };
+        let cookie =
+            mac::decrypt_cookie(&key, &reply.nonce, &reply.encrypted_cookie, &provoking_mac1)?;
         peer.store_cookie(cookie);
         Ok(())
     }

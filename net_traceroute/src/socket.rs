@@ -24,6 +24,17 @@ const RECV_SLICE: Duration = Duration::from_millis(200);
 /// without inviting a larger allocation than any real reply needs.
 const RECV_BUF_LEN: usize = 1500;
 
+/// An Echo Reply only counts as reaching the destination if it came from
+/// the destination itself; one from any other host (spoofed, or a stray
+/// reply sharing our id/seq) would end the trace early with a false
+/// "reached". Time Exceeded/Unreachable legitimately come from routers.
+fn reply_source_is_plausible(reply: Reply, target: Ipv4Addr) -> bool {
+    match reply {
+        Reply::DestinationReached { from } => from == target,
+        Reply::HopExpired { .. } | Reply::DestinationUnreachable { .. } => true,
+    }
+}
+
 /// A raw ICMPv4 socket, open for the lifetime of a trace.
 pub struct IcmpSocket(Socket);
 
@@ -64,6 +75,7 @@ impl IcmpSocket {
     /// matching — an ordinary "no reply from this hop," not a failure.
     pub fn recv_reply(
         &self,
+        target: Ipv4Addr,
         timeout: Duration,
         id: u16,
         seq: u16,
@@ -83,7 +95,9 @@ impl IcmpSocket {
             match (&self.0).read(&mut buf) {
                 Ok(n) => {
                     let received = buf.get(..n).unwrap_or(&buf);
-                    if let Some(reply) = packet::parse_reply(received, id, seq) {
+                    if let Some(reply) = packet::parse_reply(received, id, seq)
+                        && reply_source_is_plausible(reply, target)
+                    {
                         return Ok(Some((reply, started.elapsed())));
                     }
                     // Not our probe's reply (someone else's ICMP traffic
@@ -95,5 +109,28 @@ impl IcmpSocket {
                 Err(e) => return Err(TracerouteError::SocketIo(e)),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_echo_reply_from_a_host_other_than_the_target_is_rejected() {
+        let target = Ipv4Addr::new(8, 8, 8, 8);
+        let other = Ipv4Addr::new(1, 2, 3, 4);
+        assert!(reply_source_is_plausible(
+            Reply::DestinationReached { from: target },
+            target
+        ));
+        assert!(!reply_source_is_plausible(
+            Reply::DestinationReached { from: other },
+            target
+        ));
+        assert!(reply_source_is_plausible(
+            Reply::HopExpired { from: other },
+            target
+        ));
     }
 }

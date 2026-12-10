@@ -30,7 +30,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use dns_parser::{Packet, QueryType, Question};
+use dns_parser::{Packet, QueryType, Question, RData};
 
 use crate::error::MdnsError;
 use crate::record::{self, OTHER_TTL_SECS, ServiceRecord};
@@ -69,6 +69,9 @@ const JITTER_MAX_MS: u64 = 120;
 const ANNOUNCE_COUNT: u32 = 2;
 /// See [`ANNOUNCE_COUNT`].
 const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// RFC 6762 §6: minimum spacing between multicasts of the same record.
+const MULTICAST_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Advertises one or more [`ServiceRecord`]s over mDNS: joins the
 /// multicast group at construction, then [`Responder::run`] sends an
@@ -155,6 +158,8 @@ impl Responder {
         self.announce()?;
 
         let mut buf = [0u8; RECV_BUF_LEN];
+        // RFC 6762 §6: a given record is multicast at most once per second.
+        let mut last_multicast: Vec<Option<Instant>> = vec![None; self.records.len()];
         while running.load(Ordering::SeqCst) {
             let Some((n, from)) = self.socket.recv(&mut buf, POLL_INTERVAL)? else {
                 continue;
@@ -169,7 +174,11 @@ impl Responder {
                 continue;
             }
             for question in &packet.questions {
-                self.answer(question, from)?;
+                // A failed reply (e.g. a transient send error during a
+                // network change) must not take the whole responder down.
+                if let Err(err) = self.answer(question, from, &packet, &mut last_multicast) {
+                    log::warn!("failed to answer an mDNS query from {from}: {err}");
+                }
             }
         }
         Ok(())
@@ -198,11 +207,32 @@ impl Responder {
     /// query for the instance name or host directly. `from` is where the
     /// query came from, used only if `question.prefer_unicast` asks for
     /// a direct reply instead of the usual multicast one.
-    fn answer(&self, question: &Question, from: SocketAddr) -> Result<(), MdnsError> {
-        let matching: Vec<&ServiceRecord> = self
+    fn answer(
+        &self,
+        question: &Question,
+        from: SocketAddr,
+        packet: &Packet,
+        last_multicast: &mut [Option<Instant>],
+    ) -> Result<(), MdnsError> {
+        let now = Instant::now();
+        let matching: Vec<usize> = self
             .records
             .iter()
-            .filter(|record| self.question_matches(question, record))
+            .enumerate()
+            .filter(|(_, record)| self.question_matches(question, record))
+            // RFC 6762 §7.1: don't repeat what the querier already knows.
+            .filter(|(_, record)| !is_known_answer(packet, record))
+            // RFC 6762 §6: rate-limit multicast replies per record. A
+            // unicast (QU) reply goes only to the asker and isn't limited.
+            .filter(|(i, _)| {
+                question.prefer_unicast
+                    || last_multicast
+                        .get(*i)
+                        .copied()
+                        .flatten()
+                        .is_none_or(|t| now.duration_since(t) >= MULTICAST_MIN_INTERVAL)
+            })
+            .map(|(i, _)| i)
             .collect();
         if matching.is_empty() {
             return Ok(());
@@ -212,12 +242,18 @@ impl Responder {
         // jitter window rather than each re-rolling independently.
         std::thread::sleep(jitter_delay());
 
-        for record in matching {
+        for index in matching {
+            let Some(record) = self.records.get(index) else {
+                continue;
+            };
             let response = record::build_response(record, OTHER_TTL_SECS)?;
             if question.prefer_unicast {
                 self.socket.send_to(&response, from)?;
             } else {
                 self.socket.send(&response)?;
+                if let Some(slot) = last_multicast.get_mut(index) {
+                    *slot = Some(Instant::now());
+                }
             }
         }
         Ok(())
@@ -225,19 +261,42 @@ impl Responder {
 
     fn question_matches(&self, question: &Question, record: &ServiceRecord) -> bool {
         let qname = question.qname.to_string();
+        // RFC 6762 §16: names are compared case-insensitively.
         match question.qtype {
-            QueryType::PTR => qname == record.service_name(),
+            QueryType::PTR => names_equal(&qname, &record.service_name()),
             QueryType::SRV | QueryType::TXT | QueryType::A | QueryType::AAAA => {
-                qname == record.full_instance_name() || qname == record.host
+                names_equal(&qname, &record.full_instance_name())
+                    || names_equal(&qname, &record.host)
             }
             QueryType::All => {
-                qname == record.service_name()
-                    || qname == record.full_instance_name()
-                    || qname == record.host
+                names_equal(&qname, &record.service_name())
+                    || names_equal(&qname, &record.full_instance_name())
+                    || names_equal(&qname, &record.host)
             }
             _ => false,
         }
     }
+}
+
+/// RFC 6762 §7.1 known-answer suppression: `true` if the querying host
+/// already lists a PTR for this record's service pointing at its
+/// instance with at least half the TTL we'd send ("MUST NOT answer"
+/// threshold), so repeating it would be redundant traffic.
+fn is_known_answer(packet: &Packet, record: &ServiceRecord) -> bool {
+    let service = record.service_name();
+    let instance = record.full_instance_name();
+    packet.answers.iter().any(|known| {
+        known.ttl >= OTHER_TTL_SECS / 2
+            && names_equal(&known.name.to_string(), &service)
+            && matches!(&known.data, RData::PTR(ptr) if names_equal(&ptr.0.to_string(), &instance))
+    })
+}
+
+/// DNS name equality per RFC 6762 §16 / RFC 1035 §2.3.3: ASCII
+/// case-insensitive, ignoring a trailing root dot.
+fn names_equal(a: &str, b: &str) -> bool {
+    a.trim_end_matches('.')
+        .eq_ignore_ascii_case(b.trim_end_matches('.'))
 }
 
 /// The names a set of [`ServiceRecord`]s claims exclusively: each
@@ -359,7 +418,10 @@ fn find_conflicting_name(packet: &Packet, names: &[String]) -> Option<String> {
         .chain(&packet.additional)
         .find_map(|record| {
             let record_name = record.name.to_string();
-            names.iter().find(|&n| *n == record_name).cloned()
+            names
+                .iter()
+                .find(|&n| names_equal(n, &record_name))
+                .cloned()
         })
 }
 
@@ -377,13 +439,13 @@ fn lost_simultaneous_probe(
 ) -> Result<bool, MdnsError> {
     for question in &packet.questions {
         let qname = question.qname.to_string();
-        if !names.contains(&qname) {
+        if !names.iter().any(|n| names_equal(n, &qname)) {
             continue;
         }
         let theirs: Vec<record::ProposedRecord> = packet
             .nameservers
             .iter()
-            .filter(|rr| rr.name.to_string() == qname)
+            .filter(|rr| names_equal(&rr.name.to_string(), &qname))
             .filter_map(record::proposed_record_from_rdata)
             .collect();
         if theirs.is_empty() {
@@ -439,6 +501,13 @@ impl Drop for Responder {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr as V4;
+
+    #[test]
+    fn names_equal_is_case_insensitive_and_ignores_a_trailing_dot() {
+        assert!(names_equal("_IPP._tcp.local", "_ipp._tcp.local"));
+        assert!(names_equal("My-Host.local.", "my-host.local"));
+        assert!(!names_equal("a.local", "b.local"));
+    }
 
     fn record_with(instance_name: &str, host: &str) -> ServiceRecord {
         record_with_port(instance_name, host, 631)

@@ -11,7 +11,7 @@
 //! [`REKEY_AFTER_TIME`]), not the whitepaper §6's full retry/keepalive
 //! timer state machine.
 
-use crate::constants::REKEY_AFTER_TIME;
+use crate::constants::{HANDSHAKE_INIT_LEN, REKEY_AFTER_TIME, REKEY_TIMEOUT};
 use crate::error::WireGuardError;
 use crate::handshake::{self, DecryptedInitiation, Initiator, TransportKeys};
 use crate::keys::KeyPair;
@@ -54,6 +54,9 @@ pub struct Peer {
     /// this peer sent us — whitepaper §5.4.2's anti-replay rule for the
     /// handshake itself. See [`Self::accepts_timestamp`].
     last_handshake_timestamp: Option<[u8; 12]>,
+    /// `mac1` of the last Initiation we sent: the AAD a Cookie Reply
+    /// answering it must authenticate under (whitepaper §5.4.7).
+    last_init_mac1: Option<[u8; 16]>,
 }
 
 impl Peer {
@@ -76,7 +79,20 @@ impl Peer {
             last_initiated: None,
             held_cookie: None,
             last_handshake_timestamp: None,
+            last_init_mac1: None,
         }
+    }
+
+    /// `mac1` of the most recent Initiation sent to this peer, if any.
+    #[must_use]
+    pub fn last_init_mac1(&self) -> Option<[u8; 16]> {
+        self.last_init_mac1
+    }
+
+    /// Local index of an in-flight (unanswered) handshake, if any.
+    #[must_use]
+    pub fn pending_index(&self) -> Option<u32> {
+        self.pending.as_ref().map(|(index, _)| *index)
     }
 
     /// Records a cookie received from this peer in a Cookie Reply,
@@ -146,8 +162,13 @@ impl Peer {
     /// `REKEY_AFTER_TIME` — and no handshake is already in flight.
     #[must_use]
     pub fn should_initiate(&self) -> bool {
+        // An unanswered Initiation is retried after REKEY_TIMEOUT
+        // (whitepaper §6.4); without this a single lost packet would
+        // wedge the peer permanently.
         if self.pending.is_some() {
-            return false;
+            return self
+                .last_initiated
+                .is_some_and(|t| t.elapsed() >= REKEY_TIMEOUT);
         }
         match self.session_started {
             None => true,
@@ -172,6 +193,9 @@ impl Peer {
             local_index,
             cookie,
         );
+        self.last_init_mac1 = bytes
+            .get(HANDSHAKE_INIT_LEN - 32..HANDSHAKE_INIT_LEN - 16)
+            .and_then(|m| <[u8; 16]>::try_from(m).ok());
         self.pending = Some((local_index, initiator));
         self.last_initiated = Some(Instant::now());
         bytes
@@ -284,6 +308,26 @@ mod tests {
         peer.static_public = KeyPair::generate().public();
         let _ = peer.initiate(&local_static, 1, None);
         assert!(!peer.should_initiate());
+    }
+
+    #[test]
+    fn an_unanswered_handshake_is_retried_after_rekey_timeout() {
+        let mut peer = Peer::new(KeyPair::generate().public(), [0u8; 32], vec![]);
+        let local_static = KeyPair::generate();
+        let _ = peer.initiate(&local_static, 1, None);
+        assert!(!peer.should_initiate());
+        assert_eq!(peer.pending_index(), Some(1));
+        peer.last_initiated = Instant::now().checked_sub(REKEY_TIMEOUT);
+        assert!(peer.should_initiate());
+    }
+
+    #[test]
+    fn initiate_records_the_mac1_a_cookie_reply_must_bind_to() {
+        let mut peer = Peer::new(KeyPair::generate().public(), [0u8; 32], vec![]);
+        let local_static = KeyPair::generate();
+        let bytes = peer.initiate(&local_static, 1, None);
+        let init = crate::message::parse_handshake_init(&bytes).unwrap();
+        assert_eq!(peer.last_init_mac1(), Some(init.mac1));
     }
 
     #[test]

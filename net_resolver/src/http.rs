@@ -73,7 +73,18 @@ pub fn read_response(stream: &mut impl BufRead) -> Result<Vec<u8>, ResolverError
         if let Some((name, value)) = line.split_once(':') {
             let value = value.trim();
             match name.trim().to_ascii_lowercase().as_str() {
-                "content-length" => content_length = value.parse().ok(),
+                "content-length" => {
+                    let parsed: usize = value.parse().map_err(|_| {
+                        ResolverError::Http(format!("invalid Content-Length {value:?}"))
+                    })?;
+                    // RFC 9112 §6.3: conflicting lengths must be rejected.
+                    if content_length.is_some_and(|prev| prev != parsed) {
+                        return Err(ResolverError::Http(
+                            "conflicting Content-Length headers".to_string(),
+                        ));
+                    }
+                    content_length = Some(parsed);
+                }
                 "transfer-encoding" if value.eq_ignore_ascii_case("chunked") => chunked = true,
                 _ => {}
             }
@@ -230,6 +241,26 @@ mod tests {
     #[test]
     fn read_response_rejects_a_content_length_over_the_limit() {
         let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 999999\r\n\r\n";
+        let mut cursor: &[u8] = raw;
+        assert!(matches!(
+            read_response(&mut cursor),
+            Err(ResolverError::Http(_))
+        ));
+    }
+
+    #[test]
+    fn read_response_rejects_an_unparseable_content_length() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\nhello";
+        let mut cursor: &[u8] = raw;
+        assert!(matches!(
+            read_response(&mut cursor),
+            Err(ResolverError::Http(_))
+        ));
+    }
+
+    #[test]
+    fn read_response_rejects_conflicting_content_lengths() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!";
         let mut cursor: &[u8] = raw;
         assert!(matches!(
             read_response(&mut cursor),

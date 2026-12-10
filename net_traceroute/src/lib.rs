@@ -140,7 +140,7 @@ pub fn trace(
             let seq = u16::from(ttl) << 8 | u16::from(probe_index);
             socket.send_probe(target, ttl, id, seq)?;
 
-            probes.push(match socket.recv_reply(config.timeout, id, seq)? {
+            probes.push(match socket.recv_reply(target, config.timeout, id, seq)? {
                 Some((reply, rtt)) => {
                     let (from, reached_destination, unreachable) = match reply {
                         Reply::HopExpired { from } => (from, false, false),

@@ -44,7 +44,32 @@ the same partial chunks still on disk.
 
 import hashlib
 import os
+import re
 import shutil
+
+# `file_id` is a SHA-256 hex digest when computed by a real sender, but on
+# the *receiving* side it arrives from the remote peer and is joined into
+# a filesystem path (`_staging_dir`) that is later `rmtree`d. Accept only a
+# plain token so a peer can't smuggle `..`/separators into that path.
+_SAFE_FILE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+# Upper bound on a peer-declared chunk_count; bounds the per-chunk loops
+# (`existing_chunks`, `try_finalize`) a peer can otherwise make arbitrarily
+# long.
+MAX_CHUNK_COUNT = 1 << 20
+
+
+def is_safe_file_id(file_id):
+    return isinstance(file_id, str) and _SAFE_FILE_ID.fullmatch(file_id) is not None
+
+
+def is_sane_chunk_count(chunk_count):
+    return isinstance(chunk_count, int) and 1 <= chunk_count <= MAX_CHUNK_COUNT
+
+
+def is_valid_offer_ids(file_id, chunk_count):
+    """Both peer-supplied identifiers of an offer/check request are safe."""
+    return is_safe_file_id(file_id) and is_sane_chunk_count(chunk_count)
 
 
 def file_id_for(file_path):
@@ -79,10 +104,10 @@ def chunk_bytes(file_path, chunk_index, chunk_size):
 
 
 def _staging_dir(out_dir, file_id):
-    # Hidden (leading-dot) and namespaced under out_dir so it never
-    # shows up alongside, or collides with, a real received file. Unlike
-    # a peer-supplied file_name (see try_finalize), file_id is locally
-    # computed here, so there's no path-traversal risk to guard against.
+    # `file_id` is peer-supplied on the receiving side, so it is validated
+    # here as well as at the request handlers (defense in depth).
+    if not is_safe_file_id(file_id):
+        raise ValueError(f"unsafe file_id: {file_id!r}")
     return os.path.join(out_dir, ".partial", file_id)
 
 

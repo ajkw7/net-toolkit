@@ -208,6 +208,14 @@ class Bridge:
             RNS.log(f"[bridge] malformed file_offer on link {link_id}", RNS.LOG_WARNING)
             return {"accept": False}
 
+        if not chunked_transfer.is_valid_offer_ids(file_id, chunk_count):
+            RNS.log(
+                f"[bridge] rejecting file_offer on link {link_id}: unsafe file_id "
+                "or out-of-range chunk_count",
+                RNS.LOG_WARNING,
+            )
+            return {"accept": False}
+
         if _exceeds_max_size(file_size):
             RNS.log(
                 f"rejecting file offer on link {link_id}: {file_size} bytes "
@@ -270,6 +278,8 @@ class Bridge:
             file_id = str(data["file_id"])
             chunk_count = int(data["chunk_count"])
         except (TypeError, KeyError, ValueError):
+            return {"complete": False}
+        if not chunked_transfer.is_valid_offer_ids(file_id, chunk_count):
             return {"complete": False}
         with _state_lock:
             if file_id in _completed_file_ids:

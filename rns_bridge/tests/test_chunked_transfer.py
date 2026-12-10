@@ -141,3 +141,33 @@ def test_try_finalize_confines_output_to_out_dir(tmp_path, malicious_name):
     out_path = chunked_transfer.try_finalize(out_dir, file_id, count, malicious_name)
 
     assert out_path.startswith(out_dir)
+
+
+@pytest.mark.parametrize(
+    "bad", ["..", "../..", "a/b", "a\\b", "", ".", "x" * 129, "id with space", None, 5]
+)
+def test_unsafe_file_ids_are_rejected(bad):
+    assert not chunked_transfer.is_safe_file_id(bad)
+
+
+def test_real_sha256_file_ids_are_accepted():
+    assert chunked_transfer.is_safe_file_id(hashlib.sha256(b"x").hexdigest())
+
+
+def test_a_traversing_file_id_never_reaches_the_filesystem(tmp_path):
+    out_dir = str(tmp_path / "out")
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "keep.txt").write_text("precious")
+
+    with pytest.raises(ValueError):
+        chunked_transfer.write_chunk(out_dir, "../../victim", 0, b"x")
+    with pytest.raises(ValueError):
+        chunked_transfer.try_finalize(out_dir, "../../victim", 1, "a.bin")
+
+    assert (victim / "keep.txt").read_text() == "precious"
+
+
+@pytest.mark.parametrize("bad", [0, -1, chunked_transfer.MAX_CHUNK_COUNT + 1, "3", None, 1.5])
+def test_out_of_range_chunk_counts_are_rejected(bad):
+    assert not chunked_transfer.is_sane_chunk_count(bad)
