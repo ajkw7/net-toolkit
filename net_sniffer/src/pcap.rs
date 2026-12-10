@@ -112,12 +112,23 @@ pub struct PcapRecord {
 /// file path.
 pub struct PcapReader<R> {
     reader: R,
+    /// File was written big-endian (magic read byte-swapped).
+    big_endian: bool,
+    /// Timestamps carry nanoseconds (magic `0xa1b23c4d`) rather than micros.
+    nanos: bool,
+    /// Largest per-record captured length accepted: the file's own
+    /// declared snaplen (tcpdump's default is 262144, above this tool's
+    /// own `SNAPLEN`), clamped to a hard cap so a corrupt length can't
+    /// force a huge allocation.
+    max_incl_len: u32,
 }
 
+/// Hard cap on a single record's captured length (16 MiB).
+const MAX_RECORD_LEN: u32 = 1 << 24;
+
 impl PcapReader<BufReader<File>> {
-    /// Opens `path` and validates its 24-byte global header. Only
-    /// little-endian classic pcap with `LINKTYPE_ETHERNET` is
-    /// supported — the same format [`PcapWriter`] writes.
+    /// Opens `path` and validates its 24-byte global header (see
+    /// [`PcapReader::from_reader`] for the accepted variants).
     pub fn open(path: &Path) -> Result<Self> {
         let file =
             File::open(path).with_context(|| format!("opening pcap file {}", path.display()))?;
@@ -129,46 +140,79 @@ impl PcapReader<BufReader<File>> {
 impl<R: Read> PcapReader<R> {
     /// Validates `reader`'s 24-byte global header the same way
     /// [`PcapReader::open`] does, for a source that isn't a file (a
-    /// network stream, an in-memory buffer, fuzzer input, ...).
+    /// network stream, an in-memory buffer, fuzzer input, ...). Accepts
+    /// classic pcap in either byte order, with microsecond or
+    /// nanosecond timestamps; only `LINKTYPE_ETHERNET` is supported.
     pub fn from_reader(mut reader: R) -> Result<Self> {
         let mut header = [0u8; 24];
         reader
             .read_exact(&mut header)
             .context("reading pcap global header")?;
 
-        let magic = u32_le_at(&header, 0);
-        if magic != 0xa1b2c3d4 {
-            bail!("not a little-endian classic pcap stream (magic {magic:#010x})");
-        }
+        let (big_endian, nanos) = match u32_le_at(&header, 0) {
+            0xa1b2_c3d4 => (false, false),
+            0xa1b2_3c4d => (false, true),
+            0xd4c3_b2a1 => (true, false),
+            0x4d3c_b2a1 => (true, true),
+            magic => bail!("not a classic pcap stream (magic {magic:#010x})"),
+        };
+        let field = |offset: usize| {
+            let raw = u32_le_at(&header, offset);
+            if big_endian { raw.swap_bytes() } else { raw }
+        };
 
-        let linktype = u32_le_at(&header, 20);
+        let linktype = field(20);
         if linktype != LINKTYPE_ETHERNET {
             bail!(
                 "stream uses linktype {linktype}; only LINKTYPE_ETHERNET ({LINKTYPE_ETHERNET}) is supported"
             );
         }
+        let max_incl_len = field(16).clamp(SNAPLEN, MAX_RECORD_LEN);
 
-        Ok(Self { reader })
+        Ok(Self {
+            reader,
+            big_endian,
+            nanos,
+            max_incl_len,
+        })
     }
 
     /// Reads the next record, or `None` at a clean end-of-file (no
-    /// partial record header pending).
+    /// partial record header pending). A header cut off partway is an
+    /// error, not a silent end of the capture.
     pub fn next_record(&mut self) -> Result<Option<PcapRecord>> {
         let mut header = [0u8; 16];
-        match self.reader.read_exact(&mut header) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e).context("reading pcap record header"),
+        let mut filled = 0;
+        while filled < header.len() {
+            let slice = header.get_mut(filled..).unwrap_or_default();
+            match self.reader.read(slice) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e).context("reading pcap record header"),
+            }
+        }
+        if filled == 0 {
+            return Ok(None);
+        }
+        if filled < header.len() {
+            bail!("truncated pcap record header ({filled} of 16 bytes)");
         }
 
-        let ts_secs = u32_le_at(&header, 0);
-        let ts_micros = u32_le_at(&header, 4);
-        let incl_len = u32_le_at(&header, 8);
-        let original_len = u32_le_at(&header, 12);
+        let field = |offset: usize| {
+            let raw = u32_le_at(&header, offset);
+            if self.big_endian { raw.swap_bytes() } else { raw }
+        };
+        let ts_secs = field(0);
+        let ts_sub = field(4);
+        let ts_micros = if self.nanos { ts_sub / 1000 } else { ts_sub };
+        let incl_len = field(8);
+        let original_len = field(12);
 
-        if incl_len > SNAPLEN {
+        if incl_len > self.max_incl_len {
             bail!(
-                "pcap record captured length {incl_len} exceeds snaplen {SNAPLEN}; file may be corrupt"
+                "pcap record captured length {incl_len} exceeds the limit {}; file may be corrupt",
+                self.max_incl_len
             );
         }
 
@@ -331,6 +375,79 @@ mod tests {
         std::fs::remove_file(&path).ok();
 
         assert_eq!(records, vec![vec![1], vec![2], vec![3]]);
+    }
+
+    /// A one-record pcap stream built by hand in the requested byte order
+    /// and timestamp resolution (as other tools — and big-endian hosts —
+    /// write them).
+    fn foreign_pcap(big_endian: bool, nanos: bool, snaplen: u32, frame: &[u8]) -> Vec<u8> {
+        let w = |v: u32| {
+            if big_endian {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+        let w16 = |v: u16| {
+            if big_endian {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+        let magic: u32 = if nanos { 0xa1b2_3c4d } else { 0xa1b2_c3d4 };
+        let mut out = Vec::new();
+        out.extend_from_slice(&w(magic));
+        out.extend_from_slice(&w16(2));
+        out.extend_from_slice(&w16(4));
+        out.extend_from_slice(&w(0));
+        out.extend_from_slice(&w(0));
+        out.extend_from_slice(&w(snaplen));
+        out.extend_from_slice(&w(LINKTYPE_ETHERNET));
+        out.extend_from_slice(&w(1_700_000_000)); // ts_sec
+        out.extend_from_slice(&w(if nanos { 123_456_789 } else { 123_456 }));
+        out.extend_from_slice(&w(frame.len() as u32));
+        out.extend_from_slice(&w(frame.len() as u32));
+        out.extend_from_slice(frame);
+        out
+    }
+
+    #[test]
+    fn reader_accepts_big_endian_and_nanosecond_pcaps() {
+        for (be, ns) in [(false, false), (false, true), (true, false), (true, true)] {
+            let bytes = foreign_pcap(be, ns, 262_144, &[1, 2, 3]);
+            let mut reader = PcapReader::from_reader(bytes.as_slice()).unwrap();
+            let rec = reader.next_record().unwrap().unwrap();
+            assert_eq!(rec.captured, vec![1, 2, 3], "be={be} ns={ns}");
+            assert_eq!(rec.ts_secs, 1_700_000_000);
+            assert_eq!(rec.ts_micros, 123_456, "be={be} ns={ns}");
+            assert!(reader.next_record().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn reader_accepts_records_up_to_the_files_own_snaplen() {
+        let frame = vec![0u8; SNAPLEN as usize + 1000];
+        let bytes = foreign_pcap(false, false, 262_144, &frame);
+        let mut reader = PcapReader::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(reader.next_record().unwrap().unwrap().captured.len(), frame.len());
+    }
+
+    #[test]
+    fn reader_rejects_a_record_longer_than_the_declared_snaplen_floor() {
+        // Default floor is SNAPLEN even if the header claims a smaller one.
+        let frame = vec![0u8; SNAPLEN as usize + 1];
+        let bytes = foreign_pcap(false, false, 100, &frame);
+        let mut reader = PcapReader::from_reader(bytes.as_slice()).unwrap();
+        assert!(reader.next_record().is_err());
+    }
+
+    #[test]
+    fn reader_errors_on_a_partial_record_header_instead_of_ending_quietly() {
+        let mut bytes = foreign_pcap(false, false, 65_535, &[1]);
+        bytes.truncate(24 + 7); // 7 of the record's 16 header bytes
+        let mut reader = PcapReader::from_reader(bytes.as_slice()).unwrap();
+        assert!(reader.next_record().is_err());
     }
 
     #[test]

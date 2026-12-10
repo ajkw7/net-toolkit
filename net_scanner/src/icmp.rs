@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 /// mirrors `net_traceroute::socket`'s identical `RECV_SLICE`.
 const RECV_SLICE: Duration = Duration::from_millis(200);
 const RECV_BUF_LEN: usize = 1500;
+/// Most targets one sweep can address: the probe's 16-bit ICMP sequence
+/// number is the index into the target list.
+pub const MAX_TARGETS: usize = 1 << 16;
 
 /// One target's ping result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +47,12 @@ pub fn scan(
     let socket = Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4))
         .map_err(|e| ScanError::SocketSetup(e.to_string()))?;
     let id = (std::process::id() & 0xffff) as u16;
+
+    // Bounded read so an unbounded iterator can't exhaust memory.
+    let targets: Vec<Ipv4Addr> = targets.into_iter().take(MAX_TARGETS + 1).collect();
+    if targets.len() > MAX_TARGETS {
+        return Err(ScanError::TooManyTargets(targets.len()));
+    }
 
     // Parallel to each other: `pending[seq]` is who probe `seq` went to,
     // `sent_at[seq]` is when — both indexed by the probe's own sequence
@@ -79,8 +88,11 @@ pub fn scan(
                 let received = buf.get(..n).unwrap_or(&buf);
                 if let Some((seq, from)) = parse_reply(received, id) {
                     let index = usize::from(seq);
+                    // First reply wins: a duplicate must not overwrite the
+                    // RTT already measured.
                     if pending.get(index) == Some(&from)
                         && let Some(slot) = replied.get_mut(index)
+                        && slot.is_none()
                         && let Some(started) = sent_at.get(index)
                     {
                         *slot = Some(started.elapsed());

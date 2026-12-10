@@ -18,26 +18,42 @@ pub struct PortResult {
     pub open: bool,
 }
 
+/// Most connection attempts in flight at once.
+const MAX_CONCURRENCY: usize = 64;
+
 /// Attempts a TCP connection to every port `ports` yields on `target`,
-/// each bounded by `timeout`. `ports`' own length is the loop bound —
-/// same as every other scan in this crate — so pick a range you're
-/// prepared to wait on; each closed/filtered port costs up to `timeout`
-/// itself; unlike [`crate::arp::scan`]/[`crate::icmp::scan`], there's no
-/// way to fan probes out concurrently on one socket, since each port
-/// needs its own TCP connection attempt.
+/// each bounded by `timeout`. Each port needs its own connection
+/// attempt, so ports are probed in batches of [`MAX_CONCURRENCY`]
+/// threads: a batch costs at most one `timeout`, instead of every
+/// filtered port costing a full `timeout` back-to-back. Results are
+/// returned in the order `ports` yielded them.
 pub fn scan(
     target: Ipv4Addr,
     ports: impl IntoIterator<Item = u16>,
     timeout: Duration,
 ) -> Vec<PortResult> {
-    ports
-        .into_iter()
-        .map(|port| {
-            let addr = SocketAddr::from((target, port));
-            let open = TcpStream::connect_timeout(&addr, timeout).is_ok();
-            PortResult { port, open }
-        })
-        .collect()
+    let ports: Vec<u16> = ports.into_iter().collect();
+    let mut results = Vec::with_capacity(ports.len());
+    for batch in ports.chunks(MAX_CONCURRENCY) {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = batch
+                .iter()
+                .map(|&port| {
+                    scope.spawn(move || {
+                        let addr = SocketAddr::from((target, port));
+                        TcpStream::connect_timeout(&addr, timeout).is_ok()
+                    })
+                })
+                .collect();
+            for (handle, &port) in handles.into_iter().zip(batch) {
+                results.push(PortResult {
+                    port,
+                    open: handle.join().unwrap_or(false),
+                });
+            }
+        });
+    }
+    results
 }
 
 #[cfg(test)]

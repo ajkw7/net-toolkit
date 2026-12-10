@@ -14,6 +14,10 @@ pub const PORT: u16 = 443;
 /// (Cloudflare, Google, Quad9) actually serves at.
 pub const DEFAULT_PATH: &str = "/dns-query";
 
+/// RFC 8484 §4.1 recommends ID 0 for DoH (HTTP already correlates
+/// request and response, and it keeps messages cache-friendly).
+const QUERY_ID: u16 = 0;
+
 /// Resolves `name`'s `A` records against `server` (a DoH resolver's
 /// hostname — used both to connect and to verify its certificate) at
 /// `path` (see [`DEFAULT_PATH`]) over DNS-over-HTTPS.
@@ -32,9 +36,9 @@ pub fn resolve_a(
 ) -> Result<Vec<Ipv4Addr>, ResolverError> {
     let mut stream = tls::connect(server, PORT, &[b"http/1.1"], timeout)?;
 
-    let query = message::build_query(name, 1)?;
+    let query = message::build_query(name, QUERY_ID)?;
     http::write_post_request(&mut stream, server, path, &query)?;
     let body = http::read_response(&mut stream)?;
 
-    message::parse_a_records(&body)
+    message::parse_response(&body, QUERY_ID)
 }

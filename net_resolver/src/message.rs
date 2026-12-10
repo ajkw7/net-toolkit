@@ -5,7 +5,7 @@
 //! query needs.
 
 use crate::error::ResolverError;
-use dns_parser::{Builder, Packet, QueryClass, QueryType, RData};
+use dns_parser::{Builder, Packet, QueryClass, QueryType, RData, ResponseCode};
 use std::net::Ipv4Addr;
 
 /// Builds a standard recursive `A` query for `name`, tagged with `id`
@@ -49,6 +49,37 @@ pub fn build_query(name: &str, id: u16) -> Result<Vec<u8>, ResolverError> {
     // whole message is at most ~280 bytes even at the 255-byte name cap
     // this function itself enforces above.
     Ok(builder.build().unwrap_or_else(|truncated| truncated))
+}
+
+/// Parses a response to a query built with [`build_query`] and `id`,
+/// rejecting anything that isn't a matching, successful answer: wrong
+/// transaction ID, the QR bit not set (i.e. a query echoed back), or a
+/// non-`NOERROR` RCODE (e.g. `NXDOMAIN`, `SERVFAIL`) — which would
+/// otherwise be indistinguishable from "no A records".
+///
+/// # Errors
+/// Returns [`ResolverError::DnsMessage`] on any of the above, or if
+/// `raw` isn't a well-formed DNS message.
+pub fn parse_response(raw: &[u8], id: u16) -> Result<Vec<Ipv4Addr>, ResolverError> {
+    let packet = Packet::parse(raw).map_err(|e| ResolverError::DnsMessage(e.to_string()))?;
+    if packet.header.id != id {
+        return Err(ResolverError::DnsMessage(format!(
+            "response ID {} does not match query ID {id}",
+            packet.header.id
+        )));
+    }
+    if packet.header.query {
+        return Err(ResolverError::DnsMessage(
+            "message is a query, not a response".to_string(),
+        ));
+    }
+    if packet.header.response_code != ResponseCode::NoError {
+        return Err(ResolverError::DnsMessage(format!(
+            "server returned {}",
+            packet.header.response_code
+        )));
+    }
+    parse_a_records(raw)
 }
 
 /// Extracts every `A` record's address from a parsed DNS response.
@@ -195,6 +226,41 @@ mod tests {
 
         let addrs = parse_a_records(&response).unwrap();
         assert_eq!(addrs, vec![Ipv4Addr::new(93, 184, 216, 34)]);
+    }
+
+    fn synthetic_response(id: u16, flags_byte3: u8) -> Vec<u8> {
+        let mut r = build_query("example.com", id).unwrap();
+        if let Some(b) = r.get_mut(2) {
+            *b |= 0x80; // QR
+        }
+        if let Some(b) = r.get_mut(3) {
+            *b = (*b & 0xF0) | flags_byte3; // RCODE
+        }
+        r
+    }
+
+    #[test]
+    fn parse_response_accepts_a_matching_noerror_response() {
+        let r = synthetic_response(7, 0);
+        assert!(parse_response(&r, 7).unwrap().is_empty());
+    }
+
+    #[test]
+    fn parse_response_rejects_a_mismatched_id() {
+        let r = synthetic_response(7, 0);
+        assert!(parse_response(&r, 8).is_err());
+    }
+
+    #[test]
+    fn parse_response_rejects_an_echoed_query() {
+        let q = build_query("example.com", 7).unwrap();
+        assert!(parse_response(&q, 7).is_err());
+    }
+
+    #[test]
+    fn parse_response_rejects_nxdomain() {
+        let r = synthetic_response(7, 3);
+        assert!(parse_response(&r, 7).is_err());
     }
 
     #[test]

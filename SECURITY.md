@@ -143,9 +143,10 @@ hardware/OS services directly:
 
 ## Workspace-wide notes
 
-- No CI is configured for this repository. `cargo test --workspace` and,
-  for `rns_bridge`, `python -m pytest rns_bridge/tests` are the two
-  commands to run before trusting a change.
+- CI (`.github/workflows/ci.yml`) runs fmt, clippy, tests, docs, MSRV,
+  `cargo deny`, the Python checks, and a fuzz-build on every push and pull
+  request; `fuzz-wf.yml` runs the fuzz targets on demand. Locally,
+  `scripts/ci.sh` mirrors the Linux job.
 - `net_ssh_guard`'s eBPF component and `net_sniffer`'s live-capture path
   are Linux-only; they compile to a clear "unsupported on this platform"
   stub elsewhere rather than silently doing nothing. `net_wireless`

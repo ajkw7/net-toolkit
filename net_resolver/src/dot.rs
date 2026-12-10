@@ -29,7 +29,8 @@ pub fn resolve_a(
 ) -> Result<Vec<Ipv4Addr>, ResolverError> {
     let mut stream = tls::connect(server, PORT, &[], timeout)?;
 
-    let query = message::build_query(name, 1)?;
+    let id = random_id();
+    let query = message::build_query(name, id)?;
     let len = u16::try_from(query.len()).map_err(|_| {
         ResolverError::DnsMessage("query too long to frame over TCP/TLS".to_string())
     })?;
@@ -49,5 +50,13 @@ pub fn resolve_a(
         .read_exact(&mut response)
         .map_err(ResolverError::TlsIo)?;
 
-    message::parse_a_records(&response)
+    message::parse_response(&response, id)
+}
+
+/// Per-query transaction ID, so a response can be matched to its query
+/// (RFC 7858 §3.3 allows pipelining/out-of-order responses).
+fn random_id() -> u16 {
+    use std::hash::{BuildHasher, RandomState};
+    // `RandomState` is seeded from the OS RNG; avoids a new dependency.
+    u16::try_from(RandomState::new().hash_one(std::time::SystemTime::now()) & 0xFFFF).unwrap_or(1)
 }

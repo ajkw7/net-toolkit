@@ -55,7 +55,11 @@ fn login_regex() -> Option<&'static Regex> {
 pub fn parse(line: &str) -> Option<FailedLogin> {
     let caps = login_regex()?.captures(line)?;
 
-    let ip = caps.get(1)?.as_str().parse().ok()?;
+    let ip: IpAddr = caps.get(1)?.as_str().parse().ok()?;
+    // `::ffff:a.b.c.d` is the same host as `a.b.c.d`: without this it
+    // would slip past an IPv4 allowlist entry and be banned in the wrong
+    // address family (an IPv6 set element doesn't match IPv4 traffic).
+    let ip = ip.to_canonical();
 
     Some(FailedLogin { ip })
 }
@@ -78,6 +82,12 @@ mod tests {
         let login = parse("Failed password for root from 2001:db8::1 port 22 ssh2").unwrap();
 
         assert_eq!(login.ip, "2001:db8::1".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn canonicalizes_ipv4_mapped_ipv6() {
+        let login = parse("Failed password for root from ::ffff:203.0.113.7 port 22 ssh2").unwrap();
+        assert_eq!(login.ip, "203.0.113.7".parse::<IpAddr>().unwrap());
     }
 
     #[test]

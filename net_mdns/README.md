@@ -1,9 +1,8 @@
 # net_mdns
 
-mDNS (RFC 6762) and DNS-SD (RFC 6763) service discovery over real
-multicast — no simulated network, no fake responses.
+mDNS (RFC 6762) and DNS-SD (RFC 6763) service discovery over real multicast.
 
-## Quick start
+## Quick Start
 
 ```rust,no_run
 use net_mdns::{ServiceRecord, TxtEntry, Responder, browse};
@@ -26,24 +25,13 @@ let record = ServiceRecord {
     addresses_v6: vec![],
 };
 let responder = Responder::new(vec![record])?;
-// responder.run(&running) announces (RFC 6762 §8.3), then answers
-// queries until `running` is cleared.
+// responder.run(&running) announces (RFC 6762 §8.3) and answers queries until `running` is cleared.
 # Ok::<(), net_mdns::MdnsError>(())
 ```
 
-`Browser` is the continuous counterpart to `browse()`: instead of one
-fixed-timeout snapshot, it keeps re-querying (RFC 6762 §5.2 schedule)
-and maintains a live, self-expiring view until told to stop.
-
-`Responder::new` probes for name conflicts (RFC 6762 §8.1) and fails
-outright on one rather than auto-renaming; `Responder::new_with_auto_rename`
-opts into a `"name (2)"`-style retry instead.
-
-## Design notes
-
-- Tracked instances/addresses are capped (`MAX_TRACKED_INSTANCES`,
-  `MAX_ADDRESSES_PER_INSTANCE` in `record.rs`) so a flood of responses
-  can't grow memory without bound.
+- `Browser`: continuous counterpart to `browse()` that re-queries on the RFC 6762 §5.2 schedule and expires stale entries.
+- `Responder::new`: probes for name conflicts (RFC 6762 §8.1) and errors on collision; use `Responder::new_with_auto_rename` for `"name (2)"` auto-renaming.
+- Memory bounds: tracked instances and per-instance addresses are capped (`MAX_TRACKED_INSTANCES`, `MAX_ADDRESSES_PER_INSTANCE` in `record.rs`).
 
 ## Testing
 

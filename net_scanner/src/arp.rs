@@ -15,6 +15,14 @@ use crate::error::ScanError;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
+/// ARP requests sent back-to-back before a short pause.
+#[cfg(any(not(target_os = "windows"), feature = "npcap"))]
+const SEND_BATCH: usize = 64;
+/// Pause between batches (see [`SEND_BATCH`]) — caps the rate near 64k
+/// frames/s.
+#[cfg(any(not(target_os = "windows"), feature = "npcap"))]
+const SEND_BATCH_PAUSE: Duration = Duration::from_millis(1);
+
 #[cfg(any(not(target_os = "windows"), feature = "npcap"))]
 use etherparse::{ArpEthIpv4Packet, ArpOperation, ArpPacketSlice, EtherType, Ethernet2Header};
 #[cfg(any(not(target_os = "windows"), feature = "npcap"))]
@@ -92,12 +100,17 @@ pub fn scan(
         };
 
         let mut pending: HashSet<Ipv4Addr> = HashSet::new();
-        for target in targets {
+        for (sent, target) in targets.into_iter().enumerate() {
             pending.insert(target);
             let frame = build_request(source_mac, source_ip, target);
             tx.send_to(&frame, None)
                 .transpose()
                 .map_err(ScanError::SocketIo)?;
+            // Pace the burst: an unthrottled /16 floods the NIC/driver queue
+            // (dropped requests look like silent hosts) and the segment.
+            if (sent + 1) % SEND_BATCH == 0 {
+                std::thread::sleep(SEND_BATCH_PAUSE);
+            }
         }
 
         let mut found: HashMap<Ipv4Addr, [u8; 6]> = HashMap::new();

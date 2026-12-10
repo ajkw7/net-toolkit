@@ -575,6 +575,10 @@ struct BanState {
     enforcer: BanEnforcer,
 }
 
+/// Most distinct source IPs tracked in [`BanState::attempts`] at once.
+const MAX_TRACKED_ATTEMPT_IPS: usize = 100_000;
+static CAP_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn process_new_lines(
     line_buf: &str,
     state: &mut BanState,
@@ -598,6 +602,19 @@ fn process_login_attempt(
     ip: IpAddr,
 ) {
     let now = Instant::now();
+    // Bound memory against a flood of distinct source addresses (trivial
+    // with IPv6): past the cap, untracked newcomers are skipped (and
+    // logged once) rather than growing the map without limit. Existing
+    // offenders keep being counted, so ongoing brute force is still banned.
+    if state.attempts.len() >= MAX_TRACKED_ATTEMPT_IPS && !state.attempts.contains_key(&ip) {
+        if !CAP_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::warn!(
+                "tracking {MAX_TRACKED_ATTEMPT_IPS} distinct offending IPs; \
+                 ignoring new ones until entries age out of the window"
+            );
+        }
+        return;
+    }
     let list = state.attempts.entry(ip).or_default();
     list.push(now);
     list.retain(|timestamp| now.duration_since(*timestamp) < policy.window);
