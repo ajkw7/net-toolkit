@@ -65,7 +65,7 @@ libbpf-cargo = "0.27.0"
 # per-target `[dependencies]` tables (only real package manifests can),
 # so each consuming crate declares exactly the nix features it needs —
 # see net_sniffer's and net_ssh_guard's own Cargo.toml.
-nix = "0.31"
+nix = "0.32"
 # Only used for pre-bind SO_REUSEADDR/SO_REUSEPORT (net_mdns needs this to
 # coexist with any other mDNS responder already on port 5353 — Windows'
 # own mDNS support, Bonjour, Avahi, etc. — which `std::net::UdpSocket`
