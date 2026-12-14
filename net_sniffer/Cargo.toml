@@ -2,7 +2,7 @@
 name = "net_sniffer"
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 description = "A cross-platform packet sniffer with protocol dissection, flow tracking, and pcap export."

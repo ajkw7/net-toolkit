@@ -2,7 +2,7 @@
 name = "net_ssh_guard_bpf_sys"
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 description = "Generated libbpf-rs skeleton for ssh_monitor.bpf.c. Internal to net_ssh_guard; not for direct use."

@@ -48,5 +48,5 @@ Crates parsing untrusted bytes (`net_wireless`, `net_sniffer`, `net_rns_file_tra
 
 ## License and References
 
-- Licensed under `net_toolkit License 1.0` ([LICENSE](LICENSE)), except `net_ssh_guard/ebpf/ssh_monitor.bpf.c` (GPL-2.0-only for Linux kernel eBPF compatibility; see [LICENSE](LICENSE)).
+- Licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)), except `net_ssh_guard/ebpf/ssh_monitor.bpf.c` (GPL-2.0-only for Linux kernel eBPF compatibility; see [NOTICE](NOTICE)).
 - See [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [CHANGELOG.md](CHANGELOG.md).

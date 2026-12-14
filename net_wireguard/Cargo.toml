@@ -2,7 +2,7 @@
 name = "net_wireguard"
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 description = "A WireGuard-compatible VPN tunnel: Noise_IKpsk2 handshake, AEAD transport, and a real cross-platform TUN device."
