@@ -58,7 +58,7 @@ allow = [
 
 # Every workspace member's `license-file.workspace = true` resolves to
 # the same root LICENSE (see the `LicenseRef-net-toolkit-1.0` note
-# above), hence the identical hash across all six entries.
+# above), hence the identical hash across all eleven entries.
 [[licenses.clarify]]
 crate = "net_mdns"
 expression = "LicenseRef-net-toolkit-1.0"

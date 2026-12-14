@@ -2,9 +2,9 @@ use crate::error::{FtError, Result};
 use crate::protocol::{Event, Inbound, Request};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -24,6 +24,7 @@ pub struct BridgeClient {
     stdin: Mutex<ChildStdin>,
     pending: PendingMap,
     next_id: AtomicU64,
+    reader_dead: Arc<AtomicBool>,
     /// Unprompted events (announces, link/resource lifecycle) from the bridge.
     pub events: Receiver<Event>,
 }
@@ -41,14 +42,22 @@ impl BridgeClient {
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (event_tx, event_rx) = channel();
         let child = Arc::new(Mutex::new(child));
+        let reader_dead = Arc::new(AtomicBool::new(false));
 
-        spawn_reader_thread(stdout, pending.clone(), event_tx, child.clone());
+        spawn_reader_thread(
+            stdout,
+            pending.clone(),
+            event_tx,
+            child.clone(),
+            reader_dead.clone(),
+        );
 
         Ok(Self {
             child,
             stdin: Mutex::new(stdin),
             pending,
             next_id: AtomicU64::new(0),
+            reader_dead,
             events: event_rx,
         })
     }
@@ -71,6 +80,11 @@ impl BridgeClient {
     /// single event loop, rather than blocking a thread per concurrent
     /// transfer).
     pub fn call_async(&self, cmd: &'static str, params: Value) -> Result<PendingCall> {
+        if self.reader_dead.load(Ordering::SeqCst) {
+            return Err(FtError::Protocol(
+                "bridge reader thread exited; bridge is no longer usable".to_string(),
+            ));
+        }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
 
         let (tx, rx) = channel();
@@ -143,11 +157,20 @@ impl PendingCall {
                 "bridge error for {}: {msg}",
                 self.cmd
             ))),
-            Err(_) => {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if let Ok(mut pending) = self.pending.lock() {
                     pending.remove(&self.id);
                 }
                 Err(FtError::Timeout(self.cmd))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if let Ok(mut pending) = self.pending.lock() {
+                    pending.remove(&self.id);
+                }
+                Err(FtError::Protocol(format!(
+                    "bridge dropped the pending response channel for {}",
+                    self.cmd
+                )))
             }
         }
     }
@@ -225,13 +248,18 @@ fn take_pipe<T>(pipe: Option<T>, child: &mut Child, which: &str) -> Result<T> {
     })
 }
 
-/// Tries `python3` (the common Unix name) first, falling back to
-/// `python` — a stock python.org install on Windows provides the
-/// latter but not the former, and `python3` there resolves only
-/// through the Microsoft Store app-execution alias.
+/// Tries `python3` first on Unix, and `python` first on Windows — on
+/// Windows 10/11 with a python.org install, `python3` resolves to the
+/// Microsoft Store `WindowsApps\python3.exe` stub whose `spawn()` succeeds
+/// and immediately exits with code 9009 instead of falling through.
 fn spawn_python(net_dir: &std::path::Path) -> std::io::Result<Child> {
+    let interpreters = if cfg!(windows) {
+        ["python", "python3"]
+    } else {
+        ["python3", "python"]
+    };
     let mut last_err = None;
-    for interpreter in ["python3", "python"] {
+    for interpreter in interpreters {
         match Command::new(interpreter)
             .args(["-u", "-m", "rns_bridge.bridge"])
             .current_dir(net_dir)
@@ -250,30 +278,66 @@ fn spawn_python(net_dir: &std::path::Path) -> std::io::Result<Child> {
     }))
 }
 
+const MAX_BRIDGE_LINE_BYTES: usize = 1024 * 1024;
+
+fn read_bounded_line<R: BufRead>(reader: &mut R) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let n = reader
+        .take(MAX_BRIDGE_LINE_BYTES as u64 + 1)
+        .read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > MAX_BRIDGE_LINE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "bridge stdout line exceeded maximum size",
+        ));
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
 fn spawn_reader_thread(
     stdout: std::process::ChildStdout,
     pending: PendingMap,
     events: Sender<Event>,
     child: Arc<Mutex<Child>>,
+    reader_dead: Arc<AtomicBool>,
 ) {
     thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines() {
-            let Ok(line) = line else { break };
-            if line.trim().is_empty() {
-                continue;
-            }
-            if !handle_bridge_line(&line, &pending, &events) {
-                return; // pending map poisoned; no point continuing
+        let mut reader = BufReader::new(stdout);
+        let mut abnormal_error = false;
+        loop {
+            match read_bounded_line(&mut reader) {
+                Ok(Some(line)) => {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    if !handle_bridge_line(&line, &pending, &events) {
+                        abnormal_error = true;
+                        break; // pending map poisoned; no point continuing
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    log::warn!("bridge stdout read error: {err}");
+                    abnormal_error = true;
+                    break;
+                }
             }
         }
         log::warn!("bridge stdout closed; process likely exited");
+        reader_dead.store(true, Ordering::SeqCst);
         fail_all_pending(&pending, "bridge process exited unexpectedly");
-        // Reap now rather than leaving a zombie until `BridgeClient` is
-        // eventually dropped — non-blocking, since the process may not
-        // have fully exited the instant stdout closed.
+        // Reap (and kill if the reader exited abnormally while the child
+        // is still alive, e.g. overlong stdout line or poisoned map).
         if let Ok(mut child) = child.lock() {
-            let _ = child.try_wait();
+            if abnormal_error {
+                let _ = child.kill();
+                let _ = child.wait();
+            } else {
+                let _ = child.try_wait();
+            }
         }
     });
 }
@@ -463,5 +527,21 @@ mod tests {
         drop(call);
 
         assert!(!pending.lock().unwrap().contains_key(&1));
+    }
+
+    #[test]
+    fn wait_returns_protocol_error_when_channel_disconnects() {
+        let (call, tx) = pending_call_with(7);
+        call.pending.lock().unwrap().remove(&7);
+        drop(tx);
+        let err = call.wait(Duration::from_secs(1));
+        assert!(matches!(err, Err(FtError::Protocol(_))));
+    }
+
+    #[test]
+    fn read_bounded_line_rejects_overlong_line() {
+        let overlong = vec![b'a'; MAX_BRIDGE_LINE_BYTES + 10];
+        let mut cursor = BufReader::new(std::io::Cursor::new(overlong));
+        assert!(read_bounded_line(&mut cursor).is_err());
     }
 }

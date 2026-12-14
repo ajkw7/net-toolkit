@@ -4,10 +4,10 @@ Library-only packet dissector (Ethernet, ARP, IPv4/IPv6 with fragmentation, TCP,
 
 Live capture uses `pnet`/libpcap (default on non-Windows; on Windows requires `--features npcap`, Npcap SDK to build, and Npcap runtime in WinPcap-compatible mode). Without `npcap` on Windows, live capture returns an error naming the feature; unit tests run everywhere. Ctrl+C flushes the summary, flow table, and `.pcap` file.
 
-## `cli::Args` Flags
+## Flags
 
 | Flag | Meaning |
-|---|---|
+| --- | --- |
 | `-i, --interface <IF>` | Network interface to capture |
 | `--host <IP>` / `--port <PORT>` | Filter by host IP or TCP/UDP port |
 | `-p, --protocol <PROTO...>` | Filter protocols (`tcp`, `udp`, `icmp`, `icmpv6`, `arp`, `dns`, `mdns`, `dhcp`, `http`, `tls`, `quic`) |
@@ -24,4 +24,4 @@ Live capture uses `pnet`/libpcap (default on non-Windows; on Windows requires `-
 cargo test -p net_sniffer
 ```
 
-See `fuzz/README.md` for `cargo-fuzz` targets on frame dissection and `.pcap`/`.pcapng` parsing.
+See [fuzz/README.md](fuzz/README.md) for `cargo-fuzz` targets on frame dissection and `.pcap`/`.pcapng` parsing.

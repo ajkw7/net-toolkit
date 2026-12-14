@@ -40,6 +40,7 @@ timeout = "1h"
 family = "inet"
 table = "filter"
 set = "ssh_blacklist"
+set_v6 = "ssh_blacklist_v6"
 
 [xdp]
 # Optional in-kernel (XDP/eBPF) SYN-flood auto-ban, alongside the

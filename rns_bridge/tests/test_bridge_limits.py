@@ -59,13 +59,15 @@ def reset_bridge_state():
         dict(bridge._resource_decisions),
         list(bridge._next_id),
         dict(bridge._expecting_chunks),
+        set(bridge._pending_offers),
         dict(bridge._chunked_sends),
-        set(bridge._completed_file_ids),
+        list(bridge._completed_file_ids.items()),
     )
     bridge._links.clear()
     bridge._resource_events.clear()
     bridge._resource_decisions.clear()
     bridge._expecting_chunks.clear()
+    bridge._pending_offers.clear()
     bridge._chunked_sends.clear()
     bridge._completed_file_ids.clear()
     yield
@@ -78,10 +80,12 @@ def reset_bridge_state():
     bridge._next_id[0] = saved[3][0]
     bridge._expecting_chunks.clear()
     bridge._expecting_chunks.update(saved[4])
+    bridge._pending_offers.clear()
+    bridge._pending_offers.update(saved[5])
     bridge._chunked_sends.clear()
-    bridge._chunked_sends.update(saved[5])
+    bridge._chunked_sends.update(saved[6])
     bridge._completed_file_ids.clear()
-    bridge._completed_file_ids.update(saved[6])
+    bridge._completed_file_ids.update(saved[7])
 
 
 def _decide_once_registered(decision):
@@ -260,7 +264,7 @@ def test_resource_concluded_finalizes_once_every_chunk_is_in(monkeypatch, tmp_pa
     assert concluded[-1]["status"] == "complete"
     assert concluded[-1]["path"] == str(tmp_path / "a.bin")
     assert "link_1" not in bridge._expecting_chunks
-    assert file_id in bridge._completed_file_ids
+    assert ("link_1", file_id) in bridge._completed_file_ids
 
 
 def test_resource_concluded_fails_the_transfer_when_a_chunk_fails(monkeypatch, tmp_path):
@@ -336,7 +340,7 @@ def test_write_failure_still_emits_a_failed_concluded_event(monkeypatch, tmp_pat
 
 
 def test_file_check_reports_complete_from_the_completed_set():
-    bridge._completed_file_ids.add("fid")
+    bridge._record_completed_file_id("link_1", "fid")
 
     result = bridge.Bridge._on_file_check(
         None, "file_check", {"file_id": "fid", "chunk_count": 3}, "req_1", "link_1", None, 0
@@ -345,7 +349,7 @@ def test_file_check_reports_complete_from_the_completed_set():
     assert result == {"complete": True}
 
 
-def test_file_check_reports_complete_from_staged_chunks_still_on_disk(tmp_path, monkeypatch):
+def test_file_check_ignores_unverified_staged_chunks(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DEFAULT_RECEIVE_DIR", str(tmp_path))
     chunked_transfer.write_chunk(str(tmp_path), "fid", 0, b"a")
     chunked_transfer.write_chunk(str(tmp_path), "fid", 1, b"b")
@@ -354,7 +358,7 @@ def test_file_check_reports_complete_from_staged_chunks_still_on_disk(tmp_path, 
         None, "file_check", {"file_id": "fid", "chunk_count": 2}, "req_1", "link_1", None, 0
     )
 
-    assert result == {"complete": True}
+    assert result == {"complete": False}
 
 
 def test_file_check_reports_incomplete_when_a_chunk_is_missing(tmp_path, monkeypatch):
@@ -503,3 +507,130 @@ def test_identity_file_is_written_owner_only(tmp_path, monkeypatch):
 
     mode = stat.S_IMODE(os.stat(identity_path).st_mode)
     assert mode == 0o600
+
+
+def test_file_offer_rejects_bool_and_inconsistent_chunk_counts(monkeypatch):
+    monkeypatch.setattr(config, "RESOURCE_ACCEPT_TIMEOUT", 0.05)
+    for bad in (
+        {"file_id": "fid1", "file_name": "a.bin", "file_size": True, "chunk_count": 1},
+        {"file_id": "fid1", "file_name": "a.bin", "file_size": 0, "chunk_count": 2},
+        {"file_id": "fid1", "file_name": "a.bin", "file_size": 3, "chunk_count": 4},
+    ):
+        assert bridge.Bridge._on_file_offer(
+            None, "file_offer", bad, "req_1", "link_1", None, 0
+        ) == {"accept": False}
+
+
+def test_resolve_link_id_maps_bytes_to_registered_string_id():
+    class LinkObj:
+        def __init__(self, raw):
+            self.link_id = raw
+
+    bridge._links["link_99"] = LinkObj(b"\xaa\xbb")
+    assert bridge._resolve_link_id(b"\xaa\xbb") == "link_99"
+    assert bridge._resolve_link_id(b"\xcc\xdd") == "ccdd"
+    assert bridge._resolve_link_id("link_1") == "link_1"
+
+
+def test_completed_file_ids_evicts_lru_over_capacity(monkeypatch):
+    monkeypatch.setattr(bridge, "MAX_COMPLETED_TRACKED", 2)
+    bridge._record_completed_file_id("link_1", "a")
+    bridge._record_completed_file_id("link_1", "b")
+    bridge._record_completed_file_id("link_1", "a")  # refresh a
+    bridge._record_completed_file_id("link_1", "c")  # evicts b
+    assert list(bridge._completed_file_ids.keys()) == [
+        ("link_1", "a"),
+        ("link_1", "c"),
+    ]
+
+
+def test_overlapping_file_offer_on_same_link_is_rejected(monkeypatch):
+    monkeypatch.setattr(config, "RESOURCE_ACCEPT_TIMEOUT", 2.0)
+    bridge._expecting_chunks["link_1"] = {
+        "file_id": "fid0",
+        "file_name": "a.bin",
+        "file_size": 100,
+        "chunk_count": 1,
+        "resource_id": "res_0",
+        "received": set(),
+        "bytes_received": 0,
+    }
+    assert bridge.Bridge._on_file_offer(
+        None, "file_offer", _offer_data(), "req_1", "link_1", None, 0
+    ) == {"accept": False}
+
+
+def test_read_chunk_index_rejects_bool():
+    class FakeRes:
+        has_metadata = True
+        metadata = {"chunk_index": True}
+
+    assert bridge.Bridge._read_chunk_index(FakeRes(), 4) is None
+
+
+def test_emit_rejects_nan():
+    import pytest
+
+    with pytest.raises(ValueError):
+        bridge._emit({"val": float("nan")})
+
+
+def test_file_check_scoped_per_link():
+    bridge._record_completed_file_id("link_1", "fid_ok")
+    assert bridge.Bridge._on_file_check(
+        None, "file_check", {"file_id": "fid_ok", "chunk_count": 1}, "req_1", "link_1", None, 0
+    ) == {"complete": True}
+    assert bridge.Bridge._on_file_check(
+        None, "file_check", {"file_id": "fid_ok", "chunk_count": 1}, "req_2", "link_2", None, 0
+    ) == {"complete": False}
+
+
+def test_cmd_resource_send_succeeds_while_link_is_receiving(tmp_path):
+    f = tmp_path / "send.bin"
+    f.write_bytes(b"hello")
+    link = FakeLink()
+    link.request = lambda *a, **k: None
+    bridge._links["link_1"] = link
+    bridge._expecting_chunks["link_1"] = {
+        "file_id": "fid0",
+        "file_name": "in.bin",
+        "file_size": 100,
+        "chunk_count": 1,
+        "resource_id": "res_in",
+        "received": set(),
+        "bytes_received": 0,
+    }
+    res = bridge.Bridge.cmd_resource_send(None, "link_1", str(f))
+    assert "resource_id" in res
+
+
+def test_concurrent_file_offer_on_same_link_is_rejected_while_pending(monkeypatch):
+    monkeypatch.setattr(config, "RESOURCE_ACCEPT_TIMEOUT", 1.0)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_emit(obj):
+        if obj.get("event") == "resource.incoming":
+            entered.set()
+            release.wait(1.0)
+
+    monkeypatch.setattr(bridge, "_emit", slow_emit)
+    first_result = {}
+
+    def run_first():
+        first_result["val"] = bridge.Bridge._on_file_offer(
+            None, "file_offer", _offer_data(), "req_1", "link_1", None, 0
+        )
+
+    t = threading.Thread(target=run_first, daemon=True)
+    t.start()
+    assert entered.wait(1.0)
+
+    second_result = bridge.Bridge._on_file_offer(
+        None, "file_offer", _offer_data(file_id="fid2"), "req_2", "link_1", None, 0
+    )
+    assert second_result == {"accept": False}
+
+    release.set()
+    t.join(timeout=2.0)
+    assert first_result["val"] == {"accept": False}

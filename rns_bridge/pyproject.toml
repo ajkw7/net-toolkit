@@ -7,8 +7,8 @@ name = "rns-bridge"
 version = "0.1.0"
 description = "Stdio JSON sidecar wrapping upstream Reticulum (RNS) Link/Resource for the net Rust tools"
 readme = "README.md"
-requires-python = ">=3.9"
-license = { text = "MIT" }
+requires-python = ">=3.10"
+license = { text = "net toolkit License 1.0" }
 dependencies = [
     "rns>=1.4.2",
 ]
@@ -31,13 +31,13 @@ rns-bridge = "rns_bridge.bridge:main"
 
 [tool.hatch.build.targets.wheel]
 include = ["*.py"]
-exclude = ["pyproject.toml", "README.md", "requirements.txt"]
+exclude = ["pyproject.toml", "README.md", "requirements.txt", "tests/**"]
 
 [tool.hatch.build.targets.wheel.sources]
 "." = "rns_bridge"
 
 [tool.ruff]
-target-version = "py39"
+target-version = "py310"
 line-length = 100
 
 [tool.ruff.lint]

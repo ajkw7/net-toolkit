@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Runs everything the `linux` job in `.github/workflows/ci.yml` runs,
 # locally. Keep the two in sync — this script is meant to be liftable
 # into that workflow unchanged.

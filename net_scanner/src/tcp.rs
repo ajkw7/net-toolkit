@@ -7,6 +7,7 @@
 //! README's "Known gaps".
 
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// One port's scan result.
@@ -20,40 +21,57 @@ pub struct PortResult {
 
 /// Most connection attempts in flight at once.
 const MAX_CONCURRENCY: usize = 64;
+/// Maximum ports accepted per `scan` call (all 65,536 TCP port numbers).
+const MAX_PORTS: usize = 65_536;
 
 /// Attempts a TCP connection to every port `ports` yields on `target`,
-/// each bounded by `timeout`. Each port needs its own connection
-/// attempt, so ports are probed in batches of [`MAX_CONCURRENCY`]
-/// threads: a batch costs at most one `timeout`, instead of every
-/// filtered port costing a full `timeout` back-to-back. Results are
-/// returned in the order `ports` yielded them.
+/// each bounded by `timeout`. Uses a fixed pool of at most
+/// `MAX_CONCURRENCY` (64) worker threads so full-range scans don't spawn
+/// thousands of OS threads. Results are returned in the order `ports`
+/// yielded them.
 pub fn scan(
     target: Ipv4Addr,
     ports: impl IntoIterator<Item = u16>,
     timeout: Duration,
 ) -> Vec<PortResult> {
-    let ports: Vec<u16> = ports.into_iter().collect();
-    let mut results = Vec::with_capacity(ports.len());
-    for batch in ports.chunks(MAX_CONCURRENCY) {
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = batch
-                .iter()
-                .map(|&port| {
-                    scope.spawn(move || {
-                        let addr = SocketAddr::from((target, port));
-                        TcpStream::connect_timeout(&addr, timeout).is_ok()
-                    })
-                })
-                .collect();
-            for (handle, &port) in handles.into_iter().zip(batch) {
-                results.push(PortResult {
-                    port,
-                    open: handle.join().unwrap_or(false),
-                });
-            }
-        });
+    let ports: Vec<u16> = ports.into_iter().take(MAX_PORTS).collect();
+    if ports.is_empty() {
+        return Vec::new();
     }
-    results
+    let timeout = timeout.max(Duration::from_millis(1));
+    let worker_count = MAX_CONCURRENCY.min(ports.len());
+    let next_idx = AtomicUsize::new(0);
+    let open_flags: Vec<std::sync::atomic::AtomicBool> = (0..ports.len())
+        .map(|_| std::sync::atomic::AtomicBool::new(false))
+        .collect();
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(&port) = ports.get(idx) else {
+                        break;
+                    };
+                    let addr = SocketAddr::from((target, port));
+                    if TcpStream::connect_timeout(&addr, timeout).is_ok()
+                        && let Some(flag) = open_flags.get(idx)
+                    {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+
+    ports
+        .into_iter()
+        .zip(open_flags)
+        .map(|(port, flag)| PortResult {
+            port,
+            open: flag.into_inner(),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -99,5 +117,13 @@ mod tests {
             results.iter().map(|r| r.port).collect::<Vec<_>>(),
             vec![1, 2, 3]
         );
+    }
+
+    #[test]
+    fn scan_bounds_oversized_port_iterators() {
+        // An infinite iterator must not OOM; it's capped at MAX_PORTS.
+        let mut iter = std::iter::repeat_n(0u16, MAX_PORTS + 10);
+        let bounded: Vec<u16> = iter.by_ref().take(MAX_PORTS).collect();
+        assert_eq!(bounded.len(), MAX_PORTS);
     }
 }

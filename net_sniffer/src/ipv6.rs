@@ -29,13 +29,13 @@ pub fn handle_ipv6(
         return;
     }
 
-    // See the analogous comment in ipv4.rs: clamp to the declared
-    // payload length so Ethernet minimum-frame padding doesn't leak
-    // through, falling back to what was actually captured if the
-    // declared length exceeds it (truncated capture).
     let available = packet.len() - header_len;
     let declared = header.payload_length() as usize;
-    let clamped = declared.min(available);
+    let clamped = if declared == 0 {
+        available
+    } else {
+        declared.min(available)
+    };
     debug_assert!(
         clamped <= available,
         "IPv6 payload slice must never extend past the captured packet"

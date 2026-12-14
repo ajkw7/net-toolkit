@@ -1,153 +1,88 @@
 # Security
 
-This document covers the threat model and hardening knobs for each tool in
-this workspace, and how to report a vulnerability.
+Threat model, hardening knobs, and vulnerability reporting for `net_toolkit`. Every tool parses or reacts to untrusted input (raw wire packets, `sshd` logs, remote peer files); crashes, hangs, unbounded memory growth, or wrong security decisions on malformed input are treated as security bugs.
 
-Everything here parses or reacts to untrusted input by design: raw packets
-off the wire, sshd log lines, files pushed by a remote peer. "Malformed or
-malicious input causes a crash, a hang, unbounded memory growth, or a wrong
-security decision" is a real bug here, not a low-priority one.
+## Reporting a Vulnerability
 
-## Reporting a vulnerability
+Open a GitHub issue, or contact the maintainer directly if the issue should stay private until fixed. Include the affected tool, triggering input/config, and observed vs. expected behavior.
 
-Open a GitHub issue, or contact the maintainer directly if it's sensitive
-enough to stay private before a fix ships. Include the affected tool, the
-input/config that triggers it, and observed vs. expected behavior.
+## `net_ssh_guard`
 
-## net_ssh_guard
+**Threat model**: parses attacker-influenced `sshd` log lines (usernames are attacker-controlled and logged verbatim) and bans source IPs/subnets via `nftables` and optional in-kernel XDP. Under-blocking lets attackers through; over-blocking locks out admins.
 
-**Threat model:** parses attacker-influenced sshd log lines (usernames are
-attacker-controlled and logged verbatim); reacts by blocking source
-IPs/subnets via nftables and, optionally, an in-kernel XDP program. This
-tool *is* a security control, so failure modes matter both ways:
-under-blocking lets an attacker through, over-blocking locks out an admin.
+- **`allowlist`** (`config.toml`): hosts/networks never banned individually or by subnet escalation; add management IPs before enabling `subnet_threshold`.
+- **`subnet_threshold` / `subnet_mask` / `subnet_mask_v6`**: bans an entire subnet after enough distinct offenders (off by default; bans covering an allowlisted address are skipped and logged).
+- **`[xdp]` section**: optional in-kernel SYN-flood auto-ban alongside `nftables` (off by default, `syn_threshold = 0`; requires Linux + root/`CAP_BPF`).
+- **`ssh.timeout`**: auto-expires bans to bound false-positive duration.
+- **`--dry-run`**: logs ban/unban decisions without modifying `nftables`/eBPF.
 
-- **`allowlist`** (`config.toml`) — hosts/networks never banned,
-  individually or as part of a subnet-wide escalation ban. Set to your own
-  management IP(s) before enabling `subnet_threshold`.
-- **`subnet_threshold`/`subnet_mask`/`subnet_mask_v6`** — bans an entire
-  subnet once enough distinct offenders show up in it (e.g. a distributed
-  brute-force). Off by default; a ban that would cover an allowlisted
-  address is skipped and logged instead.
-- **`[xdp]` section** — optional in-kernel SYN-flood auto-ban alongside
-  nftables blocking. Off by default (`syn_threshold = 0`); needs Linux +
-  root/CAP_BPF. An independent signal — log parsing and nftables blocking
-  work the same with or without it.
-- **`ssh.timeout`** — auto-expire bans instead of blocking permanently, to
-  bound how long a false positive can last.
-- **`--dry-run`** — logs every ban/unban decision it *would* make without
-  touching nftables/eBPF. Use it when first tuning `threshold`/
-  `subnet_threshold` on a new host.
+## `net_sniffer`
 
-## net_sniffer
+**Threat model**: dissects attacker-controlled raw packets off a live interface and requires root/`CAP_NET_RAW` to open the capture socket.
 
-**Threat model:** dissects fully attacker-controlled raw packets
-(Ethernet/ARP/IPv4/IPv6/ICMP/TCP/UDP/DNS/HTTP) off a live interface, and
-needs elevated privileges (root/CAP_NET_RAW) to open the capture socket.
+- **`--drop-privileges-to <user>`** (Unix only): drops privileges immediately after opening the capture socket, before parsing untrusted packet bytes (errors on Windows rather than silently no-oping).
+- **Flow table (`-v`)**: capped at a fixed entry count plus idle-timeout eviction so spoofed-source floods cannot grow memory without bound (existing flows still update).
+- **VLAN unwrapping**: 802.1Q/802.1ad (including QinQ) tags are unwrapped before dispatch so tagged traffic is inspected/filtered/counted like untagged traffic.
 
-- **`--drop-privileges-to <user>`** (Unix only) — drops from root to an
-  unprivileged user immediately after the capture socket opens, before a
-  byte of untrusted packet data is parsed. Recommended for any
-  long-running or externally-facing capture. No effect on Windows (no
-  privilege model to drop); requesting it there is an error, not a silent
-  no-op.
-- The flow table (`-v`) is capped at a fixed entry count in addition to
-  its idle-timeout eviction, so a burst of packets with many distinct
-  (including spoofed) source addresses — a port scan or a flood — can't
-  grow memory without bound. At capacity, already-tracked flows keep
-  updating; only new flows are (temporarily) not tracked.
-- VLAN-tagged (802.1Q/802.1ad, including QinQ) traffic is unwrapped before
-  protocol dispatch, so it's inspected/filtered/counted like untagged
-  traffic rather than being silently invisible to this tool.
+## `net_rns_file_transfer` / `rns_bridge`
 
-## net_rns_file_transfer / rns_bridge
+**Threat model**: `net_rns_file_transfer` transfers files over Reticulum (RNS) via `rns_bridge`. RNS provides address unforgeability but **not sender authorization** — any peer knowing your destination hash can open a Link and offer a file.
 
-**Threat model:** `netft` pushes/pulls files over Reticulum (RNS) via the
-`rns_bridge` Python sidecar. RNS gives address unforgeability (you know
-which destination hash sent something) but **not sender authorization** —
-any peer that has seen your destination's announce can open a Link and
-offer a file. There is no peer-identity allowlist for *sending*; that's a
-deliberate scope limit (see below), not an oversight.
+- **Accept policy**: `Receiver` requires an explicit `accept_policy` callback per transfer (callers should confirm or validate before accepting) and strips terminal/ANSI/BiDi escape sequences from peer-supplied filenames via `sanitize_for_terminal`.
+- **Peer `file_id` and `chunk_count` validation**: `rns_bridge` restricts `file_id` in `file_offer`/`file_check` to a plain token (blocking `../..` traversal into `.partial/` staging, which is later `rmtree`d) and bounds `chunk_count` to `1..=2^20`.
+- **`NETFT_MAX_RESOURCE_SIZE`** (bytes, default 2 GiB): hard cap on advertised transfer size enforced before accept policy (`RNS.Resource` buffers in memory).
+- **`NETFT_MAX_CONCURRENT_LINKS`** (default 32): hard cap on concurrent incoming links.
+- **Fail-closed accept**: if Rust does not reply within `RESOURCE_ACCEPT_TIMEOUT` (10 s), the transfer is rejected.
+- **Identity key permissions**: `NETFT_IDENTITY_PATH` (default `~/.netft/identity`) is created `0600` on POSIX (existing looser files must be `chmod 600` manually).
 
-- **Accept policy is your actual access control.** `netft receive`'s
-  default requires an interactive `y/N` per incoming transfer (shown the
-  size and, once known, the filename). `--auto-accept` removes that human
-  gate — only use it when you trust anyone who might know or guess your
-  destination hash, or you've deployed the controls below.
-- **`NETFT_MAX_RESOURCE_SIZE`** (bytes, default 2 GiB) — hard cap on a
-  single advertised transfer's size, enforced before anything else,
-  including `--auto-accept`. `RNS.Resource` buffers a transfer in memory
-  as it arrives, so this bounds the worst-case memory impact regardless of
-  accept policy.
-- **`NETFT_MAX_CONCURRENT_LINKS`** (default 32) — hard cap on links
-  tracked at once; every incoming link is otherwise auto-accepted at the
-  RNS layer with no cap of its own.
-- **Fail-closed accept decisions.** If the Rust side doesn't answer an
-  accept/reject prompt within `RESOURCE_ACCEPT_TIMEOUT` (10s — e.g. the
-  bridge process is under load), the transfer is **rejected**, not
-  silently accepted.
-- **Identity key permissions.** The Reticulum identity private key
-  (`NETFT_IDENTITY_PATH`, default `~/.netft/identity`) is written `0600`
-  on POSIX. If upgrading from an older version with a looser-permission
-  file already on disk, `chmod 600` it yourself — this only applies at
-  creation time, it won't retroactively tighten an existing file.
-- **What's *not* covered:** sender identity authentication. To restrict
-  who can push files to you beyond "knows your destination hash and gets
-  past the accept prompt/size cap," don't run `--auto-accept`, and share
-  your destination hash only with intended senders.
+## `net_rf_mapper`
 
-## net_rf_mapper
+Visualizes local sensor/CSV data (not a privileged/network service). `FileTailSensor` falls back to its last good reading on transient torn reads, and camera/input state resets cleanly on focus loss.
 
-Lower attack surface than the above — it visualizes locally-supplied
-sensor/CSV data rather than reacting to live network input, and doesn't run
-as a privileged/always-on service. The main hardening here is robustness:
-`FileTailSensor` (polling a file an external scanning process writes to)
-falls back to its last good reading instead of erroring on a transient
-torn read, and camera/input state can't get stuck on focus loss.
+## `net_wireless`
 
-## net_wireless
+**Threat model**: codecs (`sixlowpan`, `lorawan`) operate on caller-supplied bytes, while serial/OS drivers hand raw payloads back to callers.
 
-**Threat model:** this crate itself parses very little — most modules are
-either pure codecs (6LoWPAN, LoRaWAN) operating on caller-supplied bytes,
-or thin drivers that hand received bytes back to the caller unparsed
-beyond their own framing layer. The untrusted-input risk mostly lands on
-whoever implements the radio traits (`Ieee802154Radio`/`LoraRadio`) or
-feeds bytes into the codecs, and on the backends that talk to
-hardware/OS services directly:
+- **LoRaWAN**: `lorawan::parse_join_request`/`parse_data_message` verify the MIC before trusting or decrypting frame contents.
+- **6LoWPAN**: decompression and `Reassembler::feed` bound every read against declared datagram size and input slice length.
+- **BLE / NFC**: delegated to host OS stacks (`btleplug` / `pcsc`); only `nfc::read_uid` parses UID/status bytes.
+- **Serial drivers** (`cellular`, `satellite`, `spinel`, `ezsp`, `hci`): bound reads against declared/observed lengths (`AtCommand` line loop, `hdlc::read_frame`, HCI length-prefixed events) to prevent unbounded allocation.
+- **Radio traits**: `Ieee802154Radio`, `LoraRadio`, `ThreadNode`, `ZigbeeNode`, and `ClassicBluetooth` default to `Null*` implementations returning "unavailable"; real driver implementations inherit the untrusted-air threat model.
 
-- **LoRaWAN MIC/decrypt** (`lorawan::parse_join_request`/`parse_data_message`)
-  verifies the MIC before trusting frame contents and rejects on mismatch
-  rather than decrypting first — a forged or replayed frame with a bad MIC
-  never reaches application code.
-- **6LoWPAN decompress**/fragment reassembly bounds every read against the
-  declared datagram size (`Reassembler::feed`) and input slice length, so
-  a truncated or malicious frame errors out instead of reading past the
-  buffer.
-- **BLE** (`ble`) and **NFC/RFID** (`nfc`) go through the host's own BLE
-  and PC/SC stacks (`btleplug`/`pcsc`) rather than parsing raw radio/APDU
-  data themselves — any advertisement or APDU response is bytes handed
-  back to the caller, not something this crate interprets beyond
-  UID/status extraction in `nfc::read_uid`.
-- **Serial-attached drivers** (`cellular`, `satellite`, `spinel`/`thread`,
-  `ezsp`/`zigbee`, `hci`/`bluetooth_classic`) all bound reads against a
-  declared/observed length before allocating (`AtCommand`'s line loop,
-  `hdlc::read_frame`'s flag-delimited read, HCI's length-prefixed event
-  read) — a malformed device causes a read error, not unbounded memory
-  growth.
-- **No real driver ships for a chip-level radio.** `Ieee802154Radio`,
-  `LoraRadio`, `ThreadNode`, `ZigbeeNode`, and `ClassicBluetooth` all
-  default to `Null*` implementations reporting "unavailable" — same stance
-  as `net_rf_mapper`'s `Sensor` trait. Anyone implementing a real driver
-  for one of these traits inherits the untrusted-input threat model above
-  for whatever they parse off the air.
+## `net_wireguard`
 
-## Workspace-wide notes
+**Threat model**: processes unauthenticated UDP datagrams (`HandshakeInit`, `HandshakeResponse`, `CookieReply`, `TransportData`) before peer identity is established.
 
-- CI (`.github/workflows/ci.yml`) runs fmt, clippy, tests, docs, MSRV,
-  `cargo deny`, the Python checks, and a fuzz-build on every push and pull
-  request; `fuzz-wf.yml` runs the fuzz targets on demand. Locally,
-  `scripts/ci.sh` mirrors the Linux job.
-- `net_ssh_guard`'s eBPF component and `net_sniffer`'s live-capture path
-  are Linux-only; they compile to a clear "unsupported on this platform"
-  stub elsewhere rather than silently doing nothing. `net_wireless`
-  extends the same policy to `wifi_halow` (Linux-only PHY-band detection).
+- **`mac1` & anti-replay**: handshake messages verify `mac1` in constant time before AEAD decryption, and peers reject Initiation TAI64N timestamps not strictly newer than the last accepted one.
+- **Transport replay & expiry**: a 1024-bit sliding bitmap rejects replayed counters only after ChaCha20-Poly1305 AEAD verification; sessions expire at `REJECT_AFTER_MESSAGES` / `REJECT_AFTER_TIME` and zeroize `TransportKeys` on drop.
+- **Source validation**: decrypted TUN payloads are checked against the sending peer's `AllowedIPs` before injection.
+
+## `net_resolver`
+
+**Threat model**: sends DNS queries over DoT/DoH and parses untrusted server responses.
+
+- **TLS**: uses `rustls` with `webpki-roots` certificate verification; DoH pins `http/1.1` ALPN.
+- **Bounded parsing**: HTTP headers are capped by line length and line count, bodies by `MAX_BODY_LEN` (64 KiB), and chunked bodies by `MAX_CHUNKS`; conflicting/unparseable `Content-Length` headers are rejected. DNS responses must match query ID, carry the QR bit, and have `NOERROR` RCODE.
+
+## `net_mdns`
+
+**Threat model**: listens on multicast UDP `224.0.0.251:5353` and parses unauthenticated LAN packets.
+
+- **Bounded parsing & rate limits**: compression-pointer loops and overlong labels/records are rejected by `dns_parser` and `record` bounds checks; `Responder` applies RFC 6762 §6 jitter/1 s multicast rate-limiting and §7.1 known-answer suppression.
+
+## `net_scanner`
+
+**Threat model**: sends active LAN probes (ARP, ICMP Echo, TCP connect) and parses raw L2/L3 replies.
+
+- **Matching & bounds**: ICMP sweeps match PID, sequence index, and source IP (`MAX_TARGETS = 65536`); ARP replies filter by target IP and pace in 64-frame batches; TCP connect scans bound concurrency to 64 threads.
+
+## `net_traceroute`
+
+**Threat model**: sends TTL-limited ICMP Echo Requests on a raw socket and parses raw ICMP replies.
+
+- **Reply validation**: Echo Replies require matching ID, sequence, and target source IP; Time Exceeded and Destination Unreachable errors must embed an Echo Request with matching ID and sequence.
+
+## Workspace Notes
+
+- CI (`.github/workflows/ci.yml`) runs `fmt`, `clippy`, `test`, `doc`, MSRV, `cargo deny`, Python checks, and a fuzz-build on demand (`workflow_dispatch`); `fuzz-wf.yml` runs fuzz targets on demand; `scripts/ci.sh` mirrors the Linux job locally.
+- `net_ssh_guard` eBPF, `net_sniffer` live capture (without `npcap` on Windows), and `net_wireless::wifi_halow` compile to explicit "unsupported on this platform" stubs outside their supported OSes.

@@ -36,7 +36,15 @@ pub use error::TracerouteError;
 use packet::Reply;
 use socket::IcmpSocket;
 use std::net::Ipv4Addr;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::time::{Duration, Instant};
+
+static NEXT_ICMP_ID: AtomicU16 = AtomicU16::new(0);
+
+fn next_icmp_id() -> u16 {
+    let seq = NEXT_ICMP_ID.fetch_add(1, Ordering::Relaxed);
+    ((std::process::id() & 0xffff) as u16).wrapping_add(seq)
+}
 
 /// Standard traceroute TTL ceiling — matches Unix `traceroute`'s and
 /// Windows `tracert`'s own default.
@@ -129,7 +137,7 @@ pub fn trace(
     mut on_hop: impl FnMut(&Hop),
 ) -> Result<Vec<Hop>, TracerouteError> {
     let socket = IcmpSocket::open()?;
-    let id = (std::process::id() & 0xffff) as u16;
+    let id = next_icmp_id();
     let mut hops = Vec::new();
 
     for ttl in 1..=config.max_hops {
@@ -138,25 +146,28 @@ pub fn trace(
 
         for probe_index in 0..config.probes_per_hop {
             let seq = u16::from(ttl) << 8 | u16::from(probe_index);
+            let started = Instant::now();
             socket.send_probe(target, ttl, id, seq)?;
 
-            probes.push(match socket.recv_reply(target, config.timeout, id, seq)? {
-                Some((reply, rtt)) => {
-                    let (from, reached_destination, unreachable) = match reply {
-                        Reply::HopExpired { from } => (from, false, false),
-                        Reply::DestinationReached { from } => (from, true, false),
-                        Reply::DestinationUnreachable { from } => (from, false, true),
-                    };
-                    done |= reached_destination || unreachable;
-                    ProbeOutcome::Reply {
-                        from,
-                        rtt,
-                        reached_destination,
-                        unreachable,
+            probes.push(
+                match socket.recv_reply(target, started, config.timeout, id, seq)? {
+                    Some((reply, rtt)) => {
+                        let (from, reached_destination, unreachable) = match reply {
+                            Reply::HopExpired { from } => (from, false, false),
+                            Reply::DestinationReached { from } => (from, true, false),
+                            Reply::DestinationUnreachable { from } => (from, false, true),
+                        };
+                        done |= reached_destination || unreachable;
+                        ProbeOutcome::Reply {
+                            from,
+                            rtt,
+                            reached_destination,
+                            unreachable,
+                        }
                     }
-                }
-                None => ProbeOutcome::TimedOut,
-            });
+                    None => ProbeOutcome::TimedOut,
+                },
+            );
         }
 
         let hop = Hop { ttl, probes };

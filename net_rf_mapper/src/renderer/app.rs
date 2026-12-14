@@ -87,6 +87,8 @@ pub fn run_with_sensor(
         window_title: window_title.to_owned(),
         render_config,
         running: None,
+        exit_error: None,
+        focused: true,
         dragging: false,
         cursor_confined: false,
         last_cursor: None,
@@ -99,7 +101,7 @@ pub fn run_with_sensor(
 
     event_loop.run_app(&mut app)?;
 
-    Ok(())
+    app.exit_error.map_or(Ok(()), Err)
 }
 
 /// A window paired with its renderer state, as one `Option` since
@@ -212,6 +214,10 @@ struct App {
 
     running: Option<Running>,
 
+    exit_error: Option<RendererError>,
+
+    focused: bool,
+
     /// Left mouse button held over the window; only meaningful in Orbit.
     dragging: bool,
 
@@ -249,7 +255,9 @@ impl App {
                 let locked = window.set_cursor_grab(CursorGrabMode::Locked).is_ok();
                 self.cursor_confined =
                     !locked && window.set_cursor_grab(CursorGrabMode::Confined).is_ok();
-                window.set_cursor_visible(false);
+                if locked || self.cursor_confined {
+                    window.set_cursor_visible(false);
+                }
 
                 if self.cursor_confined {
                     recenter_cursor(window);
@@ -278,8 +286,11 @@ impl App {
 
         let now = Instant::now();
         if !poll_is_due(live.last_poll, live.poll_interval, now) {
-            event_loop
-                .set_control_flow(ControlFlow::WaitUntil(live.last_poll + live.poll_interval));
+            if let Some(next) = live.last_poll.checked_add(live.poll_interval) {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+            } else {
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
             return;
         }
 
@@ -301,7 +312,11 @@ impl App {
         // already-past wake-up and rescan back-to-back instead of waiting.
         let finished = Instant::now();
         live.last_poll = finished;
-        event_loop.set_control_flow(ControlFlow::WaitUntil(finished + live.poll_interval));
+        if let Some(next) = finished.checked_add(live.poll_interval) {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
     }
 
     fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta) {
@@ -309,6 +324,9 @@ impl App {
             MouseScrollDelta::LineDelta(_, y) => y,
             MouseScrollDelta::PixelDelta(pos) => (pos.y / 100.0) as f32,
         };
+        if !scroll_lines.is_finite() {
+            return;
+        }
 
         match self.camera_mode {
             CameraMode::Orbit => {
@@ -401,6 +419,11 @@ impl App {
             }
         }
 
+        let size = running.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+
         running.state.update();
 
         if let Err(err) = running.state.render() {
@@ -425,6 +448,7 @@ impl ApplicationHandler for App {
             Ok(window) => Arc::new(window),
             Err(err) => {
                 log::error!("window creation failed: {err}");
+                self.exit_error = Some(err.into());
                 event_loop.exit();
                 return;
             }
@@ -441,6 +465,7 @@ impl ApplicationHandler for App {
             }
             Err(err) => {
                 log::error!("renderer initialization failed: {err:?}");
+                self.exit_error = Some(err);
                 event_loop.exit();
             }
         }
@@ -466,16 +491,25 @@ impl ApplicationHandler for App {
 
             WindowEvent::Resized(size) => {
                 running.state.resize(size);
-                running.window.request_redraw();
+                if size.width > 0 && size.height > 0 {
+                    running.window.request_redraw();
+                }
             }
 
-            WindowEvent::Focused(false) => {
-                clear_stuck_input_on_focus_loss(
-                    &mut self.pressed_keys,
-                    self.camera_mode,
-                    &mut self.dragging,
-                    &mut self.last_cursor,
-                );
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                if !focused {
+                    let window = running.window.clone();
+                    if self.camera_mode == CameraMode::FreeFly {
+                        self.toggle_camera_mode(&window);
+                    }
+                    clear_stuck_input_on_focus_loss(
+                        &mut self.pressed_keys,
+                        self.camera_mode,
+                        &mut self.dragging,
+                        &mut self.last_cursor,
+                    );
+                }
             }
 
             WindowEvent::CursorLeft { .. } if self.camera_mode == CameraMode::Orbit => {
@@ -539,7 +573,7 @@ impl ApplicationHandler for App {
             return;
         };
 
-        if self.camera_mode != CameraMode::FreeFly {
+        if !self.focused || self.camera_mode != CameraMode::FreeFly {
             return;
         }
 

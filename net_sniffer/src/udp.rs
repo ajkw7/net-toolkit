@@ -42,15 +42,16 @@ pub fn handle_udp(
         return;
     }
 
-    // `udp.length()` is UDP's own declared length (header + payload,
-    // RFC 768) — clamp to it so trailing bytes left in the already
-    // IP-clamped payload (e.g. a malformed/padded datagram) aren't
-    // printed/hex-dumped/counted as this UDP packet's own.
-    // `saturating_sub` + `.min(available)` handle a declared length
-    // shorter than the 8-byte header or longer than the buffer
-    // (truncated capture) without panicking.
     let available = packet.len() - header_len;
-    let declared = (udp.length() as usize).saturating_sub(header_len);
+    let raw_len = udp.length() as usize;
+    if raw_len < header_len && !(src.is_ipv6() && raw_len == 0) {
+        return;
+    }
+    let declared = if raw_len == 0 {
+        available
+    } else {
+        raw_len - header_len
+    };
     let clamped = declared.min(available);
     debug_assert!(
         clamped <= available,
@@ -74,10 +75,14 @@ pub fn handle_udp(
         dport,
     };
     if dispatch_specific_protocol(endpoints, payload, args, stats, quic_tracker) {
+        stats.udp();
         flows.update(
             FlowKey::new(Protocol::Udp, src, Some(sport), dst, Some(dport)),
             payload.len(),
         );
+        if args.hex && !payload.is_empty() {
+            util::hex_dump(payload, args.hex_limit);
+        }
 
         return;
     }
@@ -87,6 +92,10 @@ pub fn handle_udp(
     }
 
     stats.udp();
+    flows.update(
+        FlowKey::new(Protocol::Udp, src, Some(sport), dst, Some(dport)),
+        payload.len(),
+    );
 
     // Hide multicast discovery noise
     if !args.verbose && (matches!(sport, 5353 | 5355) || matches!(dport, 5353 | 5355)) {
@@ -106,11 +115,6 @@ pub fn handle_udp(
     if args.hex && !payload.is_empty() {
         util::hex_dump(payload, args.hex_limit);
     }
-
-    flows.update(
-        FlowKey::new(Protocol::Udp, src, Some(sport), dst, Some(dport)),
-        payload.len(),
-    );
 }
 
 /// Tries each protocol-specific UDP dissector in turn; `true` if one

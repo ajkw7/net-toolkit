@@ -42,11 +42,18 @@ pub fn browse(
     socket.send(&query)?;
 
     let mut instances: HashMap<String, ServiceInstance> = HashMap::new();
-    let mut ptr_ttls = HashMap::new(); // scratch: this one-shot browse doesn't track expiry
-    let deadline = Instant::now() + timeout;
+    let mut host_cache = record::HostAddressCache::default();
+    let deadline = Instant::now().checked_add(timeout);
     let mut buf = [0u8; RECV_BUF_LEN];
 
-    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+    loop {
+        let remaining = match deadline {
+            Some(dl) => match dl.checked_duration_since(Instant::now()) {
+                Some(r) if !r.is_zero() => r,
+                _ => break,
+            },
+            None => Duration::from_secs(3600),
+        };
         let Some((n, _from)) = socket.recv(&mut buf, remaining)? else {
             break; // timed out waiting for the next datagram
         };
@@ -60,7 +67,21 @@ pub fn browse(
         if packet.header.query {
             continue; // someone else's query, not an answer
         }
-        record::merge_records_into(&mut instances, &mut ptr_ttls, &packet);
+        let mut instance_ttls = HashMap::new();
+        record::merge_records_with_cache(
+            &mut instances,
+            &mut instance_ttls,
+            None,
+            Some(&mut host_cache),
+            Some(Instant::now()),
+            &packet,
+            Some(&service_name),
+        );
+        for (name, ttl) in instance_ttls {
+            if ttl == 0 {
+                instances.remove(&name);
+            }
+        }
     }
 
     Ok(instances.into_values().collect())
@@ -84,16 +105,22 @@ const REQUERY_INTERVAL: Duration = Duration::from_secs(60);
 /// cadence regardless of how stale a record actually is.
 const REQUERY_FRACTIONS: [f64; 4] = [0.80, 0.85, 0.90, 0.95];
 
+/// RFC 6762 §5.2: minimum 1-second spacing between consecutive multicast
+/// re-queries so a peer advertising `ttl = 1` cannot trigger a query flood.
+const MIN_REQUERY_INTERVAL: Duration = Duration::from_secs(1);
+
 /// [`Browser`]'s live state: every currently known instance, when it's
 /// due to expire absent a refresh, and its remaining RFC 6762 §5.2
-/// re-query marks — all three keyed the same way and populated for
+/// re-query marks — all keyed the same way and populated for
 /// instances that have had a PTR, SRV, or TXT record actually seen (see
 /// [`Browser::merge`]).
 #[derive(Default)]
 struct BrowserState {
     instances: HashMap<String, ServiceInstance>,
     expires_at: HashMap<String, Instant>,
+    srv_expires_at: HashMap<String, Instant>,
     requery_at: HashMap<String, Vec<Instant>>,
+    host_cache: record::HostAddressCache,
 }
 
 /// Continuously discovers `{service_type}.{domain}` instances. Unlike
@@ -150,7 +177,8 @@ impl Browser {
     pub fn run(&self, running: &AtomicBool) -> Result<(), MdnsError> {
         self.socket
             .send(&record::build_query(&self.service_name)?)?;
-        let mut fallback_due = Instant::now() + REQUERY_INTERVAL;
+        let mut last_query = Instant::now();
+        let mut fallback_due = last_query + REQUERY_INTERVAL;
         let mut buf = [0u8; RECV_BUF_LEN];
 
         while running.load(Ordering::SeqCst) {
@@ -164,9 +192,10 @@ impl Browser {
 
             let now = Instant::now();
             let due = next_requery_at(&self.lock_state(), fallback_due);
-            if now >= due {
+            if now >= due && now.duration_since(last_query) >= MIN_REQUERY_INTERVAL {
                 self.socket
                     .send(&record::build_query(&self.service_name)?)?;
+                last_query = now;
                 advance_requery_schedule(&mut self.lock_state(), now);
                 fallback_due = now + REQUERY_INTERVAL;
             }
@@ -184,7 +213,12 @@ impl Browser {
     }
 
     fn merge(&self, packet: &Packet) {
-        merge_into_state(&mut self.lock_state(), packet, Instant::now());
+        merge_into_state_for_service(
+            &mut self.lock_state(),
+            packet,
+            Instant::now(),
+            Some(&self.service_name),
+        );
     }
 
     fn sweep_expired(&self) {
@@ -197,35 +231,80 @@ impl Browser {
 /// then (re)sets or clears each affected instance's expiry and RFC 6762
 /// §5.2 re-query schedule — TTL 0 (goodbye) removes it immediately
 /// rather than waiting for [`sweep_expired_from_state`].
+#[cfg(test)]
 fn merge_into_state(state: &mut BrowserState, packet: &Packet, now: Instant) {
+    merge_into_state_for_service(state, packet, now, None);
+}
+
+fn merge_into_state_for_service(
+    state: &mut BrowserState,
+    packet: &Packet,
+    now: Instant,
+    service_filter: Option<&str>,
+) {
     let BrowserState {
         instances,
         expires_at,
+        srv_expires_at,
         requery_at,
+        host_cache,
     } = state;
 
     let mut instance_ttls = HashMap::new();
-    record::merge_records_into(instances, &mut instance_ttls, packet);
+    let mut srv_ttls = HashMap::new();
+    record::merge_records_with_cache(
+        instances,
+        &mut instance_ttls,
+        Some(&mut srv_ttls),
+        Some(host_cache),
+        Some(now),
+        packet,
+        service_filter,
+    );
+
+    for (name, srv_ttl) in srv_ttls {
+        if srv_ttl == 0 {
+            srv_expires_at.remove(&name);
+        } else if let Some(exp) = now.checked_add(Duration::from_secs(u64::from(srv_ttl))) {
+            srv_expires_at.insert(name, exp);
+        }
+    }
 
     for (name, ttl) in instance_ttls {
         if ttl == 0 {
             instances.remove(&name);
             expires_at.remove(&name);
+            srv_expires_at.remove(&name);
             requery_at.remove(&name);
         } else {
-            expires_at.insert(name.clone(), now + Duration::from_secs(u64::from(ttl)));
-            requery_at.insert(name, requery_schedule(ttl, now));
+            let candidate_exp = now
+                .checked_add(Duration::from_secs(u64::from(ttl)))
+                .unwrap_or(now);
+            let effective_exp = match srv_expires_at.get(&name).copied() {
+                Some(srv_exp) if srv_exp > now => candidate_exp.min(srv_exp),
+                _ => candidate_exp,
+            };
+            expires_at.insert(name.clone(), effective_exp);
+            let effective_ttl = effective_exp
+                .saturating_duration_since(now)
+                .as_secs()
+                .min(u64::from(u32::MAX)) as u32;
+            requery_at.insert(name, requery_schedule(effective_ttl.max(1), now));
         }
     }
 }
 
 /// The RFC 6762 §5.2 re-query marks for a record with `ttl_secs`,
 /// refreshed at `now`: `now + ttl_secs * frac` for each of
-/// [`REQUERY_FRACTIONS`], ascending.
+/// [`REQUERY_FRACTIONS`], ascending, clamped to at least
+/// [`MIN_REQUERY_INTERVAL`] from `now`.
 fn requery_schedule(ttl_secs: u32, now: Instant) -> Vec<Instant> {
     REQUERY_FRACTIONS
         .iter()
-        .map(|frac| now + Duration::from_secs_f64(f64::from(ttl_secs) * frac))
+        .filter_map(|frac| {
+            let offset = Duration::from_secs_f64(f64::from(ttl_secs) * frac);
+            now.checked_add(offset.max(MIN_REQUERY_INTERVAL))
+        })
         .collect()
 }
 
@@ -258,17 +337,22 @@ fn sweep_expired_from_state(state: &mut BrowserState, now: Instant) {
     let BrowserState {
         instances,
         expires_at,
+        srv_expires_at,
         requery_at,
+        host_cache,
+        ..
     } = state;
 
     expires_at.retain(|name, &mut expiry| {
         let alive = expiry > now;
         if !alive {
             instances.remove(name);
+            srv_expires_at.remove(name);
             requery_at.remove(name);
         }
         alive
     });
+    host_cache.sweep_expired(now);
 }
 
 #[cfg(test)]
@@ -302,7 +386,9 @@ mod tests {
 
         assert_eq!(state.instances.len(), 1);
         assert_eq!(
-            state.expires_at.get(&record.full_instance_name()),
+            state
+                .expires_at
+                .get(&record::normalize_name(&record.full_instance_name())),
             Some(&(now + Duration::from_secs(120)))
         );
     }
@@ -324,6 +410,7 @@ mod tests {
             &mut record::NameCompressor::new(),
             &record.full_instance_name(),
             33,
+            true,
             90,
             &srv_rdata,
         )
@@ -336,11 +423,15 @@ mod tests {
 
         assert_eq!(state.instances.len(), 1);
         assert_eq!(
-            state.expires_at.get(&record.full_instance_name()),
+            state
+                .expires_at
+                .get(&record::normalize_name(&record.full_instance_name())),
             Some(&(now + Duration::from_secs(90)))
         );
         assert_eq!(
-            state.requery_at.get(&record.full_instance_name()),
+            state
+                .requery_at
+                .get(&record::normalize_name(&record.full_instance_name())),
             Some(&requery_schedule(90, now))
         );
     }
@@ -410,7 +501,9 @@ mod tests {
         merge_into_state(&mut state, &packet, now);
 
         assert_eq!(
-            state.requery_at.get(&record.full_instance_name()),
+            state
+                .requery_at
+                .get(&record::normalize_name(&record.full_instance_name())),
             Some(&requery_schedule(100, now))
         );
     }
@@ -458,5 +551,21 @@ mod tests {
                 now + Duration::from_secs(95),
             ])
         );
+    }
+
+    #[test]
+    fn requery_schedule_enforces_one_second_minimum_floor() {
+        let now = Instant::now();
+        let marks = requery_schedule(1, now);
+        assert_eq!(marks.len(), 4);
+        for mark in marks {
+            assert!(mark >= now + MIN_REQUERY_INTERVAL);
+        }
+    }
+
+    #[test]
+    fn msb_set_ttl_is_treated_as_zero_goodbye() {
+        assert_eq!(record::sanitize_ttl(0x8000_0001), 0);
+        assert_eq!(record::sanitize_ttl(120), 120);
     }
 }

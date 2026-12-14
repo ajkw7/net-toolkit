@@ -29,6 +29,8 @@ let responder = Responder::new(vec![record])?;
 # Ok::<(), net_mdns::MdnsError>(())
 ```
 
+## Details
+
 - `Browser`: continuous counterpart to `browse()` that re-queries on the RFC 6762 §5.2 schedule and expires stale entries.
 - `Responder::new`: probes for name conflicts (RFC 6762 §8.1) and errors on collision; use `Responder::new_with_auto_rename` for `"name (2)"` auto-renaming.
 - Memory bounds: tracked instances and per-instance addresses are capped (`MAX_TRACKED_INSTANCES`, `MAX_ADDRESSES_PER_INSTANCE` in `record.rs`).
@@ -38,3 +40,5 @@ let responder = Responder::new(vec![record])?;
 ```sh
 cargo test -p net_mdns
 ```
+
+See [fuzz/README.md](fuzz/README.md) for `cargo-fuzz` targets.

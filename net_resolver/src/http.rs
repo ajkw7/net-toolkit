@@ -29,10 +29,24 @@ pub fn write_post_request(
     path: &str,
     body: &[u8],
 ) -> Result<(), ResolverError> {
+    if !path.starts_with('/') || !path.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        return Err(ResolverError::Http(format!(
+            "invalid request path {path:?}"
+        )));
+    }
+    if host.is_empty() || !host.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        return Err(ResolverError::Http(format!("invalid Host header {host:?}")));
+    }
+    let host_header = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+
     write!(
         stream,
         "POST {path} HTTP/1.1\r\n\
-         Host: {host}\r\n\
+         Host: {host_header}\r\n\
          Content-Type: application/dns-message\r\n\
          Accept: application/dns-message\r\n\
          Content-Length: {}\r\n\
@@ -63,6 +77,7 @@ pub fn read_response(stream: &mut impl BufRead) -> Result<Vec<u8>, ResolverError
 
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
+    let mut saw_dns_content_type = false;
     let mut saw_blank_line = false;
     for _ in 0..MAX_HEADER_LINES {
         let line = read_line(stream)?;
@@ -70,29 +85,81 @@ pub fn read_response(stream: &mut impl BufRead) -> Result<Vec<u8>, ResolverError
             saw_blank_line = true;
             break;
         }
-        if let Some((name, value)) = line.split_once(':') {
-            let value = value.trim();
-            match name.trim().to_ascii_lowercase().as_str() {
-                "content-length" => {
-                    let parsed: usize = value.parse().map_err(|_| {
-                        ResolverError::Http(format!("invalid Content-Length {value:?}"))
-                    })?;
-                    // RFC 9112 §6.3: conflicting lengths must be rejected.
-                    if content_length.is_some_and(|prev| prev != parsed) {
-                        return Err(ResolverError::Http(
-                            "conflicting Content-Length headers".to_string(),
-                        ));
-                    }
-                    content_length = Some(parsed);
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(ResolverError::Http(format!(
+                "malformed header line {line:?}"
+            )));
+        };
+        if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(ResolverError::Http(format!(
+                "invalid header field name {name:?}"
+            )));
+        }
+        let value = value.trim();
+        match name.to_ascii_lowercase().as_str() {
+            "content-length" => {
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(ResolverError::Http(format!(
+                        "invalid Content-Length {value:?}"
+                    )));
                 }
-                "transfer-encoding" if value.eq_ignore_ascii_case("chunked") => chunked = true,
-                _ => {}
+                let parsed: usize = value.parse().map_err(|_| {
+                    ResolverError::Http(format!("invalid Content-Length {value:?}"))
+                })?;
+                // RFC 9112 §6.3: conflicting lengths must be rejected.
+                if content_length.is_some_and(|prev| prev != parsed) {
+                    return Err(ResolverError::Http(
+                        "conflicting Content-Length headers".to_string(),
+                    ));
+                }
+                content_length = Some(parsed);
             }
+            "transfer-encoding" => {
+                if chunked {
+                    return Err(ResolverError::Http(
+                        "duplicate Transfer-Encoding header".to_string(),
+                    ));
+                }
+                if value.eq_ignore_ascii_case("chunked") {
+                    chunked = true;
+                } else {
+                    return Err(ResolverError::Http(format!(
+                        "unsupported Transfer-Encoding {value:?}"
+                    )));
+                }
+            }
+            "content-encoding" => {
+                if !value.eq_ignore_ascii_case("identity") {
+                    return Err(ResolverError::Http(format!(
+                        "unsupported Content-Encoding {value:?}"
+                    )));
+                }
+            }
+            "content-type" => {
+                let media_type = value.split(';').next().unwrap_or("").trim();
+                if !media_type.eq_ignore_ascii_case("application/dns-message") {
+                    return Err(ResolverError::Http(format!(
+                        "unexpected Content-Type {value:?}"
+                    )));
+                }
+                saw_dns_content_type = true;
+            }
+            _ => {}
         }
     }
     if !saw_blank_line {
         return Err(ResolverError::Http(
             "too many header lines before a blank line".to_string(),
+        ));
+    }
+    if !saw_dns_content_type {
+        return Err(ResolverError::Http(
+            "missing Content-Type: application/dns-message".to_string(),
+        ));
+    }
+    if chunked && content_length.is_some() {
+        return Err(ResolverError::Http(
+            "conflicting Transfer-Encoding and Content-Length headers".to_string(),
         ));
     }
 
@@ -135,6 +202,11 @@ fn read_chunked_body(stream: &mut impl BufRead) -> Result<Vec<u8>, ResolverError
     for _ in 0..MAX_CHUNKS {
         let size_line = read_line(stream)?;
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ResolverError::Http(format!(
+                "invalid chunk size {size_line:?}"
+            )));
+        }
         let size = usize::from_str_radix(size_hex, 16)
             .map_err(|_| ResolverError::Http(format!("invalid chunk size {size_line:?}")))?;
 
@@ -164,6 +236,11 @@ fn read_chunked_body(stream: &mut impl BufRead) -> Result<Vec<u8>, ResolverError
 
         let mut crlf = [0u8; 2];
         stream.read_exact(&mut crlf).map_err(ResolverError::TlsIo)?;
+        if crlf != *b"\r\n" {
+            return Err(ResolverError::Http(
+                "missing CRLF terminator after chunk data".to_string(),
+            ));
+        }
     }
     Err(ResolverError::Http("too many chunks".to_string()))
 }
@@ -183,24 +260,45 @@ fn read_line(stream: &mut impl BufRead) -> Result<String, ResolverError> {
             "connection closed before a complete header line".to_string(),
         ));
     }
-    if buf.last() != Some(&b'\n') {
+    if buf.pop() != Some(b'\n') {
         return Err(ResolverError::Http(format!(
             "a header line exceeded {MAX_HEADER_LINE_LEN} bytes without a newline"
         )));
     }
-    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+    if buf.last() == Some(&b'\r') {
         buf.pop();
+    }
+    if buf.contains(&b'\r') {
+        return Err(ResolverError::Http(
+            "bare CR in HTTP header line".to_string(),
+        ));
     }
     String::from_utf8(buf)
         .map_err(|_| ResolverError::Http("a header line was not valid UTF-8".to_string()))
 }
 
 fn parse_status_code(status_line: &str) -> Result<u16, ResolverError> {
-    status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse().ok())
-        .ok_or_else(|| ResolverError::Http(format!("malformed status line {status_line:?}")))
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next();
+    let code = parts.next();
+    if !matches!(version, Some("HTTP/1.0" | "HTTP/1.1")) {
+        return Err(ResolverError::Http(format!(
+            "malformed status line {status_line:?}"
+        )));
+    }
+    let Some(code_str) = code else {
+        return Err(ResolverError::Http(format!(
+            "malformed status line {status_line:?}"
+        )));
+    };
+    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ResolverError::Http(format!(
+            "malformed status line {status_line:?}"
+        )));
+    }
+    code_str
+        .parse()
+        .map_err(|_| ResolverError::Http(format!("malformed status line {status_line:?}")))
 }
 
 #[cfg(test)]
@@ -216,7 +314,7 @@ mod tests {
 
     #[test]
     fn read_response_parses_a_chunked_body() {
-        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n";
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n";
         let mut cursor: &[u8] = raw;
         assert_eq!(read_response(&mut cursor).unwrap(), b"hello");
     }
@@ -233,7 +331,7 @@ mod tests {
 
     #[test]
     fn read_response_falls_back_to_reading_until_eof() {
-        let raw = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello";
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nConnection: close\r\n\r\nhello";
         let mut cursor: &[u8] = raw;
         assert_eq!(read_response(&mut cursor).unwrap(), b"hello");
     }
@@ -277,5 +375,65 @@ mod tests {
         assert!(text.contains("Host: example.com\r\n"));
         assert!(text.contains("Content-Length: 3\r\n"));
         assert!(text.ends_with("abc"));
+    }
+
+    #[test]
+    fn write_post_request_rejects_crlf_injection_and_brackets_ipv6_host() {
+        let mut out = Vec::new();
+        assert!(write_post_request(&mut out, "example.com", "/dns\r\nX-Bad: 1", b"").is_err());
+        assert!(write_post_request(&mut out, "example.com", "dns-query", b"").is_err());
+
+        write_post_request(&mut out, "2606:4700:4700::1111", "/dns-query", b"abc").unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Host: [2606:4700:4700::1111]\r\n"));
+    }
+
+    #[test]
+    fn read_response_rejects_malformed_framing_and_plus_lengths() {
+        let plus_len = b"HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\nhello";
+        assert!(read_response(&mut plus_len.as_slice()).is_err());
+
+        let bad_chunk_crlf =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nheXX0\r\n\r\n";
+        assert!(read_response(&mut bad_chunk_crlf.as_slice()).is_err());
+
+        let unsupported_te = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n";
+        assert!(read_response(&mut unsupported_te.as_slice()).is_err());
+
+        let bad_status = b"GARBAGE +200 OK\r\n\r\n";
+        assert!(read_response(&mut bad_status.as_slice()).is_err());
+    }
+
+    #[test]
+    fn write_post_request_rejects_empty_spaces_and_does_not_bracket_host_port() {
+        let mut out = Vec::new();
+        assert!(write_post_request(&mut out, "", "/dns-query", b"").is_err());
+        assert!(write_post_request(&mut out, "bad host", "/dns-query", b"").is_err());
+
+        write_post_request(&mut out, "example.com:8443", "/dns-query", b"").unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Host: example.com:8443\r\n"));
+    }
+
+    #[test]
+    fn read_response_rejects_bad_content_type_encoding_duplicate_te_and_bare_cr() {
+        let wrong_ct =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok";
+        assert!(read_response(&mut wrong_ct.as_slice()).is_err());
+
+        let missing_ct = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        assert!(read_response(&mut missing_ct.as_slice()).is_err());
+
+        let gzip_ce = b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\nok";
+        assert!(read_response(&mut gzip_ce.as_slice()).is_err());
+
+        let dup_te = b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        assert!(read_response(&mut dup_te.as_slice()).is_err());
+
+        let space_name = b"HTTP/1.1 200 OK\r\nContent-Type : application/dns-message\r\nContent-Length: 2\r\n\r\nok";
+        assert!(read_response(&mut space_name.as_slice()).is_err());
+
+        let bare_cr = b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\rX-Bad: 1\r\nContent-Length: 2\r\n\r\nok";
+        assert!(read_response(&mut bare_cr.as_slice()).is_err());
     }
 }

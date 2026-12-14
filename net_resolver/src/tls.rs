@@ -6,14 +6,65 @@
 
 use crate::error::ResolverError;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
-use std::net::TcpStream;
+use std::io::{self, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// A `TcpStream` wrapper that enforces an overall `deadline` across every
+/// `read` and `write` call so slow-drip peers cannot extend timeouts per-syscall.
+pub struct DeadlineTcpStream {
+    inner: TcpStream,
+    deadline: Option<Instant>,
+}
+
+impl DeadlineTcpStream {
+    fn remaining_or_timeout(&self) -> io::Result<Option<Duration>> {
+        let Some(dl) = self.deadline else {
+            return Ok(None);
+        };
+        let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "overall request deadline elapsed",
+            ));
+        };
+        if rem.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "overall request deadline elapsed",
+            ));
+        }
+        Ok(Some(rem))
+    }
+}
+
+impl Read for DeadlineTcpStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(rem) = self.remaining_or_timeout()? {
+            self.inner.set_read_timeout(Some(rem))?;
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl Write for DeadlineTcpStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(rem) = self.remaining_or_timeout()? {
+            self.inner.set_write_timeout(Some(rem))?;
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
 
 /// A completed TLS connection, ready for the caller's own
 /// protocol-level reads/writes (`Read`/`Write` are implemented on
 /// [`rustls::StreamOwned`] directly).
-pub type TlsStream = StreamOwned<ClientConnection, TcpStream>;
+pub type TlsStream = StreamOwned<ClientConnection, DeadlineTcpStream>;
 
 /// Connects to `host:port` over TCP, then performs a TLS handshake
 /// offering `alpn_protocols` (e.g. `[b"http/1.1"]` for DoH — an empty
@@ -30,6 +81,13 @@ pub fn connect(
     alpn_protocols: &[&[u8]],
     timeout: Duration,
 ) -> Result<TlsStream, ResolverError> {
+    if timeout.is_zero() {
+        return Err(ResolverError::Connect(
+            format!("{host}:{port}"),
+            io::Error::new(io::ErrorKind::InvalidInput, "timeout must be non-zero"),
+        ));
+    }
+
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let root_store = RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
@@ -47,12 +105,73 @@ pub fn connect(
     let conn = ClientConnection::new(Arc::new(config), server_name)
         .map_err(|e| ResolverError::TlsSetup(e.to_string()))?;
 
-    let tcp = TcpStream::connect((host, port))
-        .map_err(|e| ResolverError::Connect(format!("{host}:{port}"), e))?;
-    tcp.set_read_timeout(Some(timeout))
-        .map_err(|e| ResolverError::Connect(format!("{host}:{port}"), e))?;
-    tcp.set_write_timeout(Some(timeout))
-        .map_err(|e| ResolverError::Connect(format!("{host}:{port}"), e))?;
+    let deadline = Instant::now().checked_add(timeout);
+    let addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| ResolverError::Connect(format!("{host}:{port}"), e))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(ResolverError::Connect(
+            format!("{host}:{port}"),
+            io::Error::new(io::ErrorKind::AddrNotAvailable, "no resolved addresses"),
+        ));
+    }
 
-    Ok(StreamOwned::new(conn, tcp))
+    let mut last_err = None;
+    let mut connected = None;
+    for addr in addrs {
+        let remaining = match deadline {
+            Some(dl) => match dl.checked_duration_since(Instant::now()) {
+                Some(r) if !r.is_zero() => r,
+                _ => {
+                    return Err(ResolverError::Connect(
+                        format!("{host}:{port}"),
+                        io::Error::new(io::ErrorKind::TimedOut, "connect timeout elapsed"),
+                    ));
+                }
+            },
+            None => Duration::from_secs(3600),
+        };
+        match TcpStream::connect_timeout(&addr, remaining) {
+            Ok(stream) => {
+                connected = Some(stream);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    let tcp = match connected {
+        Some(s) => s,
+        None => {
+            return Err(ResolverError::Connect(
+                format!("{host}:{port}"),
+                last_err.unwrap_or_else(|| io::Error::other("connect failed")),
+            ));
+        }
+    };
+
+    if let Some(dl) = deadline {
+        let Some(io_timeout) = dl
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            return Err(ResolverError::Connect(
+                format!("{host}:{port}"),
+                io::Error::new(io::ErrorKind::TimedOut, "connect deadline elapsed"),
+            ));
+        };
+        tcp.set_read_timeout(Some(io_timeout))
+            .map_err(|e| ResolverError::Connect(format!("{host}:{port}"), e))?;
+        tcp.set_write_timeout(Some(io_timeout))
+            .map_err(|e| ResolverError::Connect(format!("{host}:{port}"), e))?;
+    }
+
+    Ok(StreamOwned::new(
+        conn,
+        DeadlineTcpStream {
+            inner: tcp,
+            deadline,
+        },
+    ))
 }

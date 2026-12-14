@@ -2,8 +2,25 @@
 
 Workspace of independent Rust networking library crates (plus one Python helper process). Tools implement real protocols without simulating missing hardware or network behavior; see each crate's README for implemented scope and extension points.
 
+## Quick Start
+
+Requires Rust `1.97` MSRV (`rustup`) and Python `3.10+` (only for `rns_bridge`). On Linux, install system libraries for `pcsc` NFC, `btleplug` BLE, and `net_ssh_guard` eBPF/XDP (macOS and Windows use native OS APIs and compile out eBPF):
+
+```sh
+sudo apt-get install -y clang libelf-dev zlib1g-dev libpcsclite-dev libdbus-1-dev pkg-config libudev-dev
+```
+
+```sh
+cargo build --workspace
+pip install -r rns_bridge/requirements.txt
+```
+
+`scripts/build.sh` and `scripts/install.sh` run both steps on bash/WSL. Platform-gated features: `net_sniffer` live capture and `net_scanner` ARP scan on Windows require `--features npcap`, and `net_ssh_guard` eBPF/XDP requires Linux (`cfg(target_os = "linux")`).
+
+## Packages
+
 | Crate / Package | Purpose |
-|---|---|
+| --- | --- |
 | [`net_mdns`](net_mdns) | mDNS (RFC 6762) / DNS-SD (RFC 6763) multicast service discovery and advertising |
 | [`net_sniffer`](net_sniffer) | Cross-platform packet dissector (Ethernet, ARP, IPv4/IPv6, TCP, UDP, ICMP/ICMPv6, DNS, mDNS, DHCP, HTTP, TLS, QUIC), flow tracking, `.pcap` export |
 | [`net_ssh_guard`](net_ssh_guard) | Tails `sshd` logs and bans IPs/subnets via `nftables` or Linux eBPF/XDP with GeoIP-aware escalation |
@@ -16,26 +33,9 @@ Workspace of independent Rust networking library crates (plus one Python helper 
 | [`net_scanner`](net_scanner) | Active IPv4 LAN scanner (ARP sweep, ICMP ping sweep, TCP connect-scan) |
 | [`rns_bridge`](rns_bridge) | Python helper process wrapping upstream RNS `Link`/`Resource` over stdio JSON |
 
-## Prerequisites and Building
-
-- **Rust**: `1.97` MSRV (`rustup`).
-- **Python 3.9+**: required only for `rns_bridge`.
-- **Linux system libraries** (for `pcsc` NFC, `btleplug` BLE, and `net_ssh_guard` eBPF/XDP; macOS/Windows use native OS APIs and compile out eBPF):
-
-```sh
-sudo apt-get install -y clang libelf-dev zlib1g-dev libpcsclite-dev libdbus-1-dev pkg-config libudev-dev
-```
-
-```sh
-cargo build --workspace
-pip install -r rns_bridge/requirements.txt
-```
-
-`scripts/build.sh` and `scripts/install.sh` run both steps on bash/WSL. Platform-gated features: `net_sniffer` live capture on Windows requires `--features npcap`, and `net_ssh_guard` eBPF/XDP requires Linux (`cfg(target_os = "linux")`).
-
 ## Testing and Fuzzing
 
-Run all four CI checks (`scripts/ci.sh` runs these on Linux; `cargo doc` catches broken intra-doc links):
+Run all four CI checks (`scripts/ci.sh` mirrors these on Linux; `cargo doc` catches broken intra-doc links):
 
 ```sh
 cargo test --workspace
@@ -46,7 +46,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
 Crates parsing untrusted bytes (`net_wireless`, `net_sniffer`, `net_rns_file_transfer`, `net_wireguard`, `net_mdns`, `net_resolver`, `net_scanner`, `net_traceroute`) include `cargo-fuzz` targets under `fuzz/` (see each `fuzz/README.md` or `.github/workflows/fuzz-wf.yml`).
 
-## License, Security, and Contributing
+## License and References
 
 - Licensed under `net_toolkit License 1.0` ([LICENSE](LICENSE)), except `net_ssh_guard/ebpf/ssh_monitor.bpf.c` (GPL-2.0-only for Linux kernel eBPF compatibility; see [LICENSE](LICENSE)).
-- See [SECURITY.md](SECURITY.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
+- See [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [CHANGELOG.md](CHANGELOG.md).

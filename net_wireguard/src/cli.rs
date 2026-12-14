@@ -40,7 +40,8 @@ pub struct Args {
     pub tun_prefix_len: u8,
 
     /// TUN interface name.
-    #[arg(long, default_value = "wg0")]
+    #[cfg_attr(target_os = "macos", arg(long, default_value = "utun"))]
+    #[cfg_attr(not(target_os = "macos"), arg(long, default_value = "wg0"))]
     pub tun_name: String,
 
     /// Local UDP port to listen on.

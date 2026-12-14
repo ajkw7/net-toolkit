@@ -27,6 +27,7 @@ const MAX_UNRELATED_FRAMES: u32 = 64;
 pub struct EzspNcp<T> {
     ash: AshHost<T>,
     seq: u8,
+    protocol_version: u8,
 }
 
 impl<T: Read + Write> EzspNcp<T> {
@@ -37,11 +38,16 @@ impl<T: Read + Write> EzspNcp<T> {
         Ok(Self {
             ash: AshHost::connect(io)?,
             seq: 0,
+            protocol_version: 0,
         })
     }
 
     /// Escape hatch for anything beyond [`version`](Self::version) — EZSP's
     /// command table is large and vendor/firmware-version dependent.
+    ///
+    /// Uses the legacy 3-byte EZSP header (`[seq, fc, frame_id]`) before
+    /// [`Self::version`] negotiates EZSP v8+, and the 5-byte extended header
+    /// (`[seq, fc_lo, 0x01, frame_id, 0x00]`) once `protocol_version >= 8`.
     pub fn raw_command(
         &mut self,
         frame_id: u8,
@@ -50,46 +56,71 @@ impl<T: Read + Write> EzspNcp<T> {
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
 
-        let mut frame = vec![seq, 0x00, frame_id];
+        let extended = self.protocol_version >= 8;
+        let mut frame = if extended {
+            vec![seq, 0x00, 0x01, frame_id, 0x00]
+        } else {
+            vec![seq, 0x00, frame_id]
+        };
         frame.extend_from_slice(params);
         self.ash.send_data(&frame)?;
 
         for _ in 0..MAX_UNRELATED_FRAMES {
             let payload = self.ash.receive_data()?;
-            if payload.len() < 3 {
+            let min_len = if extended { 5 } else { 3 };
+            if payload.len() < min_len {
                 continue; // too short to be a real EZSP frame
             }
-            // Not this command's response — an unsolicited callback or a
-            // late reply to an earlier timed-out command; keep looking.
-            if payload.first() != Some(&seq) {
+            // Not this command's response — an unsolicited callback/request
+            // (bit 7 of frame control is 0, or callback type bits 4..3 != 0)
+            // or a late reply to an earlier timed-out command; keep looking.
+            let fc = payload.get(1).copied().unwrap_or(0);
+            if payload.first() != Some(&seq) || (fc & 0x80) == 0 || (fc & 0x18) != 0 {
                 continue;
             }
-            let frame_id = *payload.get(2).expect("payload.len() >= 3 checked above");
+            let (resp_frame_id, rest_start) = if extended {
+                if payload.get(4).copied().unwrap_or(0) != 0 {
+                    continue;
+                }
+                (
+                    *payload.get(3).expect("payload.len() >= 5 checked above"),
+                    5,
+                )
+            } else {
+                (
+                    *payload.get(2).expect("payload.len() >= 3 checked above"),
+                    3,
+                )
+            };
+            if resp_frame_id != frame_id {
+                continue;
+            }
             let rest = payload
-                .get(3..)
-                .expect("payload.len() >= 3 checked above")
+                .get(rest_start..)
+                .expect("payload.len() >= min_len checked above")
                 .to_vec();
-            return Ok((frame_id, rest));
+            return Ok((resp_frame_id, rest));
         }
         Err(SerialDriverError::Malformed(
             "too many unrelated EZSP frames".into(),
         ))
     }
 
-    /// Returns (protocolVersion, stackType, stackVersion).
-    pub fn version(&mut self, desired_version: u8) -> Result<(u8, u8, u8), SerialDriverError> {
+    /// Returns `(protocolVersion, stackType, stackVersion)`.
+    pub fn version(&mut self, desired_version: u8) -> Result<(u8, u8, u16), SerialDriverError> {
         let (frame_id, resp) = self.raw_command(EZSP_VERSION, &[desired_version])?;
-        if frame_id != EZSP_VERSION || resp.len() < 3 {
+        if frame_id != EZSP_VERSION || resp.len() < 4 {
             return Err(SerialDriverError::Malformed(
                 "bad EZSP version response".into(),
             ));
         }
-        let bytes: [u8; 3] = resp
-            .get(..3)
+        let bytes: [u8; 4] = resp
+            .get(..4)
             .and_then(|s| s.try_into().ok())
-            .expect("resp.len() >= 3 checked above");
-        let [protocol, stack_type, stack_version] = bytes;
-        Ok((protocol, stack_type, stack_version))
+            .expect("resp.len() >= 4 checked above");
+        let [protocol, stack_type, sv0, sv1] = bytes;
+        self.protocol_version = protocol;
+        Ok((protocol, stack_type, u16::from_le_bytes([sv0, sv1])))
     }
 }
 
@@ -122,7 +153,7 @@ mod tests {
     }
 
     fn ezsp_version_payload(seq: u8) -> Vec<u8> {
-        vec![seq, 0x00, EZSP_VERSION, 8, 2, 0x89]
+        vec![seq, 0x80, EZSP_VERSION, 8, 2, 0x89, 0x12]
     }
 
     /// The inbound stream for a full happy-path `connect()` + one
@@ -140,7 +171,7 @@ mod tests {
         let inbound = happy_path_inbound(ezsp_version_payload(0));
         let mut ncp = EzspNcp::new(MockTransport::new(&inbound)).unwrap();
         let (protocol, stack_type, stack_version) = ncp.version(8).unwrap();
-        assert_eq!((protocol, stack_type, stack_version), (8, 2, 0x89));
+        assert_eq!((protocol, stack_type, stack_version), (8, 2, 0x1289));
     }
 
     #[test]
@@ -198,6 +229,41 @@ mod tests {
 
         let mut ncp = EzspNcp::new(MockTransport::new(&inbound)).unwrap();
         let (protocol, stack_type, stack_version) = ncp.version(8).unwrap();
-        assert_eq!((protocol, stack_type, stack_version), (8, 2, 0x89));
+        assert_eq!((protocol, stack_type, stack_version), (8, 2, 0x1289));
+    }
+
+    #[test]
+    fn skips_request_frame_with_matching_sequence_number() {
+        let mut inbound = rstack_bytes();
+        inbound.extend(ack_bytes(1));
+        // Frame control 0x00 (request, not 0x80 response) even though seq == 0.
+        inbound.extend(ncp_data_frame(
+            0,
+            vec![0, 0x00, EZSP_VERSION, 8, 2, 0x89, 0x12],
+        ));
+        inbound.extend(ncp_data_frame(1, ezsp_version_payload(0)));
+
+        let mut ncp = EzspNcp::new(MockTransport::new(&inbound)).unwrap();
+        let (protocol, stack_type, stack_version) = ncp.version(8).unwrap();
+        assert_eq!((protocol, stack_type, stack_version), (8, 2, 0x1289));
+    }
+
+    #[test]
+    fn v8_uses_extended_five_byte_header_after_version_negotiation() {
+        let mut inbound = rstack_bytes();
+        inbound.extend(ack_bytes(1));
+        inbound.extend(ncp_data_frame(0, ezsp_version_payload(0)));
+        inbound.extend(ack_bytes(2));
+        // Unsolicited callback (fc bit 3 set = 0x88) with matching seq 1 must be skipped.
+        inbound.extend(ncp_data_frame(1, vec![1, 0x88, 0x01, 0x05, 0x00, 0x99]));
+        // Real v8 extended response for seq 1, frame_id 0x05: [seq, fc=0x80, ext=0x01, id=0x05, id_hi=0x00, payload...]
+        inbound.extend(ncp_data_frame(2, vec![1, 0x80, 0x01, 0x05, 0x00, 0x42]));
+
+        let mut transport = MockTransport::new(&inbound);
+        let mut ncp = EzspNcp::new(&mut transport).unwrap();
+        ncp.version(8).unwrap();
+        let (fid, resp) = ncp.raw_command(0x05, &[0xAB]).unwrap();
+        assert_eq!(fid, 0x05);
+        assert_eq!(resp, vec![0x42]);
     }
 }

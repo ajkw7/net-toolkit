@@ -143,6 +143,11 @@ impl Stats {
         self.udp.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
+    pub fn arp_count(&self) -> u64 {
+        self.arp.load(Ordering::Relaxed)
+    }
+
     pub fn print_summary(&self) {
         let secs = self.start.elapsed().as_secs_f64();
 

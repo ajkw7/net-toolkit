@@ -39,7 +39,7 @@ impl ReplayWindow {
         if counter >= self.next {
             return true;
         }
-        if counter + REPLAY_WINDOW_BITS < self.next {
+        if self.next.saturating_sub(counter) > REPLAY_WINDOW_BITS {
             return false;
         }
         !self.bit_is_set(counter)
@@ -71,7 +71,7 @@ impl ReplayWindow {
             self.set_bit(counter);
             self.next = counter + 1;
         } else {
-            if counter + REPLAY_WINDOW_BITS < self.next || self.bit_is_set(counter) {
+            if self.next.saturating_sub(counter) > REPLAY_WINDOW_BITS || self.bit_is_set(counter) {
                 return Err(WireGuardError::Replayed);
             }
             self.set_bit(counter);
@@ -155,12 +155,26 @@ impl Session {
         self.send_counter += 1;
 
         let mut out = message::build_transport_header(receiver_index, counter).to_vec();
-        out.extend_from_slice(&crypto::aead_encrypt(
-            &self.keys.send_key,
-            counter,
-            plaintext,
-            &[],
-        ));
+        if plaintext.is_empty() {
+            out.extend_from_slice(&crypto::aead_encrypt(
+                &self.keys.send_key,
+                counter,
+                &[],
+                &[],
+            ));
+        } else {
+            // WireGuard §5.4.6: pad non-empty transport payloads to a multiple of 16 bytes.
+            let padded_len = (plaintext.len() + 15) & !15;
+            let mut padded = Vec::with_capacity(padded_len);
+            padded.extend_from_slice(plaintext);
+            padded.resize(padded_len, 0);
+            out.extend_from_slice(&crypto::aead_encrypt(
+                &self.keys.send_key,
+                counter,
+                &padded,
+                &[],
+            ));
+        }
         Ok(out)
     }
 
@@ -209,7 +223,45 @@ mod tests {
         assert_eq!(header.receiver_index, 42);
 
         let plaintext = receiver.decrypt(header.counter, ciphertext).unwrap();
-        assert_eq!(plaintext, b"hello peer");
+        assert_eq!(plaintext.len(), 16);
+        assert_eq!(plaintext.get(..10), Some(b"hello peer".as_slice()));
+    }
+
+    #[test]
+    fn empty_keepalive_is_not_padded_and_session_expiry_is_enforced() {
+        let mut sender = Session::new(test_keys());
+        let mut receiver = Session::new(test_keys());
+        let keepalive = sender.encrypt(1, &[]).unwrap();
+        let (h, c) = message::parse_transport_header(&keepalive).unwrap();
+        assert!(receiver.decrypt(h.counter, c).unwrap().is_empty());
+
+        sender.send_counter = REJECT_AFTER_MESSAGES;
+        assert!(matches!(
+            sender.encrypt(1, b"x"),
+            Err(WireGuardError::SessionExpired)
+        ));
+
+        let mut aged = Session::new(test_keys());
+        aged.started = Instant::now() - REJECT_AFTER_TIME - std::time::Duration::from_secs(1);
+        assert!(matches!(
+            aged.encrypt(1, b"x"),
+            Err(WireGuardError::SessionExpired)
+        ));
+    }
+
+    #[test]
+    fn replay_window_exact_boundary_and_u64_max_safety() {
+        let mut w = ReplayWindow::new();
+        w.mark_did_receive(REPLAY_WINDOW_BITS + 10).unwrap();
+        // next = REPLAY_WINDOW_BITS + 11.
+        // Difference == REPLAY_WINDOW_BITS -> still in window.
+        assert!(w.will_accept(11));
+        // Difference == REPLAY_WINDOW_BITS + 1 -> too old.
+        assert!(!w.will_accept(10));
+
+        // Near u64::MAX must not overflow.
+        w.next = u64::MAX;
+        assert!(!w.will_accept(0));
     }
 
     #[test]
