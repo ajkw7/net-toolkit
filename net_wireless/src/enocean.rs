@@ -7,9 +7,10 @@
 //! Scope: this framing layer plus the packet-type table, not any
 //! specific radio telegram's contents — decoding an EnOcean Equipment
 //! Profile (EEP) is a large, per-device-profile job this module
-//! deliberately leaves to the caller, the same way `hci`/`ezsp`/`zwave`
+//! deliberately leaves to the caller, the same way `hci`/`ezsp`
 //! scope down to framing plus an escape hatch.
 
+use std::collections::VecDeque;
 use std::io::{BufReader, Read, Write};
 
 use crate::error::SerialDriverError;
@@ -85,6 +86,7 @@ pub struct EspPacket {
 /// its CRC-then-header dance would otherwise cost one syscall per byte.
 pub struct EnOceanController<T> {
     io: BufReader<T>,
+    pushback: VecDeque<u8>,
 }
 
 impl<T: Read + Write> EnOceanController<T> {
@@ -92,11 +94,35 @@ impl<T: Read + Write> EnOceanController<T> {
     pub fn new(io: T) -> Self {
         Self {
             io: BufReader::new(io),
+            pushback: VecDeque::new(),
         }
     }
 
     fn read_byte(&mut self) -> Result<u8, SerialDriverError> {
+        if let Some(b) = self.pushback.pop_front() {
+            return Ok(b);
+        }
         read_byte(&mut self.io)
+    }
+
+    fn read_exact_buffered(&mut self, buf: &mut [u8]) -> Result<(), SerialDriverError> {
+        let mut idx = 0;
+        while idx < buf.len() {
+            if let Some(b) = self.pushback.pop_front() {
+                if let Some(slot) = buf.get_mut(idx) {
+                    *slot = b;
+                }
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        if idx < buf.len() {
+            self.io
+                .read_exact(buf.get_mut(idx..).expect("idx < buf.len()"))
+                .map_err(map_io_err)?;
+        }
+        Ok(())
     }
 
     /// Sends `data`/`optional_data` as one ESP3 packet of `packet_type`.
@@ -134,12 +160,11 @@ impl<T: Read + Write> EnOceanController<T> {
     }
 
     /// Reads the next ESP3 packet. Bytes preceding a valid sync frame
-    /// (including a `0x55` whose header fails CRC8H — per spec, that
-    /// means it wasn't really a sync byte) are silently skipped, up to
-    /// `MAX_RESYNC_ITERATIONS`. A real sync byte that happens to fall
-    /// within the 6 bytes consumed while checking a false-positive
-    /// `0x55` won't be found — an inherent limit of scanning forward
-    /// without a pushback buffer, not specific to this implementation.
+    /// (including a `0x55` whose header fails CRC8H or has both lengths 0 —
+    /// per spec, that means it wasn't really a sync byte) are silently
+    /// skipped, up to `MAX_RESYNC_ITERATIONS`. Bytes consumed past a
+    /// false-positive `0x55` are pushed back so a real `0x55` within them is
+    /// still found.
     pub fn read_packet(&mut self) -> Result<EspPacket, SerialDriverError> {
         for _ in 0..MAX_RESYNC_ITERATIONS {
             if self.read_byte()? != SYNC_BYTE {
@@ -147,10 +172,13 @@ impl<T: Read + Write> EnOceanController<T> {
             }
 
             let mut header = [0u8; 4];
-            self.io.read_exact(&mut header).map_err(map_io_err)?;
+            self.read_exact_buffered(&mut header)?;
             let received_crc8h = self.read_byte()?;
 
             if crc8(0, &header) != received_crc8h {
+                for &b in header.iter().chain(std::iter::once(&received_crc8h)) {
+                    self.pushback.push_back(b);
+                }
                 continue;
             }
 
@@ -163,10 +191,16 @@ impl<T: Read + Write> EnOceanController<T> {
             let optional_len = usize::from(*header.get(2).expect("header is 4 bytes"));
             let packet_type = *header.get(3).expect("header is 4 bytes");
 
+            if data_len == 0 && optional_len == 0 {
+                return Err(SerialDriverError::Malformed(
+                    "ESP3 packet has both DataLength and OptionalLength equal to 0".into(),
+                ));
+            }
+
             let mut data = vec![0u8; data_len];
-            self.io.read_exact(&mut data).map_err(map_io_err)?;
+            self.read_exact_buffered(&mut data)?;
             let mut optional_data = vec![0u8; optional_len];
-            self.io.read_exact(&mut optional_data).map_err(map_io_err)?;
+            self.read_exact_buffered(&mut optional_data)?;
             let received_crc8d = self.read_byte()?;
 
             if crc8(crc8(0, &data), &optional_data) != received_crc8d {
@@ -331,5 +365,39 @@ mod tests {
             eo.send_packet(PACKET_TYPE_RADIO_ERP1, &[], &oversized),
             Err(SerialDriverError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn read_packet_rejects_zero_data_and_zero_optional_length() {
+        let header = [0x00u8, 0x00, 0x00, PACKET_TYPE_RADIO_ERP1];
+        let mut wire = vec![SYNC_BYTE];
+        wire.extend_from_slice(&header);
+        wire.push(crc8(0, &header));
+        wire.push(crc8(0, &[]));
+        let mut eo = EnOceanController::new(MockTransport::new(&wire));
+        assert!(matches!(
+            eo.read_packet(),
+            Err(SerialDriverError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn read_packet_recovers_real_sync_inside_false_sync_header_bytes() {
+        // False sync byte 0x55 followed immediately by a real valid ESP3 packet.
+        let mut real_pkt = Vec::new();
+        {
+            let mut tx = MockTransport::new(&[]);
+            let mut sender = EnOceanController::new(&mut tx);
+            sender
+                .send_packet(PACKET_TYPE_RADIO_ERP1, &[0xAA, 0xBB], &[])
+                .unwrap();
+            real_pkt.extend_from_slice(&tx.outbound);
+        }
+        let mut wire = vec![SYNC_BYTE];
+        wire.extend_from_slice(&real_pkt);
+        let mut eo = EnOceanController::new(MockTransport::new(&wire));
+        let pkt = eo.read_packet().unwrap();
+        assert_eq!(pkt.packet_type, PACKET_TYPE_RADIO_ERP1);
+        assert_eq!(pkt.data, vec![0xAA, 0xBB]);
     }
 }

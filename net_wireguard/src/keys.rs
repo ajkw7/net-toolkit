@@ -4,7 +4,9 @@
 //! WireGuard-shaped names and a `[u8; 32]` public-key representation
 //! that fits directly into this crate's message structs.
 
+use crate::error::WireGuardError;
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroizing;
 
 /// A static (long-term) or ephemeral X25519 keypair. WireGuard reuses
 /// the same key type for both roles — only how long a caller keeps one
@@ -39,15 +41,27 @@ impl KeyPair {
     }
 
     /// `DH(self, peer_public)` (whitepaper §5.4): the raw X25519 shared
-    /// secret. WireGuard's own KDF chain (`crate::crypto::kdf1`/`kdf2`)
-    /// always runs this through `Hmac` before use — this function
-    /// itself doesn't, so it's `pub(crate)` rather than exposed as a
-    /// general-purpose primitive a caller could misuse directly.
-    pub(crate) fn dh(&self, peer_public: &[u8; 32]) -> [u8; 32] {
-        self.secret
-            .diffie_hellman(&PublicKey::from(*peer_public))
-            .to_bytes()
+    /// secret. Rejects non-contributory (low-order point) DH outputs per
+    /// RFC 7748 §6.1 / WireGuard spec.
+    pub(crate) fn dh(&self, peer_public: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, WireGuardError> {
+        let shared = self.secret.diffie_hellman(&PublicKey::from(*peer_public));
+        if !shared.was_contributory() {
+            return Err(WireGuardError::MalformedMessage(
+                "non-contributory X25519 public key",
+            ));
+        }
+        Ok(Zeroizing::new(shared.to_bytes()))
     }
+}
+
+/// Generates a CSPRNG `u32` (for random local session indices).
+pub(crate) fn random_u32() -> u32 {
+    let bytes = Zeroizing::new(StaticSecret::random().to_bytes());
+    let slice: [u8; 4] = bytes
+        .get(4..8)
+        .and_then(|s| s.try_into().ok())
+        .unwrap_or([0; 4]);
+    u32::from_le_bytes(slice)
 }
 
 #[cfg(test)]
@@ -59,7 +73,16 @@ mod tests {
         let alice = KeyPair::generate();
         let bob = KeyPair::generate();
 
-        assert_eq!(alice.dh(&bob.public()), bob.dh(&alice.public()));
+        assert_eq!(
+            *alice.dh(&bob.public()).unwrap(),
+            *bob.dh(&alice.public()).unwrap()
+        );
+    }
+
+    #[test]
+    fn dh_rejects_low_order_point() {
+        let alice = KeyPair::generate();
+        assert!(alice.dh(&[0u8; 32]).is_err());
     }
 
     #[test]

@@ -2,10 +2,10 @@
 name = "net_wireless"
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Protocol logic and host-driver bindings for fourteen wireless modes: BLE, LoRaWAN, 6LoWPAN, Zigbee/EZSP, Thread, NFC, cellular, Z-Wave, EnOcean, and more."
+description = "Protocol logic and host-driver bindings for eleven wireless modes: BLE, LoRaWAN, 6LoWPAN, Zigbee/EZSP, Thread, NFC, cellular, satellite, EnOcean, Wi-Fi HaLow, and Bluetooth Classic."
 readme = "README.md"
 keywords = ["lorawan", "ble", "6lowpan", "zigbee", "wireless"]
 categories = ["embedded", "network-programming", "parser-implementations"]

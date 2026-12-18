@@ -74,7 +74,7 @@ static __always_inline int monitored_port(
 }
 
 /* Bounds-checks each header before dereferencing, as the BPF verifier
- * requires. */
+ * requires. Unwraps up to 2 IEEE 802.1Q / 802.1ad VLAN tags. */
 static __always_inline struct iphdr *
 parse_ipv4(void *data, void *data_end)
 {
@@ -83,15 +83,32 @@ parse_ipv4(void *data, void *data_end)
     if ((void *)(eth + 1) > data_end)
         return NULL;
 
-    if (eth->h_proto != __bpf_htons(ETH_P_IP))
+    __be16 proto = eth->h_proto;
+    void *cursor = (void *)(eth + 1);
+
+    #pragma unroll
+    for (int i = 0; i < 2; i++) {
+        if (proto == __bpf_htons(0x8100) || proto == __bpf_htons(0x88A8)) {
+            if (cursor + 4 > data_end)
+                return NULL;
+            proto = *(__be16 *)(cursor + 2);
+            cursor += 4;
+        }
+    }
+
+    if (proto != __bpf_htons(ETH_P_IP))
         return NULL;
 
-    struct iphdr *ip = (void *)(eth + 1);
+    struct iphdr *ip = cursor;
 
     if ((void *)(ip + 1) > data_end)
         return NULL;
 
     if (ip->ihl < 5)
+        return NULL;
+
+    /* Skip non-initial IPv4 fragments; only offset 0 carries a TCP header. */
+    if ((ip->frag_off & __bpf_htons(0x1fff)) != 0)
         return NULL;
 
     return ip;
@@ -126,11 +143,6 @@ int xdp_ssh_filter(struct xdp_md *ctx)
     if (!tcp)
         return XDP_PASS;
 
-    /* Count only initial SYNs — skip ACKs from established connections
-     * and SYN+ACK server replies. */
-    if (!tcp->syn || tcp->ack)
-        return XDP_PASS;
-
     __u32 cfg_key = 0;
     struct guard_config *cfg =
         bpf_map_lookup_elem(&config_map, &cfg_key);
@@ -140,26 +152,35 @@ int xdp_ssh_filter(struct xdp_md *ctx)
 
     struct ip_key key = make_key(ip->saddr);
 
+    /* Drop already-banned sources on all packets (including established
+     * connections), not just initial SYNs. */
     if (bpf_map_lookup_elem(&banned_map, &key))
         return XDP_DROP;
+
+    /* Count only initial SYNs — skip ACKs from established connections
+     * and SYN+ACK server replies. */
+    if (!tcp->syn || tcp->ack)
+        return XDP_PASS;
 
     __u64 now = bpf_ktime_get_ns();
 
     __u64 window_ns =
-        cfg ? cfg->window_ns : 10000000000ULL;
-
-    struct attempt_info updated = {
-        .count = 1,
-        .last_seen_ns = now,
-    };
+        (cfg && cfg->window_ns > 0) ? cfg->window_ns : 10000000000ULL;
 
     struct attempt_info *existing =
         bpf_map_lookup_elem(&ip_map, &key);
 
     if (existing) {
-        if ((now - existing->last_seen_ns) <= window_ns)
-            updated.count = existing->count + 1;
+        if (now >= existing->last_seen_ns && (now - existing->last_seen_ns) <= window_ns) {
+            __sync_fetch_and_add(&existing->count, 1);
+            return XDP_PASS;
+        }
     }
+
+    struct attempt_info updated = {
+        .count = 1,
+        .last_seen_ns = now,
+    };
 
     /*
      * Counting only — ban/unban decisions stay in userspace (guard.rs

@@ -124,7 +124,7 @@ pub struct PcapReader<R> {
 }
 
 /// Hard cap on a single record's captured length (16 MiB).
-const MAX_RECORD_LEN: u32 = 1 << 24;
+pub(crate) const MAX_RECORD_LEN: u32 = 1 << 24;
 
 impl PcapReader<BufReader<File>> {
     /// Opens `path` and validates its 24-byte global header (see
@@ -201,7 +201,11 @@ impl<R: Read> PcapReader<R> {
 
         let field = |offset: usize| {
             let raw = u32_le_at(&header, offset);
-            if self.big_endian { raw.swap_bytes() } else { raw }
+            if self.big_endian {
+                raw.swap_bytes()
+            } else {
+                raw
+            }
         };
         let ts_secs = field(0);
         let ts_sub = field(4);
@@ -216,10 +220,18 @@ impl<R: Read> PcapReader<R> {
             );
         }
 
-        let mut captured = vec![0u8; incl_len as usize];
+        let mut captured = Vec::with_capacity((incl_len as usize).min(65_536));
         self.reader
-            .read_exact(&mut captured)
+            .by_ref()
+            .take(u64::from(incl_len))
+            .read_to_end(&mut captured)
             .context("reading pcap record data (truncated stream?)")?;
+        if captured.len() != incl_len as usize {
+            bail!(
+                "truncated pcap record data ({} of {incl_len} bytes)",
+                captured.len()
+            );
+        }
 
         Ok(Some(PcapRecord {
             ts_secs,
@@ -430,7 +442,10 @@ mod tests {
         let frame = vec![0u8; SNAPLEN as usize + 1000];
         let bytes = foreign_pcap(false, false, 262_144, &frame);
         let mut reader = PcapReader::from_reader(bytes.as_slice()).unwrap();
-        assert_eq!(reader.next_record().unwrap().unwrap().captured.len(), frame.len());
+        assert_eq!(
+            reader.next_record().unwrap().unwrap().captured.len(),
+            frame.len()
+        );
     }
 
     #[test]

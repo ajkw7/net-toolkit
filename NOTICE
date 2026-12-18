@@ -1,0 +1,10 @@
+net-toolkit
+Copyright 2026 ajkw7
+
+This product includes software developed by ajkw7
+(https://github.com/ajkw7/net-toolkit).
+
+Exception: net_ssh_guard/ebpf/ssh_monitor.bpf.c is licensed under
+GPL-2.0-only (not Apache-2.0), as required by the Linux kernel for eBPF
+programs calling GPL-only kernel helpers. All other files in this
+repository are licensed under Apache-2.0.

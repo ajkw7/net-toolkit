@@ -101,16 +101,14 @@ pub fn hex_bytes(bytes: &[u8]) -> String {
 
 /// Reads a big-endian `u16` from `buf[offset..offset+2]`, `None` if out of range.
 pub fn read_be_u16(buf: &[u8], offset: usize) -> Option<u16> {
-    Some(u16::from_be_bytes(
-        buf.get(offset..offset + 2)?.try_into().ok()?,
-    ))
+    let end = offset.checked_add(2)?;
+    Some(u16::from_be_bytes(buf.get(offset..end)?.try_into().ok()?))
 }
 
 /// Reads a big-endian `u32` from `buf[offset..offset+4]`, `None` if out of range.
 pub fn read_be_u32(buf: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(
-        buf.get(offset..offset + 4)?.try_into().ok()?,
-    ))
+    let end = offset.checked_add(4)?;
+    Some(u32::from_be_bytes(buf.get(offset..end)?.try_into().ok()?))
 }
 
 pub fn hex_dump(data: &[u8], limit: usize) {
@@ -202,5 +200,7 @@ mod tests {
         assert_eq!(read_be_u16(&buf, 5), None);
         assert_eq!(read_be_u32(&buf, 1), Some(0x0102_0304));
         assert_eq!(read_be_u32(&buf, 3), None);
+        assert_eq!(read_be_u16(&buf, usize::MAX), None);
+        assert_eq!(read_be_u32(&buf, usize::MAX - 1), None);
     }
 }

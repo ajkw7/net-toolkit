@@ -10,6 +10,9 @@ use crate::atcommand::AtCommand;
 use crate::error::SerialDriverError;
 use crate::serial_transport::{self, BoxedPort};
 
+/// Maximum text length accepted by `AT+SBDWT=<text>`.
+const MAX_SBDWT_TEXT_LEN: usize = 120;
+
 /// Result of an `AT+SBDIX` SBD session attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SbdSessionResult {
@@ -55,6 +58,11 @@ impl<T: Read + Write> SatelliteModem<T> {
 
     /// Queues a mobile-originated text message for the next session.
     pub fn queue_message(&mut self, text: &str) -> Result<(), SerialDriverError> {
+        if text.len() > MAX_SBDWT_TEXT_LEN {
+            return Err(SerialDriverError::Malformed(
+                "SBD text message exceeds the 120-byte AT+SBDWT limit".into(),
+            ));
+        }
         self.at.send(&format!("AT+SBDWT={text}")).map(|_| ())
     }
 
@@ -97,7 +105,12 @@ impl<T: Read + Write> SatelliteModem<T> {
     /// Reads the most recently received mobile-terminated text message.
     pub fn read_message(&mut self) -> Result<String, SerialDriverError> {
         let lines = self.at.send("AT+SBDRT")?;
-        Ok(lines.join("\n"))
+        let body = if let Some(idx) = lines.iter().position(|l| l == "+SBDRT:") {
+            lines.get(idx + 1..).unwrap_or(&[])
+        } else {
+            lines.as_slice()
+        };
+        Ok(body.join("\n"))
     }
 }
 
@@ -151,8 +164,33 @@ mod tests {
     }
 
     #[test]
+    fn queue_message_rejects_text_over_120_bytes() {
+        let mut modem = SatelliteModem::new(MockTransport::new(b"OK\r\n"));
+        let too_long = "a".repeat(MAX_SBDWT_TEXT_LEN + 1);
+        assert!(matches!(
+            modem.queue_message(&too_long),
+            Err(SerialDriverError::Malformed(_))
+        ));
+    }
+
+    #[test]
     fn reads_mt_message_text() {
         let mut modem = SatelliteModem::new(MockTransport::new(b"incoming payload\r\nOK\r\n"));
+        assert_eq!(modem.read_message().unwrap(), "incoming payload");
+    }
+
+    #[test]
+    fn reads_mt_message_text_stripping_sbd_header_line() {
+        let mut modem =
+            SatelliteModem::new(MockTransport::new(b"+SBDRT:\r\nincoming payload\r\nOK\r\n"));
+        assert_eq!(modem.read_message().unwrap(), "incoming payload");
+    }
+
+    #[test]
+    fn reads_mt_message_text_with_ate1_command_echo() {
+        let mut modem = SatelliteModem::new(MockTransport::new(
+            b"AT+SBDRT\r\n+SBDRT:\r\nincoming payload\r\nOK\r\n",
+        ));
         assert_eq!(modem.read_message().unwrap(), "incoming payload");
     }
 }

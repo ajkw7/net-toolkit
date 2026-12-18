@@ -46,6 +46,7 @@ import hashlib
 import os
 import re
 import shutil
+import tempfile
 
 # `file_id` is a SHA-256 hex digest when computed by a real sender, but on
 # the *receiving* side it arrives from the remote peer and is joined into
@@ -63,8 +64,61 @@ def is_safe_file_id(file_id):
     return isinstance(file_id, str) and _SAFE_FILE_ID.fullmatch(file_id) is not None
 
 
+_WINDOWS_RESERVED = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
+
 def is_sane_chunk_count(chunk_count):
-    return isinstance(chunk_count, int) and 1 <= chunk_count <= MAX_CHUNK_COUNT
+    return (
+        not isinstance(chunk_count, bool)
+        and isinstance(chunk_count, int)
+        and 1 <= chunk_count <= MAX_CHUNK_COUNT
+    )
+
+
+_WINDOWS_INVALID = frozenset('<>:"|?*')
+_BIDI_CONTROLS = frozenset(
+    {
+        "\u200e",
+        "\u200f",
+        "\u202a",
+        "\u202b",
+        "\u202c",
+        "\u202d",
+        "\u202e",
+        "\u2066",
+        "\u2067",
+        "\u2068",
+        "\u2069",
+    }
+)
+_MAX_FILENAME_BYTES = 200
+
+
+def sanitize_filename(file_name, file_id):
+    """Extracts a safe basename for `out_dir`, stripping separators,
+    control/BiDi characters, Windows-invalid characters, leading/trailing
+    dots/spaces, and Windows reserved device names, capped to 200 UTF-8 bytes."""
+    base = str(file_name).replace("\\", "/").split("/")[-1]
+    cleaned = "".join(
+        ch
+        for ch in base
+        if ord(ch) >= 0x20
+        and not (0x7F <= ord(ch) <= 0x9F)
+        and ch not in _WINDOWS_INVALID
+        and ch not in _BIDI_CONTROLS
+    )
+    cleaned = cleaned.strip(" .")
+    encoded = cleaned.encode("utf-8")
+    if len(encoded) > _MAX_FILENAME_BYTES:
+        cleaned = encoded[:_MAX_FILENAME_BYTES].decode("utf-8", errors="ignore").strip(" .")
+    stem = cleaned.split(".")[0].rstrip(" .").upper()
+    if not cleaned or cleaned in (".", "..") or stem in _WINDOWS_RESERVED:
+        return f"resource_{file_id[:8]}"
+    return cleaned
 
 
 def is_valid_offer_ids(file_id, chunk_count):
@@ -90,6 +144,10 @@ def chunk_count_for(file_size, chunk_size):
     to transfer/verify instead of trivially "completing" with nothing
     sent.
     """
+    if file_size < 0:
+        raise ValueError(f"file_size must be >= 0, got {file_size}")
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
     if file_size == 0:
         return 1
     return (file_size + chunk_size - 1) // chunk_size
@@ -139,10 +197,21 @@ def write_chunk(out_dir, file_id, chunk_index, data):
     staging_dir = _staging_dir(out_dir, file_id)
     os.makedirs(staging_dir, exist_ok=True)
     final_path = _chunk_path(out_dir, file_id, chunk_index)
-    tmp_path = final_path + ".tmp"
-    with open(tmp_path, "wb") as f:
-        f.write(data)
-    os.replace(tmp_path, final_path)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=staging_dir, prefix=f".chunk_{chunk_index:08d}_", suffix=".tmp", delete=False
+        ) as f:
+            tmp_path = f.name
+            f.write(data)
+        os.replace(tmp_path, final_path)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 class ReassemblyError(Exception):
@@ -153,22 +222,16 @@ class ReassemblyError(Exception):
     """
 
 
-def try_finalize(out_dir, file_id, chunk_count, file_name):
+def try_finalize(out_dir, file_id, chunk_count, file_name, expected_size=None):
     """If all of `file_id`'s `chunk_count` chunks are present, verifies
-    their concatenation against `file_id` and delivers it to
-    `out_dir/file_name` (basename-only, so a peer-supplied name can't
-    escape `out_dir`); returns the final path, or `None` if a chunk is
-    still missing.
+    their concatenation against `file_id` (and `expected_size` if given)
+    and delivers it to `out_dir/file_name` (basename-only, so a
+    peer-supplied name can't escape `out_dir`); returns the final path,
+    or `None` if a chunk is still missing.
 
-    Raises `ReassemblyError` on a hash mismatch. This isn't expected to
-    mean a corrupted chunk (`RNS.Resource` already integrity-checks each
-    one before it's written to staging) but the *set* of on-disk chunks
-    not being one consistent attempt — e.g. a stale chunk from a
-    different file landing on the same file_id's staging slot after
-    manual tampering, or a chunk file changing between being written and
-    read back here. Either way staging is discarded (this function does
-    so itself before raising, since the mismatched data can't usefully
-    finalize later) so the peer can retry the whole file from scratch.
+    Raises `ReassemblyError` on a hash or size mismatch, discarding
+    staging so the peer can retry from scratch. Transient `OSError`s
+    preserve staging so an interrupted finalize can be retried.
     """
     staging_dir = _staging_dir(out_dir, file_id)
     if not all(
@@ -177,33 +240,51 @@ def try_finalize(out_dir, file_id, chunk_count, file_name):
         return None
 
     os.makedirs(out_dir, exist_ok=True)
-    safe_name = os.path.basename(file_name).strip()
-    if not safe_name or safe_name in (".", ".."):
-        safe_name = f"resource_{file_id[:8]}"
-    out_path = os.path.join(out_dir, safe_name)
-    tmp_path = out_path + ".part"
+    safe_name = sanitize_filename(file_name, file_id)
+    out_dir_abs = os.path.abspath(out_dir)
+    out_path = os.path.abspath(os.path.join(out_dir_abs, safe_name))
+    if os.path.commonpath([out_dir_abs, out_path]) != out_dir_abs or out_path == out_dir_abs:
+        raise ReassemblyError("sanitized output path escapes out_dir")
 
     digest = hashlib.sha256()
+    tmp_path = None
+    total_written = 0
     try:
-        with open(tmp_path, "wb") as out_f:
+        with tempfile.NamedTemporaryFile(
+            dir=out_dir_abs, prefix=f".{file_id[:16]}_", suffix=".part", delete=False
+        ) as out_f:
+            tmp_path = out_f.name
             for i in range(chunk_count):
                 with open(_chunk_path(out_dir, file_id, i), "rb") as chunk_f:
                     for block in iter(lambda: chunk_f.read(1024 * 1024), b""):
                         digest.update(block)
                         out_f.write(block)
+                        total_written += len(block)
 
+        if expected_size is not None and total_written != expected_size:
+            raise ReassemblyError(
+                f"reassembled {file_id} size {total_written} != expected {expected_size}"
+            )
         if digest.hexdigest() != file_id:
             raise ReassemblyError(
                 f"reassembled {file_id} did not match its expected hash"
             )
 
         os.replace(tmp_path, out_path)
-    except Exception:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
+    except ReassemblyError:
+        if tmp_path is not None:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
         shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+    except Exception:
+        if tmp_path is not None:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
         raise
 
     shutil.rmtree(staging_dir, ignore_errors=True)

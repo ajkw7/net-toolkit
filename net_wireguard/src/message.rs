@@ -71,6 +71,11 @@ pub fn parse_handshake_init(raw: &[u8]) -> Result<HandshakeInit, WireGuardError>
             "not a handshake initiation",
         ));
     }
+    if raw.get(1..4) != Some(&[0, 0, 0]) {
+        return Err(WireGuardError::MalformedMessage(
+            "non-zero reserved bytes in handshake initiation",
+        ));
+    }
     Ok(HandshakeInit {
         sender_index: read_u32(raw, 4)?,
         ephemeral: read_array(raw, 8)?,
@@ -131,6 +136,11 @@ pub fn parse_handshake_response(raw: &[u8]) -> Result<HandshakeResponse, WireGua
     if raw.first() != Some(&MSG_HANDSHAKE_RESPONSE) {
         return Err(WireGuardError::MalformedMessage("not a handshake response"));
     }
+    if raw.get(1..4) != Some(&[0, 0, 0]) {
+        return Err(WireGuardError::MalformedMessage(
+            "non-zero reserved bytes in handshake response",
+        ));
+    }
     Ok(HandshakeResponse {
         sender_index: read_u32(raw, 4)?,
         receiver_index: read_u32(raw, 8)?,
@@ -187,6 +197,11 @@ pub fn parse_cookie_reply(raw: &[u8]) -> Result<CookieReply, WireGuardError> {
     if raw.first() != Some(&MSG_COOKIE_REPLY) {
         return Err(WireGuardError::MalformedMessage("not a cookie reply"));
     }
+    if raw.get(1..4) != Some(&[0, 0, 0]) {
+        return Err(WireGuardError::MalformedMessage(
+            "non-zero reserved bytes in cookie reply",
+        ));
+    }
     Ok(CookieReply {
         receiver_index: read_u32(raw, 4)?,
         nonce: read_array(raw, 8)?,
@@ -233,6 +248,11 @@ pub fn parse_transport_header(raw: &[u8]) -> Result<(TransportHeader, &[u8]), Wi
     if raw.first() != Some(&MSG_TRANSPORT_DATA) {
         return Err(WireGuardError::MalformedMessage(
             "not a transport data message",
+        ));
+    }
+    if raw.get(1..4) != Some(&[0, 0, 0]) {
+        return Err(WireGuardError::MalformedMessage(
+            "non-zero reserved bytes in transport header",
         ));
     }
     let header = TransportHeader {

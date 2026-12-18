@@ -4,9 +4,12 @@
 //! tests). Every parser here must survive arbitrary input without
 //! panicking, and a few have a stronger round-trip property.
 
+use net_wireless::ash::Frame as AshFrame;
 use net_wireless::hdlc::{stuff, unstuff};
 use net_wireless::lorawan::{Key128, parse_data_message, parse_join_accept, parse_join_request};
-use net_wireless::sixlowpan::{AddressContexts, L2Addr, Reassembler, decompress, fragment};
+use net_wireless::sixlowpan::{
+    AddressContext, AddressContexts, L2Addr, Reassembler, decompress, fragment,
+};
 use proptest::prelude::*;
 
 fn l2_addr() -> impl Strategy<Value = L2Addr> {
@@ -102,5 +105,24 @@ proptest! {
     fn hdlc_stuff_then_unstuff_round_trips(payload in prop::collection::vec(any::<u8>(), 0..128)) {
         let framed = stuff(&payload);
         prop_assert_eq!(unstuff(&framed).unwrap(), payload);
+    }
+
+    #[test]
+    fn sixlowpan_decompress_with_contexts_never_panics(
+        data in prop::collection::vec(any::<u8>(), 0..64),
+        src in proptest::option::of(l2_addr()),
+        dst in proptest::option::of(l2_addr()),
+        prefix in any::<[u8; 16]>(),
+        len in 0u8..=128,
+    ) {
+        let mut contexts = AddressContexts::new();
+        contexts.set(0, AddressContext { prefix, len });
+        contexts.set(1, AddressContext { prefix: [0xfd, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], len: 64 });
+        let _ = decompress(&data, src.as_ref(), dst.as_ref(), &contexts);
+    }
+
+    #[test]
+    fn ash_frame_decode_never_panics(stuffed in prop::collection::vec(any::<u8>(), 0..128)) {
+        let _ = AshFrame::decode(&stuffed);
     }
 }

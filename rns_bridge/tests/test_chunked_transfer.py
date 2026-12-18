@@ -168,6 +168,55 @@ def test_a_traversing_file_id_never_reaches_the_filesystem(tmp_path):
     assert (victim / "keep.txt").read_text() == "precious"
 
 
-@pytest.mark.parametrize("bad", [0, -1, chunked_transfer.MAX_CHUNK_COUNT + 1, "3", None, 1.5])
+@pytest.mark.parametrize(
+    "bad", [0, -1, chunked_transfer.MAX_CHUNK_COUNT + 1, "3", None, 1.5, True, False]
+)
 def test_out_of_range_chunk_counts_are_rejected(bad):
     assert not chunked_transfer.is_sane_chunk_count(bad)
+
+
+@pytest.mark.parametrize(
+    "raw_name,expected",
+    [
+        ("../../etc/passwd", "passwd"),
+        ("CON.txt", "resource_deadbeef"),
+        ("nul", "resource_deadbeef"),
+        ("..\\.\\bad\x00name.bin ", "badname.bin"),
+        ("...", "resource_deadbeef"),
+    ],
+)
+def test_sanitize_filename_strips_traversal_control_chars_and_reserved_names(raw_name, expected):
+    assert chunked_transfer.sanitize_filename(raw_name, "deadbeef1234") == expected
+
+
+def test_sanitize_filename_strips_windows_invalid_bidi_and_caps_bytes():
+    assert (
+        chunked_transfer.sanitize_filename('bad<>:"|?*\u202ename.txt', "deadbeef1234")
+        == "badname.txt"
+    )
+    assert chunked_transfer.sanitize_filename("CON .txt", "deadbeef1234") == "resource_deadbeef"
+    long_name = "a" * 300 + ".bin"
+    sanitized = chunked_transfer.sanitize_filename(long_name, "deadbeef1234")
+    assert len(sanitized.encode("utf-8")) <= 200
+
+
+def test_try_finalize_checks_expected_size_and_preserves_staging_on_oserror(tmp_path, monkeypatch):
+    payload = b"hello world"
+    fid = hashlib.sha256(payload).hexdigest()
+    chunked_transfer.write_chunk(str(tmp_path), fid, 0, payload)
+
+    with pytest.raises(chunked_transfer.ReassemblyError):
+        chunked_transfer.try_finalize(str(tmp_path), fid, 1, "out.bin", expected_size=999)
+    # ReassemblyError clears staging
+    assert not os.path.exists(chunked_transfer._staging_dir(str(tmp_path), fid))
+
+    chunked_transfer.write_chunk(str(tmp_path), fid, 0, payload)
+
+    def fail_replace(_src, _dst):
+        raise OSError("transient disk error")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(OSError):
+        chunked_transfer.try_finalize(str(tmp_path), fid, 1, "out.bin", expected_size=len(payload))
+    # Transient OSError preserves staging so transfer can resume
+    assert os.path.exists(chunked_transfer._staging_dir(str(tmp_path), fid))

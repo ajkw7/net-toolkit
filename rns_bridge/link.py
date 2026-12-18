@@ -60,14 +60,36 @@ def open_link(dest_hash_hex, on_established, on_closed, register, timeout=None):
     # against RNS's own unsynchronized status transition.
     _state_lock = threading.Lock()
     _established = [False]
+    _timer_ref = [None]
 
     def _on_established(established_link):
         with _state_lock:
             _established[0] = True
+            timer = _timer_ref[0]
+            _timer_ref[0] = None
+        if timer is not None and hasattr(timer, "cancel"):
+            timer.cancel()
         on_established(established_link)
 
+    def _on_closed(closed_link):
+        with _state_lock:
+            _established[0] = True
+            timer = _timer_ref[0]
+            _timer_ref[0] = None
+        if timer is not None and hasattr(timer, "cancel"):
+            timer.cancel()
+        on_closed(closed_link)
+
     link.set_link_established_callback(_on_established)
-    link.set_link_closed_callback(on_closed)
+    link.set_link_closed_callback(_on_closed)
+
+    active_status = getattr(RNS.Link, "ACTIVE", None)
+    closed_status = getattr(RNS.Link, "CLOSED", None)
+    current_status = getattr(link, "status", None)
+    if active_status is not None and current_status == active_status:
+        _on_established(link)
+    elif closed_status is not None and current_status == closed_status:
+        _on_closed(link)
 
     effective_timeout = config.LINK_ESTABLISH_TIMEOUT if timeout is None else timeout
     if effective_timeout:
@@ -79,7 +101,10 @@ def open_link(dest_hash_hex, on_established, on_closed, register, timeout=None):
 
         timer = threading.Timer(effective_timeout, _establish_watchdog)
         timer.daemon = True
-        timer.start()
+        with _state_lock:
+            if not _established[0]:
+                _timer_ref[0] = timer
+                timer.start()
 
     return link_id, link
 
@@ -101,3 +126,6 @@ def _on_incoming(link, on_incoming_link, on_closed, register):
     link_id = register(link)
     link.set_link_closed_callback(on_closed)
     on_incoming_link(link_id, link)
+    closed_status = getattr(RNS.Link, "CLOSED", None)
+    if closed_status is not None and getattr(link, "status", None) == closed_status:
+        on_closed(link)

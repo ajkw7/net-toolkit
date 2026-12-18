@@ -22,18 +22,15 @@ cargo run --example viewer
 
 **Controls**: left-drag orbits, scroll zooms/adjusts fly speed, `F` toggles free-fly (`WASD` + `Space`/`Left Shift`, captures cursor), `R` reframes loaded data.
 
-## Data Model and Sources
+## Data Model and Hardware
 
 - `VoxelCoord`: integer `(x, y, z)` cell.
 - `SignalStrength`: dBm value clamped to valid range on construction.
-- `VoxelMap`: sparse coordinate-keyed map (later pushes overwrite earlier readings at the same cell).
-- **JSON**: `save_to_file` / `load_from_file`.
-- **CSV**: `save_to_csv` / `load_from_csv` / `load_from_csv_with_header` (`x,y,z,strength_dbm`).
+- `VoxelMap`: sparse coordinate-keyed map (later pushes overwrite earlier readings at the same cell), with JSON (`save_to_file` / `load_from_file`) and CSV (`save_to_csv` / `load_from_csv` / `load_from_csv_with_header`, columns `x,y,z,strength_dbm`) persistence.
+- **Hardware integration**: implement [`Sensor`](src/sensor.rs) and pass it to [`renderer::run_with_sensor`](src/renderer/app.rs) to stream live updates (`NullSensor` returns `SensorError::Unavailable`). Typed errors: `RendererError`, `VoxelMapError`, `SensorError`.
 
-## Hardware Integration and Errors
-
-Implement [`Sensor`](src/sensor.rs) and pass it to [`renderer::run_with_sensor`](src/renderer/app.rs) to poll live hardware and stream updates to the GPU (`NullSensor` returns `SensorError::Unavailable`). Typed errors: `RendererError`, `VoxelMapError`, `SensorError`.
+## Testing
 
 ```sh
-cargo test
+cargo test -p net_rf_mapper
 ```

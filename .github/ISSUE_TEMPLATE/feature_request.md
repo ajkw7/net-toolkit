@@ -1,21 +1,15 @@
 ---
 name: Feature request
-about: Propose new functionality or an extension to an existing crate
+about: Propose new functionality or an extension to an existing package
 title: ""
 labels: enhancement
 ---
 
-**Crate:** (`net_sniffer`, `net_ssh_guard`, `net_wireless`, `net_rf_mapper`,
-`net_rns_file_transfer`, `rns_bridge`, or new)
+**Package:** (`net_mdns`, `net_resolver`, `net_rf_mapper`, `net_rns_file_transfer`, `net_scanner`, `net_sniffer`, `net_ssh_guard`, `net_traceroute`, `net_wireguard`, `net_wireless`, `rns_bridge`, or new)
 
-**What's missing / what would this let you do:**
+**What is missing / what this enables:**
 
 **Proposed approach:**
-If this is a wireless mode, driver, or protocol dissector: is this real
-protocol logic or a real host-driver binding, or does it need hardware
-this crate can't assume the user has? See `net_wireless`'s README for how
-this workspace draws that line — a documented extension point (a trait
-with an honest `Unavailable`-style default) is fine; a stub that *looks*
-functional is not.
+For wireless modes, drivers, or protocol dissectors, state whether this is real protocol/driver logic or an extension point for unavailable hardware (see `net_wireless/README.md`: traits with honest `Unavailable` defaults are fine; fake-functional stubs are not).
 
 **Alternatives considered:**

@@ -35,7 +35,7 @@
 //! frame-level correctness: retransmission still terminates (bounded by
 //! `max_transmit`) either way.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
@@ -123,7 +123,7 @@ fn find_config_option(mut options: &[u8], want_type: u8) -> Option<&[u8]> {
         let &opt_type = options.first()?;
         let opt_len = usize::from(*options.get(1)?);
         let value = options.get(2..2 + opt_len)?;
-        if opt_type == want_type {
+        if (opt_type & 0x7F) == want_type {
             return Some(value);
         }
         options = options.get(2 + opt_len..)?;
@@ -188,6 +188,7 @@ pub struct L2capMux<'a, T> {
     hci: &'a mut HciController<T>,
     acl_handle: u16,
     next_local_cid: u16,
+    active_cids: HashSet<u16>,
     inboxes: HashMap<u16, VecDeque<Vec<u8>>>,
     ertm_states: HashMap<u16, ErtmState>,
 }
@@ -200,6 +201,7 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
             hci,
             acl_handle,
             next_local_cid: CID_DYN_START,
+            active_cids: HashSet::new(),
             inboxes: HashMap::new(),
             ertm_states: HashMap::new(),
         }
@@ -254,6 +256,9 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
     }
 
     fn stash(&mut self, cid: u16, payload: Vec<u8>) -> Result<(), SerialDriverError> {
+        if !self.active_cids.contains(&cid) && !self.ertm_states.contains_key(&cid) {
+            return Ok(());
+        }
         let inbox = self.inboxes.entry(cid).or_default();
         if inbox.len() >= MAX_INBOX_DEPTH {
             return Err(SerialDriverError::Malformed(format!(
@@ -277,6 +282,7 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
     /// cleanup — there's no live peer left to complete that handshake
     /// with. Idempotent: safe to call on a `cid` with nothing cached.
     fn forget_channel(&mut self, cid: u16) {
+        self.active_cids.remove(&cid);
         self.inboxes.remove(&cid);
         self.ertm_states.remove(&cid);
     }
@@ -314,7 +320,7 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
         req.extend_from_slice(&local_cid.to_le_bytes());
         self.send_command(CODE_CONNECTION_REQUEST, conn_ident, &req)?;
 
-        let remote_cid = self.await_connection_response(conn_ident)?;
+        let remote_cid = self.await_connection_response(conn_ident, local_cid)?;
 
         let mut channel = L2capChannel {
             local_cid,
@@ -323,6 +329,7 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
             ertm: false,
         };
         self.negotiate_configuration(&mut channel, &mut ident)?;
+        self.active_cids.insert(local_cid);
         Ok(channel)
     }
 
@@ -350,6 +357,7 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
             ertm: false,
         };
         self.negotiate_configuration(&mut channel, &mut ident)?;
+        self.active_cids.insert(local_cid);
         Ok(channel)
     }
 
@@ -460,7 +468,7 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
         channel.peer_mtu = mtu;
 
         let mut resp = Vec::with_capacity(6);
-        resp.extend_from_slice(&channel.local_cid.to_le_bytes());
+        resp.extend_from_slice(&channel.remote_cid.to_le_bytes());
         resp.extend_from_slice(&0u16.to_le_bytes());
         resp.extend_from_slice(&CONF_RESULT_SUCCESS.to_le_bytes());
         self.send_command(CODE_CONFIGURATION_RESPONSE, cmd_ident, &resp)?;
@@ -539,17 +547,62 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
     /// closed by getting [`SerialDriverError`] from a subsequent
     /// [`Self::send`]/[`Self::recv`] on it instead.
     pub fn recv_any(&mut self) -> Result<(u16, Vec<u8>), SerialDriverError> {
+        if let Some((&cid, state)) = self
+            .ertm_states
+            .iter_mut()
+            .find(|(_, s)| !s.completed_sdus.is_empty())
+            && let Some(sdu) = state.completed_sdus.pop_front()
+        {
+            return Ok((cid, sdu));
+        }
         if let Some((&cid, inbox)) = self.inboxes.iter_mut().find(|(_, q)| !q.is_empty()) {
             let payload = inbox
                 .pop_front()
                 .expect("just checked this inbox is non-empty");
-            return Ok((cid, payload));
+            if let Some(remote_cid) = self.ertm_states.get(&cid).map(|s| s.remote_cid) {
+                let ch = L2capChannel {
+                    local_cid: cid,
+                    remote_cid,
+                    peer_mtu: DEFAULT_MTU,
+                    ertm: true,
+                };
+                self.handle_ertm_pdu(&ch, &payload)?;
+                if let Some(sdu) = self
+                    .ertm_states
+                    .get_mut(&cid)
+                    .and_then(|s| s.completed_sdus.pop_front())
+                {
+                    return Ok((cid, sdu));
+                }
+            } else {
+                return Ok((cid, payload));
+            }
         }
         for _ in 0..MAX_SIGNALING_ROUNDS {
             let (cid, payload) = self.read_pdu()?;
             if cid == CID_SIGNALING {
                 if let Some((CODE_DISCONNECTION_REQUEST, ident, data)) = parse_command(&payload) {
                     self.handle_disconnect_request(ident, data)?;
+                }
+                continue;
+            }
+            if !self.active_cids.contains(&cid) {
+                continue;
+            }
+            if let Some(remote_cid) = self.ertm_states.get(&cid).map(|s| s.remote_cid) {
+                let ch = L2capChannel {
+                    local_cid: cid,
+                    remote_cid,
+                    peer_mtu: DEFAULT_MTU,
+                    ertm: true,
+                };
+                self.handle_ertm_pdu(&ch, &payload)?;
+                if let Some(sdu) = self
+                    .ertm_states
+                    .get_mut(&cid)
+                    .and_then(|s| s.completed_sdus.pop_front())
+                {
+                    return Ok((cid, sdu));
                 }
                 continue;
             }
@@ -599,6 +652,7 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
     /// matching Disconnection Response. Consumes `channel` — it isn't
     /// usable afterward either way, successful teardown or not.
     pub fn disconnect(&mut self, channel: L2capChannel) -> Result<(), SerialDriverError> {
+        self.forget_channel(channel.local_cid);
         let ident: u8 = 1;
         let mut req = Vec::with_capacity(4);
         req.extend_from_slice(&channel.remote_cid.to_le_bytes());
@@ -608,7 +662,6 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
         for _ in 0..MAX_SIGNALING_ROUNDS {
             let (code, cmd_ident, _data) = self.read_command()?;
             if code == CODE_DISCONNECTION_RESPONSE && cmd_ident == ident {
-                self.forget_channel(channel.local_cid);
                 return Ok(());
             }
         }
@@ -617,7 +670,11 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
         ))
     }
 
-    fn await_connection_response(&mut self, ident: u8) -> Result<u16, SerialDriverError> {
+    fn await_connection_response(
+        &mut self,
+        ident: u8,
+        local_cid: u16,
+    ) -> Result<u16, SerialDriverError> {
         for _ in 0..MAX_SIGNALING_ROUNDS {
             let (code, resp_ident, data) = self.read_command()?;
             if resp_ident != ident {
@@ -634,9 +691,20 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
             let Some(dcid_bytes) = data.get(0..2) else {
                 continue;
             };
+            let Some(scid_bytes) = data.get(2..4) else {
+                continue;
+            };
             let Some(result_bytes) = data.get(4..6) else {
                 continue;
             };
+            let scid = u16::from_le_bytes(
+                scid_bytes
+                    .try_into()
+                    .expect("range of width 2, checked above"),
+            );
+            if scid != local_cid {
+                continue;
+            }
             let result = u16::from_le_bytes(
                 result_bytes
                     .try_into()
@@ -650,11 +718,17 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
                     "L2CAP connection refused, result {result:#06x}"
                 )));
             }
-            return Ok(u16::from_le_bytes(
+            let dcid = u16::from_le_bytes(
                 dcid_bytes
                     .try_into()
                     .expect("range of width 2, checked above"),
-            ));
+            );
+            if dcid < CID_DYN_START {
+                return Err(SerialDriverError::Malformed(format!(
+                    "peer returned reserved L2CAP DCID {dcid:#06x}"
+                )));
+            }
+            return Ok(dcid);
         }
         Err(SerialDriverError::Malformed(
             "too many unrelated L2CAP signaling commands waiting for Connection Response".into(),
@@ -684,14 +758,17 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
             if psm != expected_psm {
                 continue;
             }
-            return Ok((
-                u16::from_le_bytes(
-                    scid_bytes
-                        .try_into()
-                        .expect("range of width 2, checked above"),
-                ),
-                ident,
-            ));
+            let scid = u16::from_le_bytes(
+                scid_bytes
+                    .try_into()
+                    .expect("range of width 2, checked above"),
+            );
+            if scid < CID_DYN_START {
+                return Err(SerialDriverError::Malformed(format!(
+                    "peer requested reserved L2CAP SCID {scid:#06x}"
+                )));
+            }
+            return Ok((scid, ident));
         }
         Err(SerialDriverError::Malformed(
             "too many unrelated L2CAP signaling commands waiting for Connection Request".into(),
@@ -767,7 +844,7 @@ const MAX_ERTM_ROUNDS: u32 = 256;
 /// completes, so this is only a defense-in-depth bound (mirrors
 /// `sixlowpan::Reassembler`'s `MAX_PENDING_REASSEMBLIES` reasoning), not
 /// something normal operation is expected to approach.
-const MAX_PENDING_SDUS: usize = 4;
+const MAX_PENDING_SDUS: usize = SEQ_SPACE;
 
 /// CRC-16/ARC (`crc16` in `lib/crc/crc16.c`): poly `0x8005` reflected,
 /// init `0`. Transcribed verbatim from the kernel's own table, the same
@@ -839,6 +916,7 @@ enum ErtmFrame {
         req_seq: u8,
         super_type: u8,
         poll: bool,
+        final_bit: bool,
     },
 }
 
@@ -848,7 +926,7 @@ fn encode_i_frame(
     sar: u8,
     sdu_len: Option<u16>,
     payload: &[u8],
-    fcs_enabled: bool,
+    fcs_cid: Option<u16>,
 ) -> Vec<u8> {
     let control = (u16::from(tx_seq) << CTRL_TXSEQ_SHIFT)
         | (u16::from(req_seq) << CTRL_REQSEQ_SHIFT)
@@ -859,7 +937,7 @@ fn encode_i_frame(
         frame.extend_from_slice(&len.to_le_bytes());
     }
     frame.extend_from_slice(payload);
-    append_fcs(&mut frame, fcs_enabled);
+    append_fcs(&mut frame, fcs_cid);
     frame
 }
 
@@ -868,7 +946,7 @@ fn encode_s_frame(
     super_type: u8,
     poll: bool,
     final_bit: bool,
-    fcs_enabled: bool,
+    fcs_cid: Option<u16>,
 ) -> Vec<u8> {
     let control = CTRL_FRAME_TYPE_S
         | (u16::from(req_seq) << CTRL_REQSEQ_SHIFT)
@@ -876,13 +954,17 @@ fn encode_s_frame(
         | if poll { CTRL_POLL } else { 0 }
         | if final_bit { CTRL_FINAL } else { 0 };
     let mut frame = control.to_le_bytes().to_vec();
-    append_fcs(&mut frame, fcs_enabled);
+    append_fcs(&mut frame, fcs_cid);
     frame
 }
 
-fn append_fcs(frame: &mut Vec<u8>, fcs_enabled: bool) {
-    if fcs_enabled {
-        let fcs = crc16(0, frame);
+fn append_fcs(frame: &mut Vec<u8>, fcs_cid: Option<u16>) {
+    if let Some(cid) = fcs_cid {
+        let pdu_len = u16::try_from(frame.len() + FCS_SIZE).unwrap_or(u16::MAX);
+        let [l0, l1] = pdu_len.to_le_bytes();
+        let [c0, c1] = cid.to_le_bytes();
+        let hdr = [l0, l1, c0, c1];
+        let fcs = crc16(crc16(0, &hdr), frame);
         frame.extend_from_slice(&fcs.to_le_bytes());
     }
 }
@@ -890,12 +972,14 @@ fn append_fcs(frame: &mut Vec<u8>, fcs_enabled: bool) {
 /// Decodes one ERTM PDU (the L2CAP basic header — Length/CID — already
 /// stripped by [`L2capMux::read_pdu`]): control field, then either an
 /// I-frame's optional SDU length + payload or an S-frame's fixed shape,
-/// then (if `fcs_enabled`) the trailing FCS-16, verified over everything
-/// before it — `crc16(0, skb->data - hdr_size, skb->len + hdr_size)` in
-/// `l2cap_core.c` covers the whole PDU, header through payload, and
-/// since `read_pdu` already removed the 4-byte basic header, "the whole
-/// PDU" here means this control-field-onward slice.
-fn decode_ertm_frame(data: &[u8], fcs_enabled: bool) -> Result<ErtmFrame, SerialDriverError> {
+/// then (if `fcs_enabled`) the trailing FCS-16, verified over the
+/// 4-byte L2CAP basic header `[len_le, cid_le]` plus everything before
+/// the FCS (Bluetooth Core Spec Vol 3, Part A, §3.3.5).
+fn decode_ertm_frame(
+    data: &[u8],
+    cid: u16,
+    fcs_enabled: bool,
+) -> Result<ErtmFrame, SerialDriverError> {
     let (body, received_fcs) = if fcs_enabled {
         let split = data
             .len()
@@ -913,7 +997,11 @@ fn decode_ertm_frame(data: &[u8], fcs_enabled: bool) -> Result<ErtmFrame, Serial
         (data, None)
     };
     if let Some(received) = received_fcs {
-        let computed = crc16(0, body);
+        let pdu_len = u16::try_from(data.len()).map_err(|_| too_short_ertm())?;
+        let [l0, l1] = pdu_len.to_le_bytes();
+        let [c0, c1] = cid.to_le_bytes();
+        let hdr = [l0, l1, c0, c1];
+        let computed = crc16(crc16(0, &hdr), body);
         if computed != received {
             return Err(SerialDriverError::Malformed(
                 "ERTM frame check sequence (FCS) mismatch".into(),
@@ -932,10 +1020,12 @@ fn decode_ertm_frame(data: &[u8], fcs_enabled: bool) -> Result<ErtmFrame, Serial
     if control & CTRL_FRAME_TYPE_S != 0 {
         let super_type = ((control & CTRL_SUPER_MASK) >> CTRL_SUPER_SHIFT) as u8;
         let poll = control & CTRL_POLL != 0;
+        let final_bit = control & CTRL_FINAL != 0;
         return Ok(ErtmFrame::SFrame {
             req_seq,
             super_type,
             poll,
+            final_bit,
         });
     }
 
@@ -989,6 +1079,10 @@ fn encode_fcs_option(fcs: u8) -> [u8; 3] {
     [CONF_OPT_FCS, 1, fcs]
 }
 
+fn parse_fcs_option(options: &[u8]) -> Option<u8> {
+    find_config_option(options, CONF_OPT_FCS).and_then(|v| v.first().copied())
+}
+
 /// `struct l2cap_conf_rfc` (l2cap.h): `mode, txwin_size, max_transmit,
 /// retrans_timeout: le16, monitor_timeout: le16, max_pdu_size: le16`.
 fn parse_rfc_option(options: &[u8]) -> Option<(u8, u8, u8, u16, u16, u16)> {
@@ -1021,6 +1115,8 @@ fn ertm_state_missing() -> SerialDriverError {
             .into(),
     )
 }
+
+type PeerErtmParams = (u8, u16, bool);
 
 /// Negotiated ERTM parameters actually in effect for one channel — not
 /// necessarily identical to what either side originally proposed (see
@@ -1055,6 +1151,7 @@ struct BufferedFrame {
 /// the full Core Spec state machine.
 struct ErtmState {
     params: ErtmParams,
+    remote_cid: u16,
     retrans_timeout: Duration,
 
     /// TxSeq to use for the next new outbound I-frame.
@@ -1089,6 +1186,7 @@ impl ErtmState {
     fn new(params: ErtmParams) -> Self {
         Self {
             params,
+            remote_cid: 0,
             retrans_timeout: Duration::from_millis(u64::from(DEFAULT_RETRANS_TIMEOUT_MS)),
             next_tx_seq: 0,
             ack_seq: 0,
@@ -1116,8 +1214,20 @@ fn deliver_segment(
     payload: Vec<u8>,
 ) -> Result<(), SerialDriverError> {
     match sar {
-        SAR_UNSEGMENTED => push_completed(state, payload)?,
+        SAR_UNSEGMENTED => {
+            if state.rx_sdu.is_some() {
+                return Err(SerialDriverError::Malformed(
+                    "ERTM unsegmented frame received while segmented SDU is in progress".into(),
+                ));
+            }
+            push_completed(state, payload)?;
+        }
         SAR_START => {
+            if state.rx_sdu.is_some() {
+                return Err(SerialDriverError::Malformed(
+                    "ERTM Start segment received while another SDU is in progress".into(),
+                ));
+            }
             let len = sdu_len.ok_or_else(|| {
                 SerialDriverError::Malformed("ERTM Start segment missing its SDU length".into())
             })?;
@@ -1141,7 +1251,13 @@ fn deliver_segment(
             }
             buf.extend_from_slice(&payload);
             if sar == SAR_END {
-                let (_, completed) = state.rx_sdu.take().expect("checked Some above");
+                let (expected_len, completed) = state.rx_sdu.take().expect("checked Some above");
+                if completed.len() != usize::from(expected_len) {
+                    return Err(SerialDriverError::Malformed(format!(
+                        "ERTM SDU length mismatch: expected {expected_len} bytes, got {}",
+                        completed.len()
+                    )));
+                }
                 push_completed(state, completed)?;
             }
         }
@@ -1180,7 +1296,7 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
         req.extend_from_slice(&local_cid.to_le_bytes());
         self.send_command(CODE_CONNECTION_REQUEST, conn_ident, &req)?;
 
-        let remote_cid = self.await_connection_response(conn_ident)?;
+        let remote_cid = self.await_connection_response(conn_ident, local_cid)?;
 
         let mut channel = L2capChannel {
             local_cid,
@@ -1258,7 +1374,7 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
         channel: &mut L2capChannel,
         cmd_ident: u8,
         data: &[u8],
-    ) -> Result<(bool, Option<(u8, u16)>), SerialDriverError> {
+    ) -> Result<(bool, Option<PeerErtmParams>), SerialDriverError> {
         let Some(dcid_bytes) = data.get(0..2) else {
             return Ok((false, None));
         };
@@ -1271,17 +1387,37 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
             return Ok((false, None));
         }
         let options = data.get(4..).unwrap_or(&[]);
-        let ertm_request = parse_rfc_option(options).and_then(
-            |(mode, tx_window, _max_transmit, _retrans_to, _monitor_to, max_pdu)| {
-                (mode == MODE_ERTM).then_some((tx_window, max_pdu))
-            },
-        );
+        if let Some(mtu) = parse_mtu_option(options) {
+            if mtu < MIN_MTU {
+                return Err(SerialDriverError::Malformed(format!(
+                    "peer's L2CAP MTU {mtu} is below the spec minimum of {MIN_MTU}"
+                )));
+            }
+            channel.peer_mtu = mtu;
+        }
+        let ertm_request =
+            if let Some((mode, tx_window, _max_transmit, _retrans_to, _monitor_to, max_pdu)) =
+                parse_rfc_option(options)
+                && mode == MODE_ERTM
+            {
+                if max_pdu < MIN_MTU {
+                    return Err(SerialDriverError::Malformed(format!(
+                        "peer's ERTM max_pdu_size {max_pdu} is below the spec minimum of {MIN_MTU}"
+                    )));
+                }
+                // Core Spec Vol 3 Part A §5.5: FCS is disabled only if both sides
+                // agree on FCS=0; otherwise CRC-16 FCS stays enabled.
+                let fcs_enabled = parse_fcs_option(options) != Some(0);
+                Some((tx_window, max_pdu, fcs_enabled))
+            } else {
+                None
+            };
 
         let mut resp = Vec::with_capacity(20);
-        resp.extend_from_slice(&channel.local_cid.to_le_bytes());
+        resp.extend_from_slice(&channel.remote_cid.to_le_bytes());
         resp.extend_from_slice(&0u16.to_le_bytes());
         resp.extend_from_slice(&CONF_RESULT_SUCCESS.to_le_bytes());
-        if ertm_request.is_some() {
+        if let Some((_, _, fcs_enabled)) = ertm_request {
             resp.extend_from_slice(&encode_rfc_option(
                 MODE_ERTM,
                 DEFAULT_TX_WINDOW,
@@ -1290,15 +1426,7 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
                 DEFAULT_MONITOR_TIMEOUT_MS,
                 DEFAULT_MTU,
             ));
-            resp.extend_from_slice(&encode_fcs_option(FCS_CRC16));
-        } else {
-            let mtu = parse_mtu_option(options).unwrap_or(DEFAULT_MTU);
-            if mtu < MIN_MTU {
-                return Err(SerialDriverError::Malformed(format!(
-                    "peer's L2CAP MTU {mtu} is below the spec minimum of {MIN_MTU}"
-                )));
-            }
-            channel.peer_mtu = mtu;
+            resp.extend_from_slice(&encode_fcs_option(if fcs_enabled { FCS_CRC16 } else { 0 }));
         }
         self.send_command(CODE_CONFIGURATION_RESPONSE, cmd_ident, &resp)?;
         Ok((true, ertm_request))
@@ -1320,7 +1448,7 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
 
         let mut our_outcome: Option<bool> = None;
         let mut sent_response = false;
-        let mut peer_ertm_params: Option<(u8, u16)> = None;
+        let mut peer_ertm_params: Option<PeerErtmParams> = None;
 
         for _ in 0..MAX_SIGNALING_ROUNDS {
             if our_outcome.is_some() && sent_response {
@@ -1353,26 +1481,25 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
         if !sent_response {
             return Err(too_many_config_rounds());
         }
-        if !our_ertm_ok {
-            // The peer's own request (answered above, whatever mode it
-            // proposed) already satisfied that half of a normal
-            // negotiation — calling `negotiate_configuration` wholesale
-            // here would wait on a *second* peer request that's never
-            // coming. Only our own half needs redoing, in Basic mode.
-            return self.fallback_to_basic_configuration(channel, ident);
+        if !our_ertm_ok || peer_ertm_params.is_none() {
+            self.fallback_to_basic_configuration(channel, ident)?;
+            self.active_cids.insert(channel.local_cid);
+            return Ok(());
         }
 
-        let (peer_tx_window, peer_max_pdu) =
-            peer_ertm_params.unwrap_or((DEFAULT_TX_WINDOW, DEFAULT_MTU));
+        let (peer_tx_window, peer_max_pdu, peer_fcs_enabled) =
+            peer_ertm_params.unwrap_or((DEFAULT_TX_WINDOW, DEFAULT_MTU, true));
         let params = ErtmParams {
             tx_window: peer_tx_window.clamp(1, DEFAULT_TX_WINDOW),
             max_transmit: DEFAULT_MAX_TRANSMIT,
             max_pdu_size: peer_max_pdu.min(DEFAULT_MTU),
-            fcs_enabled: true,
+            fcs_enabled: peer_fcs_enabled,
         };
+        let mut ertm_state = ErtmState::new(params);
+        ertm_state.remote_cid = channel.remote_cid;
         channel.ertm = true;
-        self.ertm_states
-            .insert(channel.local_cid, ErtmState::new(params));
+        self.active_cids.insert(channel.local_cid);
+        self.ertm_states.insert(channel.local_cid, ertm_state);
         Ok(())
     }
 
@@ -1432,7 +1559,13 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
             .ok_or_else(ertm_state_missing)?
             .params
             .fcs_enabled;
-        let frame = encode_s_frame(req_seq, super_type, poll, final_bit, fcs_enabled);
+        let frame = encode_s_frame(
+            req_seq,
+            super_type,
+            poll,
+            final_bit,
+            fcs_enabled.then_some(channel.remote_cid),
+        );
         self.send_pdu(channel.remote_cid, &frame)
     }
 
@@ -1454,7 +1587,7 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
             .ok_or_else(ertm_state_missing)?;
         let advance = req_seq.wrapping_sub(state.ack_seq) & SEQ_MASK;
         let outstanding = state.next_tx_seq.wrapping_sub(state.ack_seq) & SEQ_MASK;
-        if advance > outstanding {
+        if advance == 0 || advance > outstanding {
             return Ok(());
         }
         let mut seq = state.ack_seq;
@@ -1514,7 +1647,14 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
             (frames, state.params.fcs_enabled, state.expected_rx_seq)
         };
         for (tx_seq, sar, sdu_len, payload) in frames {
-            let frame = encode_i_frame(tx_seq, req_seq, sar, sdu_len, &payload, fcs_enabled);
+            let frame = encode_i_frame(
+                tx_seq,
+                req_seq,
+                sar,
+                sdu_len,
+                &payload,
+                fcs_enabled.then_some(channel.remote_cid),
+            );
             self.send_pdu(channel.remote_cid, &frame)?;
         }
         Ok(())
@@ -1552,7 +1692,7 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
                 unacked.sar,
                 unacked.sdu_len,
                 &unacked.payload,
-                fcs_enabled,
+                fcs_enabled.then_some(channel.remote_cid),
             );
             state.retransmit_deadline = Some((state.clock)() + state.retrans_timeout);
             frame
@@ -1580,6 +1720,7 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
         enum Outcome {
             Delivered { ack_seq: u8 },
             Buffered { srej_seq: u8 },
+            Duplicate { ack_seq: u8 },
             Ignored,
         }
 
@@ -1591,12 +1732,18 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
 
             let gap = tx_seq.wrapping_sub(state.expected_rx_seq) & SEQ_MASK;
             if gap != 0 && gap >= state.params.tx_window {
-                Outcome::Ignored
+                // Core Spec Vol 3 Part A §8.6.5.9: acknowledge duplicates with RR.
+                Outcome::Duplicate {
+                    ack_seq: state.expected_rx_seq,
+                }
             } else if gap == 0 {
                 deliver_segment(state, sar, sdu_len, payload)?;
                 state.srej_sent &= !(1u64 << state.expected_rx_seq);
                 state.expected_rx_seq = state.expected_rx_seq.wrapping_add(1) & SEQ_MASK;
                 for _ in 0..SEQ_SPACE {
+                    if state.completed_sdus.len() >= MAX_PENDING_SDUS {
+                        break;
+                    }
                     let idx = usize::from(state.expected_rx_seq);
                     let Some(buffered) = state.out_of_order.get_mut(idx).and_then(Option::take)
                     else {
@@ -1606,16 +1753,6 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
                     state.srej_sent &= !(1u64 << state.expected_rx_seq);
                     state.expected_rx_seq = state.expected_rx_seq.wrapping_add(1) & SEQ_MASK;
                 }
-                // The cascade above can expose a *new* gap distinct from
-                // the one (if any) that originally caused a frame to be
-                // buffered out of order: it stops as soon as
-                // `expected_rx_seq` itself isn't buffered, but a *later*
-                // sequence still might be — concrete evidence that this
-                // new gap is a real loss, not simply a frame not yet
-                // sent. Left unrequested, that gap would never resolve
-                // once the peer has no further reason to send anything
-                // (no new out-of-order arrival ever revisits it, since
-                // this is the only place that checks).
                 let missing = state.expected_rx_seq;
                 let bit = 1u64 << missing;
                 let gap_confirmed = state.out_of_order.iter().any(Option::is_some);
@@ -1648,7 +1785,7 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
         };
 
         match outcome {
-            Outcome::Delivered { ack_seq } => {
+            Outcome::Delivered { ack_seq } | Outcome::Duplicate { ack_seq } => {
                 self.send_s_frame(channel, SUPER_RR, false, false, ack_seq)
             }
             Outcome::Buffered { srej_seq } => {
@@ -1656,6 +1793,16 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
             }
             Outcome::Ignored => Ok(()),
         }
+    }
+
+    fn is_valid_req_seq(&self, local_cid: u16, req_seq: u8) -> Result<bool, SerialDriverError> {
+        let state = self
+            .ertm_states
+            .get(&local_cid)
+            .ok_or_else(ertm_state_missing)?;
+        let offset = req_seq.wrapping_sub(state.ack_seq) & SEQ_MASK;
+        let outstanding = state.next_tx_seq.wrapping_sub(state.ack_seq) & SEQ_MASK;
+        Ok(offset < outstanding)
     }
 
     fn handle_ertm_pdu(
@@ -1669,7 +1816,7 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
             .ok_or_else(ertm_state_missing)?
             .params
             .fcs_enabled;
-        let frame = decode_ertm_frame(raw, fcs_enabled)?;
+        let frame = decode_ertm_frame(raw, channel.local_cid, fcs_enabled)?;
         match frame {
             ErtmFrame::IFrame {
                 tx_seq,
@@ -1685,11 +1832,18 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
                 req_seq,
                 super_type,
                 poll,
+                final_bit,
             } => {
-                self.process_ack(channel, req_seq)?;
+                if super_type != SUPER_SREJ || final_bit {
+                    self.process_ack(channel, req_seq)?;
+                }
                 match super_type {
-                    SUPER_REJ => self.retransmit_from(channel, req_seq)?,
-                    SUPER_SREJ => self.retransmit_one(channel, req_seq)?,
+                    SUPER_REJ if self.is_valid_req_seq(channel.local_cid, req_seq)? => {
+                        self.retransmit_from(channel, req_seq)?;
+                    }
+                    SUPER_SREJ if self.is_valid_req_seq(channel.local_cid, req_seq)? => {
+                        self.retransmit_one(channel, req_seq)?;
+                    }
                     _ => {}
                 }
                 if poll {
@@ -1824,7 +1978,7 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
                 sar,
                 sdu_len,
                 payload,
-                state.params.fcs_enabled,
+                state.params.fcs_enabled.then_some(channel.remote_cid),
             );
 
             let slot = state
@@ -1857,6 +2011,14 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
             && let Some(sdu) = state.completed_sdus.pop_front()
         {
             return Ok(sdu);
+        }
+        while let Some(payload) = self.pop_inbox(channel.local_cid) {
+            self.handle_ertm_pdu(channel, &payload)?;
+            if let Some(state) = self.ertm_states.get_mut(&channel.local_cid)
+                && let Some(sdu) = state.completed_sdus.pop_front()
+            {
+                return Ok(sdu);
+            }
         }
 
         for _ in 0..MAX_ERTM_ROUNDS {
@@ -2664,15 +2826,15 @@ mod tests {
     fn ertm_i_frame_control_field_matches_hand_computed_bits() {
         // TxSeq=5 (bits1-6), ReqSeq=3 (bits8-13), SAR=Start=0b01(bits14-15):
         // control = (5<<1) | (3<<8) | (1<<14) = 0x000A | 0x0300 | 0x4000.
-        let frame = encode_i_frame(5, 3, SAR_START, Some(10), b"hi", false);
+        let frame = encode_i_frame(5, 3, SAR_START, Some(10), b"hi", None);
         let control = u16::from_le_bytes(frame.get(0..2).unwrap().try_into().unwrap());
         assert_eq!(control, 0x430A);
     }
 
     #[test]
     fn ertm_i_frame_round_trips_through_decode() {
-        let frame = encode_i_frame(5, 3, SAR_START, Some(10), b"hello", true);
-        match decode_ertm_frame(&frame, true).unwrap() {
+        let frame = encode_i_frame(5, 3, SAR_START, Some(10), b"hello", Some(LOCAL_CID));
+        match decode_ertm_frame(&frame, LOCAL_CID, true).unwrap() {
             ErtmFrame::IFrame {
                 tx_seq,
                 req_seq,
@@ -2692,8 +2854,8 @@ mod tests {
 
     #[test]
     fn ertm_unsegmented_i_frame_round_trips_without_an_sdu_length() {
-        let frame = encode_i_frame(0, 0, SAR_UNSEGMENTED, None, b"x", true);
-        match decode_ertm_frame(&frame, true).unwrap() {
+        let frame = encode_i_frame(0, 0, SAR_UNSEGMENTED, None, b"x", Some(LOCAL_CID));
+        match decode_ertm_frame(&frame, LOCAL_CID, true).unwrap() {
             ErtmFrame::IFrame {
                 sar,
                 sdu_len,
@@ -2710,16 +2872,18 @@ mod tests {
 
     #[test]
     fn ertm_s_frame_round_trips_through_decode() {
-        let frame = encode_s_frame(7, SUPER_SREJ, true, false, true);
-        match decode_ertm_frame(&frame, true).unwrap() {
+        let frame = encode_s_frame(7, SUPER_SREJ, true, false, Some(LOCAL_CID));
+        match decode_ertm_frame(&frame, LOCAL_CID, true).unwrap() {
             ErtmFrame::SFrame {
                 req_seq,
                 super_type,
                 poll,
+                final_bit,
             } => {
                 assert_eq!(req_seq, 7);
                 assert_eq!(super_type, SUPER_SREJ);
                 assert!(poll);
+                assert!(!final_bit);
             }
             ErtmFrame::IFrame { .. } => unreachable!("expected an S-frame"),
         }
@@ -2727,13 +2891,13 @@ mod tests {
 
     #[test]
     fn ertm_decode_rejects_a_bad_fcs() {
-        let mut frame = encode_i_frame(0, 0, SAR_UNSEGMENTED, None, b"x", true);
+        let mut frame = encode_i_frame(0, 0, SAR_UNSEGMENTED, None, b"x", Some(LOCAL_CID));
         let last = frame.len() - 1;
         if let Some(b) = frame.get_mut(last) {
             *b ^= 0xFF;
         }
         assert!(matches!(
-            decode_ertm_frame(&frame, true),
+            decode_ertm_frame(&frame, LOCAL_CID, true),
             Err(SerialDriverError::Malformed(_))
         ));
     }
@@ -2946,14 +3110,27 @@ mod tests {
 
         mux.send(&channel, b"hello").unwrap();
 
-        let expected =
-            ertm_outbound_frame(&encode_i_frame(0, 0, SAR_UNSEGMENTED, None, b"hello", true));
+        let expected = ertm_outbound_frame(&encode_i_frame(
+            0,
+            0,
+            SAR_UNSEGMENTED,
+            None,
+            b"hello",
+            Some(REMOTE_CID),
+        ));
         assert_eq!(transport.outbound, expected);
     }
 
     #[test]
     fn ertm_recv_delivers_an_unsegmented_i_frame_and_acks_it() {
-        let inbound = ertm_data_frame(&encode_i_frame(0, 0, SAR_UNSEGMENTED, None, b"pong", true));
+        let inbound = ertm_data_frame(&encode_i_frame(
+            0,
+            0,
+            SAR_UNSEGMENTED,
+            None,
+            b"pong",
+            Some(LOCAL_CID),
+        ));
         let mut transport = MockTransport::new(&inbound);
         let mut hci = HciController::new(&mut transport);
         let mut mux = L2capMux::new(&mut hci, ACL_HANDLE);
@@ -2962,7 +3139,8 @@ mod tests {
 
         assert_eq!(mux.recv(&channel).unwrap(), b"pong");
 
-        let expected_ack = ertm_outbound_frame(&encode_s_frame(1, SUPER_RR, false, false, true));
+        let expected_ack =
+            ertm_outbound_frame(&encode_s_frame(1, SUPER_RR, false, false, Some(REMOTE_CID)));
         assert_eq!(transport.outbound, expected_ack);
     }
 
@@ -3000,10 +3178,21 @@ mod tests {
 
     #[test]
     fn ertm_recv_reassembles_a_segmented_sdu() {
-        let mut inbound =
-            ertm_data_frame(&encode_i_frame(0, 0, SAR_START, Some(11), b"hello ", true));
+        let mut inbound = ertm_data_frame(&encode_i_frame(
+            0,
+            0,
+            SAR_START,
+            Some(11),
+            b"hello ",
+            Some(LOCAL_CID),
+        ));
         inbound.extend_from_slice(&ertm_data_frame(&encode_i_frame(
-            1, 0, SAR_END, None, b"world", true,
+            1,
+            0,
+            SAR_END,
+            None,
+            b"world",
+            Some(LOCAL_CID),
         )));
         let mut transport = MockTransport::new(&inbound);
         let mut hci = HciController::new(&mut transport);
@@ -3022,7 +3211,7 @@ mod tests {
             SAR_UNSEGMENTED,
             None,
             b"second",
-            true,
+            Some(LOCAL_CID),
         ));
         let mut transport = MockTransport::new(&inbound);
         let mut hci = HciController::new(&mut transport);
@@ -3040,7 +3229,13 @@ mod tests {
         let state = mux.ertm_states.get(&channel.local_cid).unwrap();
         assert!(state.out_of_order[1].is_some());
         assert_eq!(state.expected_rx_seq, 0);
-        let expected_srej = ertm_outbound_frame(&encode_s_frame(0, SUPER_SREJ, false, false, true));
+        let expected_srej = ertm_outbound_frame(&encode_s_frame(
+            0,
+            SUPER_SREJ,
+            false,
+            false,
+            Some(REMOTE_CID),
+        ));
         assert_eq!(transport.outbound, expected_srej);
     }
 
@@ -3055,14 +3250,21 @@ mod tests {
     /// concrete evidence 2 was really lost, not merely late.
     #[test]
     fn ertm_new_gap_exposed_by_cascade_gets_its_own_srej() {
-        let mut inbound = ertm_data_frame(&encode_i_frame(1, 0, SAR_UNSEGMENTED, None, b"b", true));
+        let mut inbound = ertm_data_frame(&encode_i_frame(
+            1,
+            0,
+            SAR_UNSEGMENTED,
+            None,
+            b"b",
+            Some(LOCAL_CID),
+        ));
         inbound.extend_from_slice(&ertm_data_frame(&encode_i_frame(
             3,
             0,
             SAR_UNSEGMENTED,
             None,
             b"d",
-            true,
+            Some(LOCAL_CID),
         )));
         inbound.extend_from_slice(&ertm_data_frame(&encode_i_frame(
             4,
@@ -3070,7 +3272,7 @@ mod tests {
             SAR_UNSEGMENTED,
             None,
             b"e",
-            true,
+            Some(LOCAL_CID),
         )));
         inbound.extend_from_slice(&ertm_data_frame(&encode_i_frame(
             0,
@@ -3078,7 +3280,7 @@ mod tests {
             SAR_UNSEGMENTED,
             None,
             b"a",
-            true,
+            Some(LOCAL_CID),
         )));
         let mut transport = MockTransport::new(&inbound);
         let mut hci = HciController::new(&mut transport);
@@ -3093,9 +3295,19 @@ mod tests {
         assert!(state.out_of_order[3].is_some());
         assert!(state.out_of_order[4].is_some());
 
-        let mut expected = ertm_outbound_frame(&encode_s_frame(0, SUPER_SREJ, false, false, true));
+        let mut expected = ertm_outbound_frame(&encode_s_frame(
+            0,
+            SUPER_SREJ,
+            false,
+            false,
+            Some(REMOTE_CID),
+        ));
         expected.extend_from_slice(&ertm_outbound_frame(&encode_s_frame(
-            2, SUPER_SREJ, false, false, true,
+            2,
+            SUPER_SREJ,
+            false,
+            false,
+            Some(REMOTE_CID),
         )));
         assert_eq!(transport.outbound, expected);
     }
@@ -3108,7 +3320,7 @@ mod tests {
             SAR_UNSEGMENTED,
             None,
             b"second",
-            true,
+            Some(LOCAL_CID),
         ));
         inbound.extend_from_slice(&ertm_data_frame(&encode_i_frame(
             0,
@@ -3116,7 +3328,7 @@ mod tests {
             SAR_UNSEGMENTED,
             None,
             b"first",
-            true,
+            Some(LOCAL_CID),
         )));
         let mut transport = MockTransport::new(&inbound);
         let mut hci = HciController::new(&mut transport);
@@ -3133,7 +3345,7 @@ mod tests {
 
     #[test]
     fn ertm_rej_retransmits_every_outstanding_frame() {
-        let inbound = ertm_data_frame(&encode_s_frame(0, SUPER_REJ, false, false, true));
+        let inbound = ertm_data_frame(&encode_s_frame(0, SUPER_REJ, false, false, Some(LOCAL_CID)));
         let mut transport = MockTransport::new(&inbound);
         let mut hci = HciController::new(&mut transport);
         let mut mux = L2capMux::new(&mut hci, ACL_HANDLE);
@@ -3149,10 +3361,22 @@ mod tests {
             Err(SerialDriverError::Malformed(_))
         ));
 
-        let frame_one =
-            ertm_outbound_frame(&encode_i_frame(0, 0, SAR_UNSEGMENTED, None, b"one", true));
-        let frame_two =
-            ertm_outbound_frame(&encode_i_frame(1, 0, SAR_UNSEGMENTED, None, b"two", true));
+        let frame_one = ertm_outbound_frame(&encode_i_frame(
+            0,
+            0,
+            SAR_UNSEGMENTED,
+            None,
+            b"one",
+            Some(REMOTE_CID),
+        ));
+        let frame_two = ertm_outbound_frame(&encode_i_frame(
+            1,
+            0,
+            SAR_UNSEGMENTED,
+            None,
+            b"two",
+            Some(REMOTE_CID),
+        ));
         // Sent once each, then the REJ retransmits both again.
         let mut expected = frame_one.clone();
         expected.extend_from_slice(&frame_two);
@@ -3163,7 +3387,13 @@ mod tests {
 
     #[test]
     fn ertm_srej_retransmits_only_the_named_frame() {
-        let inbound = ertm_data_frame(&encode_s_frame(0, SUPER_SREJ, false, false, true));
+        let inbound = ertm_data_frame(&encode_s_frame(
+            0,
+            SUPER_SREJ,
+            false,
+            false,
+            Some(LOCAL_CID),
+        ));
         let mut transport = MockTransport::new(&inbound);
         let mut hci = HciController::new(&mut transport);
         let mut mux = L2capMux::new(&mut hci, ACL_HANDLE);
@@ -3177,10 +3407,22 @@ mod tests {
             Err(SerialDriverError::Malformed(_))
         ));
 
-        let frame_one =
-            ertm_outbound_frame(&encode_i_frame(0, 0, SAR_UNSEGMENTED, None, b"one", true));
-        let frame_two =
-            ertm_outbound_frame(&encode_i_frame(1, 0, SAR_UNSEGMENTED, None, b"two", true));
+        let frame_one = ertm_outbound_frame(&encode_i_frame(
+            0,
+            0,
+            SAR_UNSEGMENTED,
+            None,
+            b"one",
+            Some(REMOTE_CID),
+        ));
+        let frame_two = ertm_outbound_frame(&encode_i_frame(
+            1,
+            0,
+            SAR_UNSEGMENTED,
+            None,
+            b"two",
+            Some(REMOTE_CID),
+        ));
         // Sent once each, then the SREJ retransmits only tx_seq=0.
         let mut expected = frame_one.clone();
         expected.extend_from_slice(&frame_two);
@@ -3190,7 +3432,7 @@ mod tests {
 
     #[test]
     fn ertm_rr_ack_frees_the_transmit_window() {
-        let inbound = ertm_data_frame(&encode_s_frame(2, SUPER_RR, false, false, true));
+        let inbound = ertm_data_frame(&encode_s_frame(2, SUPER_RR, false, false, Some(LOCAL_CID)));
         let mut transport = MockTransport::new(&inbound);
         let mut hci = HciController::new(&mut transport);
         let mut mux = L2capMux::new(&mut hci, ACL_HANDLE);
@@ -3278,7 +3520,14 @@ mod tests {
         // Sent once initially, then retransmitted exactly once (the
         // single retry `max_transmit=1` allowed) — nothing more, since
         // the second deadline hit failed hard instead of retrying again.
-        let frame = ertm_outbound_frame(&encode_i_frame(0, 0, SAR_UNSEGMENTED, None, b"one", true));
+        let frame = ertm_outbound_frame(&encode_i_frame(
+            0,
+            0,
+            SAR_UNSEGMENTED,
+            None,
+            b"one",
+            Some(REMOTE_CID),
+        ));
         let mut expected = frame.clone();
         expected.extend_from_slice(&frame);
         assert_eq!(transport.outbound, expected);
@@ -3326,5 +3575,124 @@ mod tests {
 
         assert!(!mux.ertm_states.contains_key(&channel.local_cid));
         assert!(!mux.inboxes.contains_key(&channel.local_cid));
+    }
+
+    #[test]
+    fn ertm_srej_without_final_bit_does_not_advance_ack_seq() {
+        let inbound = ertm_data_frame(&encode_s_frame(
+            1,
+            SUPER_SREJ,
+            false,
+            false,
+            Some(LOCAL_CID),
+        ));
+        let mut transport = MockTransport::new(&inbound);
+        let mut hci = HciController::new(&mut transport);
+        let mut mux = L2capMux::new(&mut hci, ACL_HANDLE);
+        let channel = ertm_channel(LOCAL_CID, REMOTE_CID);
+        install_ertm_state(&mut mux, &channel, default_ertm_params());
+        mux.send(&channel, b"one").unwrap();
+        mux.send(&channel, b"two").unwrap();
+
+        assert!(matches!(
+            mux.recv(&channel),
+            Err(SerialDriverError::Malformed(_))
+        ));
+
+        let state = mux.ertm_states.get(&channel.local_cid).unwrap();
+        // SREJ(F=0) must NOT acknowledge tx_seq=0.
+        assert_eq!(state.ack_seq, 0);
+        assert!(state.unacked[0].is_some());
+    }
+
+    #[test]
+    fn ertm_sar_end_length_mismatch_returns_malformed() {
+        let mut inbound = ertm_data_frame(&encode_i_frame(
+            0,
+            0,
+            SAR_START,
+            Some(10),
+            b"hi",
+            Some(LOCAL_CID),
+        ));
+        inbound.extend_from_slice(&ertm_data_frame(&encode_i_frame(
+            1,
+            0,
+            SAR_END,
+            None,
+            b"!",
+            Some(LOCAL_CID),
+        )));
+        let mut transport = MockTransport::new(&inbound);
+        let mut hci = HciController::new(&mut transport);
+        let mut mux = L2capMux::new(&mut hci, ACL_HANDLE);
+        let channel = ertm_channel(LOCAL_CID, REMOTE_CID);
+        install_ertm_state(&mut mux, &channel, default_ertm_params());
+
+        assert!(matches!(
+            mux.recv(&channel),
+            Err(SerialDriverError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn ertm_recv_drains_stashed_inbox_before_reading_transport() {
+        let mut transport = MockTransport::new(&[]);
+        let mut hci = HciController::new(&mut transport);
+        let mut mux = L2capMux::new(&mut hci, ACL_HANDLE);
+        let channel = ertm_channel(LOCAL_CID, REMOTE_CID);
+        install_ertm_state(&mut mux, &channel, default_ertm_params());
+
+        let frame = encode_i_frame(0, 0, SAR_UNSEGMENTED, None, b"stashed", Some(LOCAL_CID));
+        mux.stash(channel.local_cid, frame).unwrap();
+
+        assert_eq!(mux.recv(&channel).unwrap(), b"stashed");
+    }
+
+    #[test]
+    fn configuration_response_writes_remote_cid_as_scid() {
+        let mut transport = MockTransport::new(&[]);
+        let mut hci = HciController::new(&mut transport);
+        let mut mux = L2capMux::new(&mut hci, ACL_HANDLE);
+        let mut channel = ertm_channel(LOCAL_CID, REMOTE_CID);
+
+        let mut req = Vec::new();
+        req.extend_from_slice(&LOCAL_CID.to_le_bytes());
+        req.extend_from_slice(&0u16.to_le_bytes());
+        assert!(
+            mux.handle_configuration_request(&mut channel, 7, &req)
+                .unwrap()
+        );
+
+        // HCI ACL type (1) + ACL header (4) + L2CAP basic header (4) + signaling header (4) = 13 bytes before SCID.
+        let scid = u16::from_le_bytes(transport.outbound.get(13..15).unwrap().try_into().unwrap());
+        assert_eq!(scid, REMOTE_CID);
+    }
+
+    #[test]
+    fn ertm_honors_fcs_disabled_option() {
+        let mut transport = MockTransport::new(&[]);
+        let mut hci = HciController::new(&mut transport);
+        let mut mux = L2capMux::new(&mut hci, ACL_HANDLE);
+        let mut channel = ertm_channel(LOCAL_CID, REMOTE_CID);
+
+        let mut req = Vec::new();
+        req.extend_from_slice(&LOCAL_CID.to_le_bytes());
+        req.extend_from_slice(&0u16.to_le_bytes());
+        req.extend_from_slice(&encode_rfc_option(
+            MODE_ERTM,
+            DEFAULT_TX_WINDOW,
+            DEFAULT_MAX_TRANSMIT,
+            DEFAULT_RETRANS_TIMEOUT_MS,
+            DEFAULT_MONITOR_TIMEOUT_MS,
+            DEFAULT_MTU,
+        ));
+        req.extend_from_slice(&encode_fcs_option(0));
+
+        let (handled, params) = mux
+            .handle_ertm_configuration_request(&mut channel, 9, &req)
+            .unwrap();
+        assert!(handled);
+        assert_eq!(params, Some((DEFAULT_TX_WINDOW, DEFAULT_MTU, false)));
     }
 }

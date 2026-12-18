@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Usage: ./scripts/clean.sh [--deep]
 
 set -euo pipefail

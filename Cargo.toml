@@ -17,7 +17,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license-file = "LICENSE"
+license = "Apache-2.0"
 repository = "https://github.com/ajkw7/net_toolkit"
 # Floor is the toolchain this workspace is actually built and tested
 # with (`rustc --version`), not a bisected minimum — lower may work.

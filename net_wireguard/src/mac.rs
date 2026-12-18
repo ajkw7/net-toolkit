@@ -114,7 +114,7 @@ fn constant_time_eq(a: &[u8; 16], b: &[u8; 16]) -> bool {
     for (x, y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 #[cfg(test)]

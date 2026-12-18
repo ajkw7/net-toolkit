@@ -27,17 +27,19 @@ pub fn resolve_a(
     server: &str,
     timeout: Duration,
 ) -> Result<Vec<Ipv4Addr>, ResolverError> {
-    let mut stream = tls::connect(server, PORT, &[], timeout)?;
-
     let id = random_id();
     let query = message::build_query(name, id)?;
     let len = u16::try_from(query.len()).map_err(|_| {
         ResolverError::DnsMessage("query too long to frame over TCP/TLS".to_string())
     })?;
-    stream
-        .write_all(&len.to_be_bytes())
-        .map_err(ResolverError::TlsIo)?;
-    stream.write_all(&query).map_err(ResolverError::TlsIo)?;
+
+    let mut stream = tls::connect(server, PORT, &[], timeout)?;
+
+    // RFC 7766 §8: send the two-octet length prefix and DNS message in a single write.
+    let mut framed = Vec::with_capacity(2 + query.len());
+    framed.extend_from_slice(&len.to_be_bytes());
+    framed.extend_from_slice(&query);
+    stream.write_all(&framed).map_err(ResolverError::TlsIo)?;
 
     let mut len_bytes = [0u8; 2];
     stream
@@ -50,7 +52,7 @@ pub fn resolve_a(
         .read_exact(&mut response)
         .map_err(ResolverError::TlsIo)?;
 
-    message::parse_response(&response, id)
+    message::parse_response(&response, id, name)
 }
 
 /// Per-query transaction ID, so a response can be matched to its query

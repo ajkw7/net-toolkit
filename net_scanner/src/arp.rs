@@ -32,6 +32,9 @@ use std::collections::{HashMap, HashSet};
 #[cfg(any(not(target_os = "windows"), feature = "npcap"))]
 use std::time::Instant;
 
+/// Maximum number of targets accepted in a single ARP sweep.
+pub const MAX_TARGETS: usize = 65_536;
+
 /// One host that answered an ARP request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArpResult {
@@ -69,23 +72,23 @@ pub fn scan(
 
     #[cfg(any(not(target_os = "windows"), feature = "npcap"))]
     {
-        let interface = select_interface(interface_name)?;
-        let source_mac = interface.mac.ok_or_else(|| {
-            ScanError::NoInterface(format!("{} has no MAC address", interface.name))
-        })?;
-        let source_ip = interface
-            .ips
-            .iter()
-            .find_map(|net| match net.ip() {
-                std::net::IpAddr::V4(ip) => Some(ip),
-                std::net::IpAddr::V6(_) => None,
-            })
-            .ok_or_else(|| {
-                ScanError::NoInterface(format!("{} has no IPv4 address", interface.name))
-            })?;
+        let targets: Vec<Ipv4Addr> = targets.into_iter().take(MAX_TARGETS + 1).collect();
+        if targets.len() > MAX_TARGETS {
+            return Err(ScanError::TooManyTargets(targets.len()));
+        }
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
 
+        let interface = select_interface(interface_name, &targets)?;
+        let (source_mac, source_ip) = interface_source_addrs(&interface)?;
+
+        let read_timeout = timeout
+            .min(Duration::from_millis(50))
+            .max(Duration::from_millis(1));
         let config = Config {
-            read_timeout: Some(Duration::from_millis(200)),
+            read_timeout: Some(read_timeout),
+            read_buffer_size: 256 * 1024,
             ..Default::default()
         };
         let (mut tx, mut rx) = match datalink::channel(&interface, config)
@@ -100,33 +103,54 @@ pub fn scan(
         };
 
         let mut pending: HashSet<Ipv4Addr> = HashSet::new();
+        let mut found: HashMap<Ipv4Addr, [u8; 6]> = HashMap::new();
         for (sent, target) in targets.into_iter().enumerate() {
             pending.insert(target);
             let frame = build_request(source_mac, source_ip, target);
             tx.send_to(&frame, None)
-                .transpose()
+                .ok_or_else(|| {
+                    ScanError::SocketIo(std::io::Error::other("datalink send returned None"))
+                })?
                 .map_err(ScanError::SocketIo)?;
-            // Pace the burst: an unthrottled /16 floods the NIC/driver queue
-            // (dropped requests look like silent hosts) and the segment.
+            // Pace the burst and drain replies so the capture ring doesn't drop early answers.
             if (sent + 1) % SEND_BATCH == 0 {
+                drain_arp_replies(
+                    &mut *rx,
+                    &pending,
+                    source_ip,
+                    source_mac.octets(),
+                    &mut found,
+                )?;
                 std::thread::sleep(SEND_BATCH_PAUSE);
             }
         }
 
-        let mut found: HashMap<Ipv4Addr, [u8; 6]> = HashMap::new();
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
+        let deadline = Instant::now().checked_add(timeout);
+        loop {
+            if let Some(dl) = deadline
+                && Instant::now() >= dl
+            {
+                break;
+            }
+            if found.len() >= pending.len() {
+                break;
+            }
             match rx.next() {
                 Ok(frame) => {
                     if let Some(reply) = parse_reply(frame)
+                        && reply.target_ipv4_addr() == source_ip
+                        && reply.target_mac == source_mac.octets()
                         && pending.contains(&reply.sender_ipv4_addr())
                     {
-                        found.insert(reply.sender_ipv4_addr(), reply.sender_mac);
+                        found
+                            .entry(reply.sender_ipv4_addr())
+                            .or_insert(reply.sender_mac);
                     }
                 }
                 Err(e)
                     if e.kind() == std::io::ErrorKind::TimedOut
-                        || e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        || e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(ScanError::SocketIo(e)),
             }
         }
@@ -136,6 +160,58 @@ pub fn scan(
             .map(|(ip, mac)| ArpResult { ip, mac })
             .collect())
     }
+}
+
+#[cfg(any(not(target_os = "windows"), feature = "npcap"))]
+fn interface_source_addrs(
+    interface: &pnet::datalink::NetworkInterface,
+) -> Result<(MacAddr, Ipv4Addr), ScanError> {
+    let source_mac = interface
+        .mac
+        .ok_or_else(|| ScanError::NoInterface(format!("{} has no MAC address", interface.name)))?;
+    let source_ip = interface
+        .ips
+        .iter()
+        .find_map(|net| match net.ip() {
+            std::net::IpAddr::V4(ip) => Some(ip),
+            std::net::IpAddr::V6(_) => None,
+        })
+        .ok_or_else(|| ScanError::NoInterface(format!("{} has no IPv4 address", interface.name)))?;
+    Ok((source_mac, source_ip))
+}
+
+#[cfg(any(not(target_os = "windows"), feature = "npcap"))]
+fn drain_arp_replies(
+    rx: &mut dyn pnet::datalink::DataLinkReceiver,
+    pending: &HashSet<Ipv4Addr>,
+    source_ip: Ipv4Addr,
+    source_mac: [u8; 6],
+    found: &mut HashMap<Ipv4Addr, [u8; 6]>,
+) -> Result<(), ScanError> {
+    for _ in 0..64 {
+        match rx.next() {
+            Ok(frame) => {
+                if let Some(reply) = parse_reply(frame)
+                    && reply.target_ipv4_addr() == source_ip
+                    && reply.target_mac == source_mac
+                    && pending.contains(&reply.sender_ipv4_addr())
+                {
+                    found
+                        .entry(reply.sender_ipv4_addr())
+                        .or_insert(reply.sender_mac);
+                }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                break;
+            }
+            Err(e) => return Err(ScanError::SocketIo(e)),
+        }
+    }
+    Ok(())
 }
 
 /// Builds a broadcast Ethernet II frame carrying an ARP (RFC 826)
@@ -157,6 +233,9 @@ fn build_request(source_mac: MacAddr, source_ip: Ipv4Addr, target_ip: Ipv4Addr) 
 
     let mut frame = eth.to_bytes().to_vec();
     frame.extend_from_slice(&arp.to_bytes());
+    if frame.len() < 60 {
+        frame.resize(60, 0);
+    }
     frame
 }
 
@@ -188,19 +267,47 @@ pub fn fuzz_parse_reply(frame: &[u8]) -> bool {
 }
 
 #[cfg(any(not(target_os = "windows"), feature = "npcap"))]
-fn select_interface(requested: Option<&str>) -> Result<CaptureInterface, ScanError> {
+fn select_interface(
+    requested: Option<&str>,
+    targets: &[Ipv4Addr],
+) -> Result<CaptureInterface, ScanError> {
     let interfaces = datalink::interfaces();
 
     if let Some(name) = requested {
-        return interfaces
+        let iface = interfaces
             .into_iter()
             .find(|i| i.name == name)
-            .ok_or_else(|| ScanError::NoInterface(name.to_string()));
+            .ok_or_else(|| ScanError::NoInterface(name.to_string()))?;
+        if !iface.mac.is_some_and(|m| m != MacAddr::zero()) {
+            return Err(ScanError::NoInterface(format!(
+                "{name} has no usable MAC address"
+            )));
+        }
+        return Ok(iface);
     }
 
-    interfaces
+    let eligible: Vec<CaptureInterface> = interfaces
         .into_iter()
-        .find(|iface| !iface.is_loopback() && iface.is_up() && !iface.ips.is_empty())
+        .filter(|iface| {
+            !iface.is_loopback()
+                && iface.is_up()
+                && iface.mac.is_some_and(|m| m != MacAddr::zero())
+                && iface.ips.iter().any(|ip| ip.is_ipv4())
+        })
+        .collect();
+
+    if let Some(matching) = eligible.iter().find(|iface| {
+        iface.ips.iter().any(|net| match net {
+            pnet::ipnetwork::IpNetwork::V4(v4) => targets.iter().any(|t| v4.contains(*t)),
+            pnet::ipnetwork::IpNetwork::V6(_) => false,
+        })
+    }) {
+        return Ok(matching.clone());
+    }
+
+    eligible
+        .into_iter()
+        .next()
         .ok_or_else(|| ScanError::NoInterface("no suitable interface found".to_string()))
 }
 

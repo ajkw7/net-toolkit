@@ -54,9 +54,13 @@ pub struct NftConfig {
     #[serde(default)]
     pub table: String,
 
-    /// nftables set name that banned networks are added to.
+    /// nftables set name that banned IPv4 networks are added to.
     #[serde(default)]
     pub set: String,
+
+    /// Optional nftables set name that banned IPv6 networks are added to.
+    #[serde(default)]
+    pub set_v6: String,
 }
 
 /// Top-level configuration loaded from `config.toml`.
@@ -114,6 +118,10 @@ pub struct Config {
     /// Effective nftables set, merged from `[nft].set`.
     #[serde(default)]
     pub nft_set: String,
+
+    /// Effective IPv6 nftables set, merged from `[nft].set_v6`.
+    #[serde(default)]
+    pub nft_set_v6: String,
 
     /// How long a ban lasts before it's auto-lifted, in seconds; parsed
     /// from `ssh.timeout` via `merge_nested`. `0` means never.
@@ -208,6 +216,7 @@ impl Default for Config {
             nft_family: String::new(),
             nft_table: String::new(),
             nft_set: String::new(),
+            nft_set_v6: String::new(),
             ban_seconds: 0,
             allowlist: Vec::new(),
 
@@ -219,12 +228,24 @@ impl Default for Config {
 }
 
 /// Parses one `allowlist` entry; a bare IP (no `/prefix`) is treated as a
-/// single host (`/32` or `/128`).
+/// single host (`/32` or `/128`). IPv4-mapped IPv6 addresses/prefixes
+/// (`::ffff:a.b.c.d`, prefix >= 96) are canonicalized to IPv4 so they match
+/// `parser::parse`'s canonicalized `FailedLogin::ip`.
 fn parse_allowlist_entry(entry: &str) -> Result<IpNetwork> {
-    entry
+    let net = entry
         .trim()
         .parse::<IpNetwork>()
-        .map_err(|err| anyhow::anyhow!("{err}"))
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    if let IpNetwork::V6(v6) = net
+        && v6.prefix() >= 96
+        && let Some(v4) = v6.ip().to_ipv4_mapped()
+    {
+        return Ok(IpNetwork::V4(
+            ipnetwork::Ipv4Network::new(v4, v6.prefix() - 96)
+                .map_err(|err| anyhow::anyhow!("{err}"))?,
+        ));
+    }
+    Ok(net)
 }
 
 /// Parses a duration string like `"15m"`, `"1h"`, `"2d"`, or a bare
@@ -246,6 +267,19 @@ fn parse_duration_seconds(text: &str) -> Option<u64> {
     };
 
     number.trim().parse::<u64>().ok()?.checked_mul(multiplier)
+}
+
+fn is_valid_nft_family(family: &str) -> bool {
+    matches!(family, "ip" | "ip6" | "inet" | "arp" | "bridge" | "netdev")
+}
+
+fn is_valid_nft_identifier(ident: &str) -> bool {
+    let mut chars = ident.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
 impl Config {
@@ -301,13 +335,38 @@ impl Config {
                 self.subnet_mask_v6
             );
         }
-
-        if self.nft_family.is_empty() || self.nft_table.is_empty() || self.nft_set.is_empty() {
+        if self.subnet_mask > self.ipv4_mask {
             anyhow::bail!(
-                "nft family/table/set must all be set (got family={:?}, table={:?}, set={:?})",
-                self.nft_family,
+                "`subnet_mask` ({}) must be <= `ipv4_mask` ({})",
+                self.subnet_mask,
+                self.ipv4_mask
+            );
+        }
+        if self.subnet_mask_v6 > self.ipv6_mask {
+            anyhow::bail!(
+                "`subnet_mask_v6` ({}) must be <= `ipv6_mask` ({})",
+                self.subnet_mask_v6,
+                self.ipv6_mask
+            );
+        }
+
+        if !is_valid_nft_family(&self.nft_family) {
+            anyhow::bail!(
+                "`nft_family` must be one of ip, ip6, inet, arp, bridge, netdev (got {:?})",
+                self.nft_family
+            );
+        }
+        if !is_valid_nft_identifier(&self.nft_table) || !is_valid_nft_identifier(&self.nft_set) {
+            anyhow::bail!(
+                "`nft_table` and `nft_set` must be valid identifiers (got table={:?}, set={:?})",
                 self.nft_table,
                 self.nft_set
+            );
+        }
+        if !self.nft_set_v6.is_empty() && !is_valid_nft_identifier(&self.nft_set_v6) {
+            anyhow::bail!(
+                "`nft_set_v6` must be a valid identifier (got {:?})",
+                self.nft_set_v6
             );
         }
 
@@ -317,20 +376,26 @@ impl Config {
                 self.xdp.ports.len()
             );
         }
+        if self.xdp.ports.contains(&0) {
+            anyhow::bail!("`xdp.ports` cannot contain port 0");
+        }
 
         // Surface parse errors at load time, not on the first ban
         // decision that would otherwise silently no-op.
         self.parsed_allowlist()?;
 
         // Unparseable (vs. unset) must not silently fall back to "never
-        // expires" — the more dangerous default.
-        if !self.ssh.timeout.trim().is_empty()
-            && parse_duration_seconds(&self.ssh.timeout).is_none()
-        {
-            anyhow::bail!(
-                "`ssh.timeout` {:?} is not a valid duration",
-                self.ssh.timeout
-            );
+        // expires" — the more dangerous default. A zero duration also
+        // silently disables ban expiry.
+        if !self.ssh.timeout.trim().is_empty() {
+            match parse_duration_seconds(&self.ssh.timeout) {
+                None => anyhow::bail!(
+                    "`ssh.timeout` {:?} is not a valid duration",
+                    self.ssh.timeout
+                ),
+                Some(0) => anyhow::bail!("`ssh.timeout` must be greater than 0"),
+                Some(_) => {}
+            }
         }
 
         Ok(())
@@ -375,6 +440,10 @@ impl Config {
 
         if self.nft_set.is_empty() {
             self.nft_set.clone_from(&self.nft.set);
+        }
+
+        if self.nft_set_v6.is_empty() {
+            self.nft_set_v6.clone_from(&self.nft.set_v6);
         }
 
         if self.ban_seconds == 0
@@ -472,6 +541,31 @@ mod tests {
     }
 
     #[test]
+    fn allowlist_canonicalizes_ipv4_mapped_ipv6_entries() {
+        let config = Config {
+            allowlist: vec![
+                "::ffff:10.0.0.5".to_string(),
+                "::ffff:192.168.1.0/120".to_string(),
+            ],
+            ..Config::default()
+        };
+        let parsed = config.parsed_allowlist().unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert!(
+            parsed
+                .first()
+                .unwrap()
+                .contains("10.0.0.5".parse().unwrap())
+        );
+        assert!(
+            parsed
+                .get(1)
+                .unwrap()
+                .contains("192.168.1.42".parse().unwrap())
+        );
+    }
+
+    #[test]
     fn validate_rejects_too_many_xdp_ports() {
         let config = Config {
             log_file: "/var/log/auth.log".to_string(),
@@ -556,5 +650,69 @@ mod tests {
 
         assert_eq!(config.threshold, 10);
         assert_eq!(config.window_seconds, 120);
+    }
+
+    #[test]
+    fn validate_rejects_invalid_nft_identifiers_and_family() {
+        let bad_family = Config {
+            log_file: "/var/log/auth.log".to_string(),
+            nft_family: "-f".to_string(),
+            nft_table: "filter".to_string(),
+            nft_set: "ssh_blacklist".to_string(),
+            ..Config::default()
+        };
+        assert!(bad_family.validate().is_err());
+
+        let bad_table = Config {
+            log_file: "/var/log/auth.log".to_string(),
+            nft_family: "inet".to_string(),
+            nft_table: "filter; flush ruleset".to_string(),
+            nft_set: "ssh_blacklist".to_string(),
+            ..Config::default()
+        };
+        assert!(bad_table.validate().is_err());
+
+        let bad_set = Config {
+            log_file: "/var/log/auth.log".to_string(),
+            nft_family: "inet".to_string(),
+            nft_table: "filter".to_string(),
+            nft_set: "-set".to_string(),
+            ..Config::default()
+        };
+        assert!(bad_set.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_zero_timeout_zero_port_and_inverted_subnet_masks() {
+        let mut zero_timeout = Config {
+            log_file: "/var/log/auth.log".to_string(),
+            nft_family: "inet".to_string(),
+            nft_table: "filter".to_string(),
+            nft_set: "ssh_blacklist".to_string(),
+            ..Config::default()
+        };
+        zero_timeout.ssh.timeout = "0s".to_string();
+        assert!(zero_timeout.validate().is_err());
+
+        let mut zero_port = Config {
+            log_file: "/var/log/auth.log".to_string(),
+            nft_family: "inet".to_string(),
+            nft_table: "filter".to_string(),
+            nft_set: "ssh_blacklist".to_string(),
+            ..Config::default()
+        };
+        zero_port.xdp.ports = vec![22, 0];
+        assert!(zero_port.validate().is_err());
+
+        let inverted_mask = Config {
+            log_file: "/var/log/auth.log".to_string(),
+            nft_family: "inet".to_string(),
+            nft_table: "filter".to_string(),
+            nft_set: "ssh_blacklist".to_string(),
+            ipv4_mask: 24,
+            subnet_mask: 28,
+            ..Config::default()
+        };
+        assert!(inverted_mask.validate().is_err());
     }
 }

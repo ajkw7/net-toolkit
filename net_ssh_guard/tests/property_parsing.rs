@@ -49,4 +49,21 @@ proptest! {
         let login = parse(&line).expect("well-formed line must parse");
         prop_assert_eq!(login.ip, ip);
     }
+
+    #[test]
+    fn injected_invalid_user_lines_never_ban_arbitrary_ips(
+        injected in "[^\n]{0,64}",
+        real_ip in ip_addr(),
+        port in any::<u16>(),
+    ) {
+        let invalid_user = format!(
+            "Dec 13 00:10:00 host sshd[1234]: Invalid user {injected} from {real_ip} port {port}"
+        );
+        prop_assert!(parse(&invalid_user).is_none());
+
+        let conn_closed = format!(
+            "Dec 13 00:10:00 host sshd[1234]: Connection closed by invalid user {injected} {real_ip} port {port} [preauth]"
+        );
+        prop_assert!(parse(&conn_closed).is_none());
+    }
 }

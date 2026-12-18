@@ -4,7 +4,7 @@
 name = "net_ssh_guard"
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 description = "An SSH brute-force guard that bans offending IPs via nftables or eBPF/XDP, with GeoIP-aware and subnet-escalation policy."

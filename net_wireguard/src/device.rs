@@ -11,7 +11,7 @@
 //! just never triggers sending one itself). IPv4 only.
 
 use crate::error::WireGuardError;
-use crate::keys::KeyPair;
+use crate::keys::{self, KeyPair};
 use crate::peer::Peer;
 use crate::tun::Tun;
 use crate::{constants, handshake, mac, message};
@@ -34,6 +34,8 @@ const MAX_PACKET_LEN: usize = 65535;
 /// `recv_from`, so it is kept short (a 200 ms value delayed every idle-
 /// start outbound packet by up to 200 ms).
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const MAX_TUN_PACKETS_PER_TICK: usize = 64;
+const TUN_CHANNEL_CAPACITY: usize = 256;
 
 /// A running WireGuard tunnel: one local identity, a UDP socket, a TUN
 /// device, and a table of peers.
@@ -45,7 +47,6 @@ pub struct Device {
     peers: Vec<Peer>,
     index_by_public_key: HashMap<[u8; 32], usize>,
     peer_by_local_index: HashMap<u32, usize>,
-    next_index: u32,
 }
 
 impl Device {
@@ -77,24 +78,34 @@ impl Device {
             peers: Vec::new(),
             index_by_public_key: HashMap::new(),
             peer_by_local_index: HashMap::new(),
-            next_index: 0,
         })
     }
 
-    /// Registers a peer.
+    /// Registers a peer (replacing any existing peer with the same static public key).
     pub fn add_peer(&mut self, peer: Peer) {
+        if let Some(&existing_index) = self.index_by_public_key.get(&peer.static_public) {
+            if let Some(old) = self.peers.get(existing_index) {
+                if let Some(idx) = old.local_index() {
+                    self.peer_by_local_index.remove(&idx);
+                }
+                if let Some(idx) = old.pending_index() {
+                    self.peer_by_local_index.remove(&idx);
+                }
+            }
+            if let Some(slot) = self.peers.get_mut(existing_index) {
+                *slot = peer;
+            }
+            return;
+        }
         let index = self.peers.len();
         self.index_by_public_key.insert(peer.static_public, index);
         self.peers.push(peer);
     }
 
-    /// A fresh, currently-unused local session index. Sequential rather
-    /// than random (see the crate README's "Known gaps") — bounded by
-    /// this device's own live session count, never by attacker input.
-    fn allocate_index(&mut self) -> u32 {
+    /// A fresh, currently-unused random local session index.
+    fn allocate_index(&self) -> u32 {
         loop {
-            let candidate = self.next_index;
-            self.next_index = self.next_index.wrapping_add(1);
+            let candidate = keys::random_u32();
             if !self.peer_by_local_index.contains_key(&candidate) {
                 return candidate;
             }
@@ -117,7 +128,8 @@ impl Device {
         // (no packets arriving right at shutdown) would leave the
         // reader thread, its `Arc<Tun>` clone, and the device's file
         // descriptor blocked in `join()` below indefinitely.
-        let (tun_tx, tun_rx) = mpsc::channel::<Vec<u8>>();
+        let (tun_tx, tun_rx) =
+            mpsc::sync_channel::<Result<Vec<u8>, WireGuardError>>(TUN_CHANNEL_CAPACITY);
         let tun_reader = Arc::clone(&self.tun);
         let reader_running = Arc::clone(running);
         let reader = std::thread::spawn(move || {
@@ -125,21 +137,50 @@ impl Device {
             while reader_running.load(Ordering::SeqCst) {
                 match tun_reader.recv(&mut buf) {
                     Ok(n) => {
-                        if tun_tx.send(buf.get(..n).unwrap_or(&[]).to_vec()).is_err() {
+                        if tun_tx
+                            .send(Ok(buf.get(..n).unwrap_or(&[]).to_vec()))
+                            .is_err()
+                        {
                             break;
                         }
                     }
-                    Err(_) => break,
+                    Err(err) => {
+                        if reader_running.load(Ordering::SeqCst) {
+                            let _ = tun_tx.send(Err(err));
+                        }
+                        break;
+                    }
                 }
             }
         });
 
         let mut udp_buf = vec![0u8; MAX_PACKET_LEN];
+        let mut loop_result = Ok(());
         while running.load(Ordering::SeqCst) {
-            for packet in tun_rx.try_iter() {
-                if let Err(err) = self.handle_tun_packet(&packet) {
-                    log::warn!("dropping outbound packet: {err}");
+            let mut drained = 0usize;
+            while drained < MAX_TUN_PACKETS_PER_TICK {
+                match tun_rx.try_recv() {
+                    Ok(Ok(packet)) => {
+                        drained += 1;
+                        if let Err(err) = self.handle_tun_packet(&packet) {
+                            log::warn!("dropping outbound packet: {err}");
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        loop_result = Err(err);
+                        break;
+                    }
+                    Err(_) => break,
                 }
+            }
+            if loop_result.is_err() {
+                break;
+            }
+
+            if drained == MAX_TUN_PACKETS_PER_TICK {
+                let _ = self.udp.set_read_timeout(Some(Duration::from_millis(1)));
+            } else {
+                let _ = self.udp.set_read_timeout(Some(POLL_INTERVAL));
             }
 
             match self.udp.recv_from(&mut udp_buf) {
@@ -151,19 +192,28 @@ impl Device {
                     }
                 }
                 Err(e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut => {}
-                Err(e) => return Err(WireGuardError::Io(e)),
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::ConnectionReset
+                    ) => {}
+                Err(e) => {
+                    loop_result = Err(WireGuardError::Io(e));
+                    break;
+                }
             }
 
             self.initiate_due_handshakes();
         }
 
+        drop(tun_rx);
         if let Err(err) = self.tun.interrupt() {
             log::warn!("failed to interrupt the TUN reader thread at shutdown: {err}");
         }
         let _ = reader.join();
-        Ok(())
+        loop_result
     }
 
     /// Starts a handshake for every peer [`Peer::should_initiate`] says
@@ -184,16 +234,21 @@ impl Device {
             let Some(peer) = self.peers.get_mut(peer_index) else {
                 continue;
             };
-            // Drop the routing entry of the timed-out Initiation we are
-            // about to replace, so retries don't leak index-table entries.
-            if let Some(stale) = peer.pending_index() {
-                self.peer_by_local_index.remove(&stale);
-            }
             let Some(endpoint) = peer.endpoint else {
                 continue;
             };
+            let stale_pending = peer.pending_index();
             let cookie = peer.current_cookie();
-            let bytes = peer.initiate(&self.local_static, local_index, cookie.as_ref());
+            let bytes = match peer.initiate(&self.local_static, local_index, cookie.as_ref()) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    log::warn!("skipping handshake initiation: {err}");
+                    continue;
+                }
+            };
+            if let Some(stale) = stale_pending {
+                self.peer_by_local_index.remove(&stale);
+            }
             self.peer_by_local_index.insert(local_index, peer_index);
             if let Err(err) = self.udp.send_to(&bytes, endpoint) {
                 log::warn!("failed to send handshake initiation to {endpoint}: {err}");
@@ -205,7 +260,7 @@ impl Device {
         let Some(dest) = ipv4_destination(packet) else {
             return Ok(()); // not IPv4 (or too short to tell) — silently ignored, not an error
         };
-        let Some(peer_index) = self.peers.iter().position(|p| p.allows(IpAddr::V4(dest))) else {
+        let Some(peer_index) = select_peer_by_longest_prefix(&self.peers, IpAddr::V4(dest)) else {
             return Ok(()); // no configured peer routes this destination
         };
         let Some(peer) = self.peers.get_mut(peer_index) else {
@@ -226,7 +281,7 @@ impl Device {
             Some(constants::MSG_HANDSHAKE_INIT) => self.handle_handshake_init(raw, from),
             Some(constants::MSG_HANDSHAKE_RESPONSE) => self.handle_handshake_response(raw, from),
             Some(constants::MSG_COOKIE_REPLY) => self.handle_cookie_reply(raw),
-            Some(constants::MSG_TRANSPORT_DATA) => self.handle_transport_data(raw),
+            Some(constants::MSG_TRANSPORT_DATA) => self.handle_transport_data(raw, from),
             _ => Err(WireGuardError::MalformedMessage("unknown message type")),
         }
     }
@@ -266,12 +321,15 @@ impl Device {
         };
         peer.record_handshake_timestamp(decrypted.timestamp);
         let cookie = peer.current_cookie();
-        let (response, retired_index) =
-            peer.accept_handshake(&decrypted, local_index, cookie.as_ref());
+        let (response, retired_index, discarded_pending) =
+            peer.accept_handshake(&decrypted, local_index, cookie.as_ref())?;
         peer.endpoint = Some(from);
         self.peer_by_local_index.insert(local_index, peer_index);
         if let Some(retired) = retired_index {
             self.peer_by_local_index.remove(&retired);
+        }
+        if let Some(discarded) = discarded_pending {
+            self.peer_by_local_index.remove(&discarded);
         }
 
         self.udp
@@ -299,13 +357,29 @@ impl Device {
         let Some(peer) = self.peers.get_mut(peer_index) else {
             return Ok(());
         };
-        let retired_index = peer.complete_handshake(&self.local_static, &response)?;
+        if peer.pending_index() != Some(response.receiver_index) {
+            return Err(WireGuardError::UnexpectedMessage(
+                "response index does not match pending handshake",
+            ));
+        }
+        let (retired_index, discarded_pending) =
+            peer.complete_handshake(&self.local_static, &response)?;
         peer.endpoint = Some(from);
         if let Some(local_index) = peer.local_index() {
             self.peer_by_local_index.insert(local_index, peer_index);
         }
         if let Some(retired) = retired_index {
             self.peer_by_local_index.remove(&retired);
+        }
+        if let Some(discarded) = discarded_pending {
+            self.peer_by_local_index.remove(&discarded);
+        }
+        // WireGuard §6.1: send an empty authenticated transport keepalive so
+        // the responder promotes the newly derived session immediately.
+        if let Ok(keepalive) = peer.encrypt(&[])
+            && let Err(err) = self.udp.send_to(&keepalive, from)
+        {
+            log::warn!("failed to send post-handshake keepalive to {from}: {err}");
         }
         Ok(())
     }
@@ -320,11 +394,17 @@ impl Device {
         let Some(peer) = self.peers.get_mut(peer_index) else {
             return Ok(());
         };
+        if peer.pending_index() != Some(reply.receiver_index) {
+            return Err(WireGuardError::UnexpectedMessage(
+                "cookie reply index does not match pending handshake",
+            ));
+        }
         let key = mac::cookie_key(&peer.static_public);
         // The cookie is AEAD-bound to the mac1 of the Initiation it
-        // answers (whitepaper §5.4.7); a reply with no Initiation sent
-        // is unsolicited.
-        let Some(provoking_mac1) = peer.last_init_mac1() else {
+        // answers (whitepaper §5.4.7); look it up first without clearing
+        // so an unauthenticated forged Cookie Reply cannot wipe it, then
+        // consume it in store_cookie once decrypt_cookie verifies the tag.
+        let Some(provoking_mac1) = peer.init_mac1_for(reply.receiver_index) else {
             return Err(WireGuardError::UnexpectedMessage(
                 "cookie reply without a prior initiation",
             ));
@@ -335,7 +415,11 @@ impl Device {
         Ok(())
     }
 
-    fn handle_transport_data(&mut self, raw: &[u8]) -> Result<(), WireGuardError> {
+    fn handle_transport_data(
+        &mut self,
+        raw: &[u8],
+        from: SocketAddr,
+    ) -> Result<(), WireGuardError> {
         let (header, ciphertext) = message::parse_transport_header(raw)?;
         let Some(&peer_index) = self.peer_by_local_index.get(&header.receiver_index) else {
             return Err(WireGuardError::UnexpectedMessage(
@@ -345,32 +429,79 @@ impl Device {
         let Some(peer) = self.peers.get_mut(peer_index) else {
             return Ok(());
         };
+        if peer.local_index() != Some(header.receiver_index) {
+            return Err(WireGuardError::UnexpectedMessage(
+                "transport data addressed to non-active session index",
+            ));
+        }
         let plaintext = peer.decrypt(header.counter, ciphertext)?;
+        peer.endpoint = Some(from);
 
         if plaintext.is_empty() {
             return Ok(()); // a keepalive: authenticated, nothing to deliver
         }
-        let Some(source) = ipv4_source(&plaintext) else {
+        let Some((source, trimmed_len)) =
+            validate_and_trim_ipv4(&plaintext).map(|(src, t)| (src, t.len()))
+        else {
             return Err(WireGuardError::MalformedMessage(
-                "decrypted payload wasn't IPv4",
+                "decrypted payload wasn't a valid IPv4 packet",
             ));
         };
-        if !peer.allows(IpAddr::V4(source)) {
-            return Err(WireGuardError::UnexpectedMessage(
-                "decrypted packet's source isn't in this peer's AllowedIPs",
-            ));
+        verify_source_allowed(&self.peers, peer_index, source)?;
+        if let Some(trimmed) = plaintext.get(..trimmed_len) {
+            self.tun.send(trimmed)?;
         }
-        self.tun.send(&plaintext)?;
         Ok(())
     }
 }
 
-fn ipv4_destination(packet: &[u8]) -> Option<Ipv4Addr> {
-    ipv4_addr_at(packet, 16)
+fn verify_source_allowed(
+    peers: &[Peer],
+    peer_index: usize,
+    source: Ipv4Addr,
+) -> Result<(), WireGuardError> {
+    if select_peer_by_longest_prefix(peers, IpAddr::V4(source)) != Some(peer_index) {
+        return Err(WireGuardError::UnexpectedMessage(
+            "decrypted packet's source does not route to this peer",
+        ));
+    }
+    Ok(())
 }
 
-fn ipv4_source(packet: &[u8]) -> Option<Ipv4Addr> {
-    ipv4_addr_at(packet, 12)
+fn select_peer_by_longest_prefix(peers: &[Peer], dest: IpAddr) -> Option<usize> {
+    peers
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, peer)| peer.longest_match_prefix(dest).map(|prefix| (prefix, idx)))
+        .max_by_key(|(prefix, _)| *prefix)
+        .map(|(_, idx)| idx)
+}
+
+fn validate_and_trim_ipv4(packet: &[u8]) -> Option<(Ipv4Addr, &[u8])> {
+    if packet.len() < 20 {
+        return None;
+    }
+    let first = *packet.first()?;
+    let version = (first >> 4) & 0x0f;
+    if version != 4 {
+        return None;
+    }
+    let ihl = usize::from(first & 0x0f) * 4;
+    if ihl < 20 {
+        return None;
+    }
+    let len_bytes: [u8; 2] = packet.get(2..4)?.try_into().ok()?;
+    let total_len = usize::from(u16::from_be_bytes(len_bytes));
+    if total_len < ihl || total_len > packet.len() {
+        return None;
+    }
+    let src_bytes: [u8; 4] = packet.get(12..16)?.try_into().ok()?;
+    let trimmed = packet.get(..total_len)?;
+    Some((Ipv4Addr::from(src_bytes), trimmed))
+}
+
+fn ipv4_destination(packet: &[u8]) -> Option<Ipv4Addr> {
+    ipv4_addr_at(packet, 16)
 }
 
 fn ipv4_addr_at(packet: &[u8], offset: usize) -> Option<Ipv4Addr> {
@@ -400,5 +531,67 @@ mod tests {
         assert_eq!(ipv4_destination(&[0x60, 0, 0, 0]), None); // version 6
         assert_eq!(ipv4_destination(&[]), None);
         assert_eq!(ipv4_destination(&[0x45, 0, 0]), None); // too short
+    }
+
+    #[test]
+    fn select_peer_prefers_longest_prefix_match() {
+        let default_peer = Peer::new(
+            KeyPair::generate().public(),
+            [0u8; 32],
+            vec!["0.0.0.0/0".parse().unwrap()],
+        );
+        let specific_peer = Peer::new(
+            KeyPair::generate().public(),
+            [0u8; 32],
+            vec!["10.0.0.2/32".parse().unwrap()],
+        );
+        let peers = [default_peer, specific_peer];
+        assert_eq!(
+            select_peer_by_longest_prefix(&peers, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
+            Some(1)
+        );
+        assert_eq!(
+            select_peer_by_longest_prefix(&peers, IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn validate_and_trim_ipv4_trims_padding_and_rejects_truncated_headers() {
+        // 16-byte truncated IPv4 packet must be rejected.
+        assert!(validate_and_trim_ipv4(&[0x45; 16]).is_none());
+
+        // 20-byte IPv4 packet padded to 32 bytes (WireGuard 16-byte padding).
+        let mut padded = vec![0u8; 32];
+        if let Some(b) = padded.get_mut(0) {
+            *b = 0x45;
+        }
+        if let Some(dst) = padded.get_mut(2..4) {
+            dst.copy_from_slice(&20u16.to_be_bytes());
+        }
+        if let Some(dst) = padded.get_mut(12..16) {
+            dst.copy_from_slice(&[10, 0, 0, 5]);
+        }
+        let (src, trimmed) = validate_and_trim_ipv4(&padded).unwrap();
+        assert_eq!(src, Ipv4Addr::new(10, 0, 0, 5));
+        assert_eq!(trimmed.len(), 20);
+    }
+
+    #[test]
+    fn verify_source_allowed_rejects_spoofed_source_from_broader_prefix_peer() {
+        let default_peer = Peer::new(
+            KeyPair::generate().public(),
+            [0u8; 32],
+            vec!["0.0.0.0/0".parse().unwrap()],
+        );
+        let specific_peer = Peer::new(
+            KeyPair::generate().public(),
+            [0u8; 32],
+            vec!["10.0.0.2/32".parse().unwrap()],
+        );
+        let peers = [default_peer, specific_peer];
+        assert!(verify_source_allowed(&peers, 0, Ipv4Addr::new(10, 0, 0, 2)).is_err());
+        assert!(verify_source_allowed(&peers, 1, Ipv4Addr::new(10, 0, 0, 2)).is_ok());
+        assert!(verify_source_allowed(&peers, 0, Ipv4Addr::new(1, 1, 1, 1)).is_ok());
     }
 }

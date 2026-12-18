@@ -39,4 +39,9 @@ pub enum MdnsError {
     /// (RFC 6762 §8.1) before advertising it.
     #[error("name {0:?} is already in use on the network")]
     NameConflict(String),
+
+    /// An encoded mDNS record or message exceeded DNS's 16-bit RDATA
+    /// length or section record-count limit.
+    #[error("mDNS message or RDATA too large for {0:?}")]
+    MessageTooLarge(String),
 }

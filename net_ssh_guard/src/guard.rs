@@ -61,6 +61,7 @@ pub fn run(config_path: &str, dry_run: bool) -> anyhow::Result<()> {
     // during the exact brute-force flood this tool exists to catch.
     let mut read_buf: Vec<u8> = Vec::new();
     let mut line_buf = String::new();
+    let mut last_housekeeping: Option<Instant> = None;
 
     watcher::watch_file(&log_file, running, move || {
         on_watch_tick(WatchTick {
@@ -76,6 +77,7 @@ pub fn run(config_path: &str, dry_run: bool) -> anyhow::Result<()> {
             line_buf: &mut line_buf,
             ban_duration,
             dry_run,
+            last_housekeeping: &mut last_housekeeping,
         });
     })
     .with_context(|| format!("watching {}", log_file))?;
@@ -90,9 +92,14 @@ fn build_initial_state(cfg: &Config, dry_run: bool) -> (BanState, Option<GeoIp>)
         family: cfg.nft_family.clone(),
         table: cfg.nft_table.clone(),
         set: cfg.nft_set.clone(),
+        set_v6: (!cfg.nft_set_v6.is_empty()).then(|| cfg.nft_set_v6.clone()),
     };
     let geoip = load_geoip(&cfg.geoip_db);
-    let ssh_bpf = attach_and_configure_bpf(&cfg.interface, &cfg.xdp);
+    let ssh_bpf = if dry_run || cfg.interface.is_empty() {
+        None
+    } else {
+        attach_and_configure_bpf(&cfg.interface, &cfg.xdp)
+    };
 
     let state = BanState {
         attempts: HashMap::new(),
@@ -104,6 +111,7 @@ fn build_initial_state(cfg: &Config, dry_run: bool) -> (BanState, Option<GeoIp>)
             failed_bans: HashMap::new(),
             dry_run,
         },
+        warned_attempts_cap: false,
     };
     (state, geoip)
 }
@@ -113,11 +121,13 @@ fn build_initial_state(cfg: &Config, dry_run: bool) -> (BanState, Option<GeoIp>)
 fn install_ctrlc_handler() -> anyhow::Result<Arc<AtomicBool>> {
     let running = Arc::new(AtomicBool::new(true));
     let handler_flag = running.clone();
-    ctrlc::set_handler(move || {
+    match ctrlc::set_handler(move || {
         log::info!("shutdown signal received");
         handler_flag.store(false, Ordering::SeqCst);
-    })
-    .context("registering Ctrl+C handler")?;
+    }) {
+        Ok(()) | Err(ctrlc::Error::MultipleHandlers) => {}
+        Err(err) => return Err(err).context("registering Ctrl+C handler"),
+    }
     Ok(running)
 }
 
@@ -137,19 +147,13 @@ struct WatchTick<'a> {
     line_buf: &'a mut String,
     ban_duration: Option<Duration>,
     dry_run: bool,
+    last_housekeeping: &'a mut Option<Instant>,
 }
 
-/// One watcher tick: sweeps expired state, runs XDP auto-ban, then parses
-/// and reacts to any new log lines. `t.cfg` is re-read every call (instead
-/// of `run` pre-extracting its fields) since it's cheap and this is the
-/// only place that needs them.
+/// One watcher tick: sweeps expired state, runs XDP auto-ban (at most once
+/// per second), then parses and reacts to any new log lines.
 fn on_watch_tick(t: WatchTick) {
     let now = Instant::now();
-    t.state.enforcer.sweep_expired(t.ban_duration);
-    t.state.enforcer.sweep_stale_failed_bans();
-    sweep_stale_attempts(&mut t.state.attempts, now, t.cfg.window_seconds);
-    sweep_stale_subnet_attempts(&mut t.state.subnet_attempts, now, t.cfg.window_seconds);
-
     let policy = BanPolicy {
         window: Duration::from_secs(t.cfg.window_seconds),
         threshold: t.cfg.threshold,
@@ -162,13 +166,30 @@ fn on_watch_tick(t: WatchTick) {
         subnet_mask_v6: t.cfg.subnet_mask_v6,
     };
 
-    if t.cfg.xdp.syn_threshold > 0 {
-        apply_xdp_autoban(
-            &mut t.state.enforcer,
-            &policy,
-            t.cfg.xdp.syn_threshold,
-            t.geoip,
-        );
+    let due_for_housekeeping = t
+        .last_housekeeping
+        .is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(1));
+    if due_for_housekeeping {
+        *t.last_housekeeping = Some(now);
+        t.state.enforcer.sweep_expired(t.ban_duration);
+        t.state.enforcer.sweep_stale_failed_bans();
+        sweep_stale_attempts(&mut t.state.attempts, now, t.cfg.window_seconds);
+        sweep_stale_subnet_attempts(&mut t.state.subnet_attempts, now, t.cfg.window_seconds);
+
+        if t.cfg.xdp.syn_threshold > 0 {
+            let xdp_window = if t.cfg.xdp.window_seconds > 0 {
+                t.cfg.xdp.window_seconds
+            } else {
+                10
+            };
+            apply_xdp_autoban(
+                &mut t.state.enforcer,
+                &policy,
+                t.cfg.xdp.syn_threshold,
+                xdp_window,
+                t.geoip,
+            );
+        }
     }
 
     let got_new_lines = advance_log_read(
@@ -294,6 +315,7 @@ fn advance_log_read(
     // rotation as soon as the new file actually grows.
     if let Ok(meta) = std::fs::metadata(log_file)
         && meta.len() == *read_offset
+        && file_identity(&meta) == *last_identity
     {
         return false;
     }
@@ -372,6 +394,15 @@ fn read_new_lines(
 
     let complete_len = match scratch.iter().rposition(|&b| b == b'\n') {
         Some(idx) => idx + 1,
+        None if scratch.len() as u64 >= max_bytes => {
+            // A single log line exceeded `max_bytes` without a newline; advance
+            // past it so the tailer does not wedge re-reading the same prefix.
+            log::warn!("skipping log line exceeding {max_bytes} bytes without a newline");
+            let skipped = scratch.len() as u64;
+            scratch.clear();
+            contents.clear();
+            return Ok(skipped);
+        }
         None => 0,
     };
     scratch.truncate(complete_len);
@@ -573,11 +604,12 @@ struct BanState {
     // `sweep_stale_subnet_attempts`.
     subnet_attempts: HashMap<IpNetwork, HashMap<IpAddr, Instant>>,
     enforcer: BanEnforcer,
+    // Latches so the capacity warning logs once per saturation episode.
+    warned_attempts_cap: bool,
 }
 
 /// Most distinct source IPs tracked in [`BanState::attempts`] at once.
 const MAX_TRACKED_ATTEMPT_IPS: usize = 100_000;
-static CAP_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn process_new_lines(
     line_buf: &str,
@@ -607,7 +639,8 @@ fn process_login_attempt(
     // logged once) rather than growing the map without limit. Existing
     // offenders keep being counted, so ongoing brute force is still banned.
     if state.attempts.len() >= MAX_TRACKED_ATTEMPT_IPS && !state.attempts.contains_key(&ip) {
-        if !CAP_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        if !state.warned_attempts_cap {
+            state.warned_attempts_cap = true;
             log::warn!(
                 "tracking {MAX_TRACKED_ATTEMPT_IPS} distinct offending IPs; \
                  ignoring new ones until entries age out of the window"
@@ -615,9 +648,14 @@ fn process_login_attempt(
         }
         return;
     }
+    if state.attempts.len() < MAX_TRACKED_ATTEMPT_IPS {
+        state.warned_attempts_cap = false;
+    }
     let list = state.attempts.entry(ip).or_default();
-    list.push(now);
     list.retain(|timestamp| now.duration_since(*timestamp) < policy.window);
+    if list.len() < policy.threshold {
+        list.push(now);
+    }
     if list.len() < policy.threshold {
         return;
     }
@@ -710,6 +748,12 @@ fn apply_subnet_escalation(
         return; // whole subnet already banned; nothing more to track
     }
 
+    if state.subnet_attempts.len() >= MAX_TRACKED_ATTEMPT_IPS
+        && !state.subnet_attempts.contains_key(&subnet)
+    {
+        return;
+    }
+
     let offenders = state.subnet_attempts.entry(subnet).or_default();
     offenders.insert(ip, now);
 
@@ -728,6 +772,31 @@ fn apply_subnet_escalation(
             );
             state.subnet_attempts.remove(&subnet);
             return;
+        }
+
+        // Remove narrower active bans strictly contained within `subnet` first
+        // so nftables interval sets don't reject on overlap and earlier
+        // host expiries don't punch holes in the wider subnet ban.
+        let contained: Vec<IpNetwork> = state
+            .enforcer
+            .bans
+            .keys()
+            .copied()
+            .filter(|&net| net.prefix() > subnet.prefix() && cidr::overlaps(&net, &subnet))
+            .collect();
+        for narrower in contained {
+            if !state.enforcer.dry_run
+                && let Err(err) = state.enforcer.nft.remove(&narrower.to_string())
+            {
+                log::warn!("failed removing superseded ban {narrower} before {subnet}: {err:#}");
+            }
+            if !state.enforcer.dry_run
+                && let Some(bpf_ip) = state.enforcer.bans.get(&narrower).and_then(|e| e.bpf_ip)
+                && let Some(bpf) = state.enforcer.ssh_bpf.as_mut()
+            {
+                let _ = bpf.unban_ip(bpf_ip);
+            }
+            state.enforcer.bans.remove(&narrower);
         }
 
         // Only clear on a successful ban — an `nft` failure must not
@@ -754,6 +823,7 @@ fn apply_xdp_autoban(
     enforcer: &mut BanEnforcer,
     policy: &BanPolicy,
     threshold: u64,
+    window_seconds: u64,
     geoip: &Option<GeoIp>,
 ) {
     let Some(bpf) = enforcer.ssh_bpf.as_ref() else {
@@ -768,11 +838,33 @@ fn apply_xdp_autoban(
         }
     };
 
+    let now_boot = monotonic_boot_duration();
+    let window = Duration::from_secs(window_seconds);
+
     for info in attempts {
+        if let Some(now) = now_boot
+            && info.last_seen <= now
+            && now.saturating_sub(info.last_seen) > window
+        {
+            continue;
+        }
         if info.count >= threshold {
             apply_xdp_autoban_one(enforcer, policy, geoip, info);
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn monotonic_boot_duration() -> Option<Duration> {
+    let ts = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC).ok()?;
+    let secs = u64::try_from(ts.tv_sec()).ok()?;
+    let nanos = u32::try_from(ts.tv_nsec()).ok()?;
+    Some(Duration::new(secs, nanos))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn monotonic_boot_duration() -> Option<Duration> {
+    None
 }
 
 /// Bans one eBPF-reported SYN-flood source, unless it's allowlisted or
@@ -808,6 +900,11 @@ fn apply_xdp_autoban_one(
     }
 
     if enforcer.covers(ip) {
+        if !enforcer.dry_run
+            && let Some(bpf) = enforcer.ssh_bpf.as_mut()
+        {
+            let _ = bpf.unban_ip(info.source);
+        }
         return; // already covered by a wider ban
     }
 
@@ -817,6 +914,15 @@ fn apply_xdp_autoban_one(
 
     if enforcer.ban(network, bpf_ip) {
         log_ban(geoip, ip, network, policy.dry_run);
+        if !enforcer.dry_run
+            && let Some(bpf) = enforcer.ssh_bpf.as_mut()
+            && let Err(err) = bpf.unban_ip(info.source)
+        {
+            log::warn!(
+                "failed clearing ip_map counter for {}: {err:#}",
+                info.source
+            );
+        }
     }
 }
 
@@ -984,6 +1090,7 @@ mod tests {
                 family: "inet".to_string(),
                 table: "filter".to_string(),
                 set: "test".to_string(),
+                set_v6: Some("test_v6".to_string()),
             },
             ssh_bpf: None,
             bans: HashMap::new(),
@@ -997,6 +1104,7 @@ mod tests {
             attempts: HashMap::new(),
             subnet_attempts: HashMap::new(),
             enforcer: dry_run_enforcer(),
+            warned_attempts_cap: false,
         }
     }
 
@@ -1100,5 +1208,137 @@ mod tests {
         }
 
         assert_eq!(state.enforcer.bans.len(), 1);
+    }
+
+    #[test]
+    fn attempts_cap_ignores_newcomers_while_still_banning_tracked_offenders() {
+        let mut state = dry_run_state();
+        let now = Instant::now();
+        for i in 0..MAX_TRACKED_ATTEMPT_IPS {
+            let ip = IpAddr::V4(Ipv4Addr::from(i as u32));
+            state.attempts.insert(ip, vec![now]);
+        }
+        let mut policy = test_policy(&[], 0);
+        policy.threshold = 2;
+
+        // A newcomer past the cap is not inserted.
+        let newcomer: IpAddr = "203.0.113.99".parse().unwrap();
+        process_login_attempt(&mut state, &policy, &None, newcomer);
+        assert!(!state.attempts.contains_key(&newcomer));
+        assert!(state.warned_attempts_cap);
+
+        // An already-tracked offender still increments and gets banned.
+        let existing = IpAddr::V4(Ipv4Addr::from(1u32));
+        process_login_attempt(&mut state, &policy, &None, existing);
+        assert!(state.enforcer.covers(existing));
+    }
+
+    #[test]
+    fn read_new_lines_advances_past_oversized_line_without_newline() {
+        use std::io::Seek;
+
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &[b'A'; 64]).unwrap();
+        file.seek(std::io::SeekFrom::Start(0)).unwrap();
+
+        let mut scratch = Vec::new();
+        let mut contents = String::new();
+        let advance = read_new_lines(&mut file, 32, &mut scratch, &mut contents).unwrap();
+        assert_eq!(advance, 32);
+        assert!(contents.is_empty());
+    }
+
+    #[test]
+    fn subnet_attempts_respects_cap() {
+        let mut state = dry_run_state();
+        let now = Instant::now();
+        for i in 0..MAX_TRACKED_ATTEMPT_IPS {
+            let net = IpNetwork::V4(
+                ipnetwork::Ipv4Network::new(Ipv4Addr::from((i as u32) << 8), 24).unwrap(),
+            );
+            state.subnet_attempts.insert(net, HashMap::new());
+        }
+        let policy = test_policy(&[], 2);
+        let extra: IpAddr = "203.0.113.5".parse().unwrap();
+        apply_subnet_escalation(&mut state, &policy, extra, 24, now);
+        assert_eq!(state.subnet_attempts.len(), MAX_TRACKED_ATTEMPT_IPS);
+    }
+
+    #[test]
+    fn subnet_escalation_evicts_contained_host_bans_and_sweep_expired_removes_old_bans() {
+        let mut state = dry_run_state();
+        let policy = test_policy(&[], 2);
+        let host1: IpNetwork = "203.0.113.5/32".parse().unwrap();
+        assert!(state.enforcer.ban(host1, None));
+        apply_subnet_escalation(
+            &mut state,
+            &policy,
+            "203.0.113.5".parse().unwrap(),
+            24,
+            Instant::now(),
+        );
+        apply_subnet_escalation(
+            &mut state,
+            &policy,
+            "203.0.113.9".parse().unwrap(),
+            24,
+            Instant::now(),
+        );
+        let subnet: IpNetwork = "203.0.113.0/24".parse().unwrap();
+        assert!(!state.enforcer.bans.contains_key(&host1));
+        assert!(state.enforcer.bans.contains_key(&subnet));
+
+        // Force expiry and verify sweep_expired removes it.
+        if let Some(entry) = state.enforcer.bans.get_mut(&subnet) {
+            entry.banned_at = Instant::now() - Duration::from_secs(60);
+        }
+        state.enforcer.sweep_expired(Some(Duration::from_secs(30)));
+        assert!(state.enforcer.bans.is_empty());
+    }
+
+    #[test]
+    fn advance_log_read_detects_rotation_even_when_file_size_matches_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("auth.log");
+        std::fs::write(&log_path, "line1\n").unwrap();
+
+        let mut offset = 0u64;
+        let mut ident = None;
+        let mut buf = Vec::new();
+        let mut lines = String::new();
+        assert!(advance_log_read(
+            log_path.to_str().unwrap(),
+            4096,
+            &mut offset,
+            &mut ident,
+            &mut buf,
+            &mut lines,
+        ));
+        assert_eq!(lines, "line1\n");
+
+        // Replace with a different file of the exact same length.
+        let rotated = dir.path().join("auth.log.1");
+        std::fs::rename(&log_path, &rotated).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&log_path, "line2\n").unwrap();
+        if ident
+            == std::fs::metadata(&log_path)
+                .ok()
+                .as_ref()
+                .and_then(file_identity)
+        {
+            // NTFS tunneling can preserve creation_time on same-name recreate within 15s;
+            // simulate distinct prior inode/creation identity to verify the fast-path guard.
+            ident = Some((0, 0));
+        }
+        assert!(advance_log_read(
+            log_path.to_str().unwrap(),
+            4096,
+            &mut offset,
+            &mut ident,
+            &mut buf,
+            &mut lines,
+        ));
+        assert_eq!(lines, "line2\n");
     }
 }

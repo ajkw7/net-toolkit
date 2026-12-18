@@ -1,38 +1,19 @@
 # Contributing
 
-## Before you start
+## Before You Start
 
-- **File an issue first** for anything beyond a small fix — a typo, a
-  clippy nit, or a doc correction can just be a PR.
-- **Don't fake capability.** Several crates draw a hard line between "real
-  protocol logic / real driver" and "documented extension point" — see
-  `net_wireless`'s and `net_rf_mapper`'s READMEs. A PR that makes a stub
-  *look* functional (e.g. a `NullSensor`-style default that pretends to
-  succeed) will be asked to change, not merged as-is.
+- **File an issue first** for anything beyond a small fix (typos, clippy nits, or doc corrections can go straight to a PR).
+- **Do not fake capability.** Crates draw a hard line between real protocol logic/drivers and documented extension points (see `net_wireless/README.md` and `net_rf_mapper/README.md`). Stubs that pretend to succeed (e.g., a `NullSensor`-style default returning fake readings) will not be merged.
 
-## Workspace conventions
+## Conventions
 
-These aren't guesses — they're what's already true across every crate, and
-new code is expected to match:
+- **Docs**: every `lib.rs` and `main.rs` has `//!` module docs naming its entry points (`[`Name`]` intra-doc links); public items have `///` docs; library crates build with `#![warn(missing_docs)]`.
+- **Errors**: library crates return typed `thiserror` enums on public APIs (binaries may use `anyhow`).
+- **Tests**: unit tests live in `#[cfg(test)] mod tests` next to the code; `tests/` holds cross-module or wire-format integration tests.
+- **No `unsafe`**: `unsafe_code = "forbid"` applies workspace-wide (raise an issue before proposing any exception).
+- **Platform gates**: OS-specific paths (`net_sniffer` capture backend, `net_ssh_guard` eBPF/XDP) are `#[cfg(...)]`-gated with a comment explaining why there is no cross-platform equivalent.
 
-- **Module-level doc comments** (`//! ...`) at the top of every `lib.rs`
-  and `main.rs`, naming what the module does and pointing at entry points
-  (`[`Name`]` intra-doc links). Public items get `///` docs; every lib
-  crate builds with `#![warn(missing_docs)]`.
-- **Typed errors, not `anyhow`, on public APIs.** Binaries use `anyhow`
-  freely; library crates return crate-specific `thiserror` enums so
-  consumers aren't forced to depend on `anyhow` themselves.
-- **Tests live next to the code** (`#[cfg(test)] mod tests` per file) for
-  single-module invariants; `tests/` holds cross-module or wire-format
-  integration tests. Prefer this split over one giant `tests/` tree.
-- **`unsafe_code = "forbid"`** workspace-wide. If you think you need
-  `unsafe`, raise it in the issue first, not the PR.
-- **Platform gates are explicit and honest.** If something only works on
-  one OS (`net_sniffer`'s capture backend, `net_ssh_guard`'s eBPF/XDP
-  path), it's `#[cfg(...)]`-gated with a comment explaining why there's no
-  cross-platform equivalent — not silently broken elsewhere.
-
-## Before opening a PR
+## Verification
 
 ```sh
 cargo fmt --all -- --check
@@ -40,36 +21,21 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-If you touched dependencies, also run `cargo deny check` (see
-`deny.toml`) — it enforces the license allowlist and flags yanked/banned
-crates.
-
-If you touched `rns_bridge/` (the Python sidecar):
+- If dependencies changed, also run `cargo deny check` (enforces `deny.toml`).
+- If `rns_bridge/` changed:
 
 ```sh
-cd rns_bridge
-ruff check .
-mypy .
-pytest
+ruff check rns_bridge
+mypy --config-file rns_bridge/pyproject.toml rns_bridge
+python -m pytest rns_bridge/tests
 ```
 
-## Security-relevant changes
+## Security
 
-Every tool here parses or reacts to untrusted input by design (raw
-packets, sshd log lines, files from a remote peer). If your change
-touches parsing of attacker-controlled input, read
-[SECURITY.md](SECURITY.md) first — "malformed input causes a crash, a
-hang, unbounded memory growth, or a wrong security decision" is a real
-bug here, not a low-priority one. New parsers over untrusted bytes need
-either a fuzz target (see `net_wireless/fuzz/` for the pattern) or a
-strong argument for why one isn't.
+Every tool parses or reacts to untrusted input (raw packets, `sshd` logs, remote peer files). Read [SECURITY.md](SECURITY.md) before touching untrusted-input parsers; new parsers over untrusted bytes require a `cargo-fuzz` target (see `net_wireless/fuzz/`) or a clear justification.
 
-## Commit / PR expectations
+## Commits and PRs
 
-- Keep commits scoped to one crate/concern where practical — this is a
-  multi-crate workspace and reviewers will thank you.
-- Update the relevant crate's section of the root
-  [CHANGELOG.md](CHANGELOG.md) under `[Unreleased]` for user-visible
-  changes.
-- New public API needs doc comments and, ideally, a doctest or an example
-  under `examples/` if the crate has one.
+- Keep commits scoped to one crate or concern where practical.
+- Update the affected crate's section in [CHANGELOG.md](CHANGELOG.md) under `[Unreleased]` for user-visible changes.
+- Add doc comments and, where appropriate, a doctest or `examples/` entry for new public APIs.

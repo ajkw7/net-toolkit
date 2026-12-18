@@ -2,7 +2,7 @@
 name = "net_rf_mapper"
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 description = "Renders RF signal-strength readings as a live 3D voxel map using wgpu and winit."

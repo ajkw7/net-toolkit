@@ -22,10 +22,13 @@ use crate::error::SerialDriverError;
 
 const PACKET_COMMAND: u8 = 0x01;
 const PACKET_ACL_DATA: u8 = 0x02;
+const PACKET_SCO_DATA: u8 = 0x03;
 const PACKET_EVENT: u8 = 0x04;
 
 /// HCI `Command Complete` event code.
 pub const EVENT_COMMAND_COMPLETE: u8 = 0x0E;
+/// HCI `Command Status` event code.
+pub const EVENT_COMMAND_STATUS: u8 = 0x0F;
 
 /// OGF 0x03 (Host Control) / OCF 0x0003.
 pub const OPCODE_RESET: u16 = 0x0C03;
@@ -130,9 +133,20 @@ fn acl_unpack_handle(word: u16) -> (u16, u8) {
 
 fn map_io_err(e: std::io::Error) -> SerialDriverError {
     match e.kind() {
-        ErrorKind::TimedOut | ErrorKind::WouldBlock => SerialDriverError::Timeout,
+        ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::UnexpectedEof => {
+            SerialDriverError::Timeout
+        }
         _ => SerialDriverError::CommandFailed(e.to_string()),
     }
+}
+
+fn validate_handle(handle: u16) -> Result<(), SerialDriverError> {
+    if handle > 0x0FFF {
+        return Err(SerialDriverError::Malformed(format!(
+            "HCI connection handle {handle:#06x} exceeds 12-bit range (0x0FFF)"
+        )));
+    }
+    Ok(())
 }
 
 /// A real HCI-over-H4 driver over any `Read + Write` UART-like transport.
@@ -170,12 +184,53 @@ impl<T: Read + Write> HciController<T> {
         self.io.flush().map_err(map_io_err)
     }
 
+    fn discard_bytes(&mut self, mut remaining: usize) -> Result<(), SerialDriverError> {
+        let mut scratch = [0u8; 64];
+        while remaining > 0 {
+            let chunk = remaining.min(scratch.len());
+            let buf = scratch.get_mut(..chunk).expect("chunk <= scratch.len()");
+            self.io.read_exact(buf).map_err(map_io_err)?;
+            remaining -= chunk;
+        }
+        Ok(())
+    }
+
+    /// Consumes the remainder of a non-matching H4 packet so the next
+    /// packet-type indicator read stays aligned to a frame boundary.
+    fn skip_non_matching_packet(&mut self, packet_type: u8) -> Result<(), SerialDriverError> {
+        match packet_type {
+            PACKET_EVENT => {
+                let _code = self.read_byte()?;
+                let len = usize::from(self.read_byte()?);
+                self.discard_bytes(len)
+            }
+            PACKET_ACL_DATA => {
+                let _h0 = self.read_byte()?;
+                let _h1 = self.read_byte()?;
+                let l0 = self.read_byte()?;
+                let l1 = self.read_byte()?;
+                let len = usize::from(u16::from_le_bytes([l0, l1]));
+                self.discard_bytes(len)
+            }
+            PACKET_SCO_DATA => {
+                let _h0 = self.read_byte()?;
+                let _h1 = self.read_byte()?;
+                let len = usize::from(self.read_byte()?);
+                self.discard_bytes(len)
+            }
+            _ => Err(SerialDriverError::Malformed(format!(
+                "unexpected H4 packet type {packet_type:#04x}"
+            ))),
+        }
+    }
+
     /// Reads the next HCI event, skipping any other packet types (ACL/SCO
     /// data) that arrive first.
     pub fn read_event(&mut self) -> Result<(u8, Vec<u8>), SerialDriverError> {
         for _ in 0..MAX_SKIPPED_PACKETS {
             let packet_type = self.read_byte()?;
             if packet_type != PACKET_EVENT {
+                self.skip_non_matching_packet(packet_type)?;
                 continue;
             }
             let event_code = self.read_byte()?;
@@ -236,7 +291,7 @@ impl<T: Read + Write> HciController<T> {
         params.extend_from_slice(&0u16.to_le_bytes()); // clock_offset: none known
         params.push(0); // allow_role_switch: no
         self.send_command(OPCODE_CREATE_CONNECTION, &params)?;
-        self.wait_for_connection_complete(bdaddr)
+        self.wait_for_connection_complete(bdaddr, OPCODE_CREATE_CONNECTION)
     }
 
     /// Waits for an incoming `HCI_Connection_Request` (an ACL one —
@@ -256,7 +311,7 @@ impl<T: Read + Write> HciController<T> {
         params.push(role);
         self.send_command(OPCODE_ACCEPT_CONNECTION_REQUEST, &params)?;
 
-        let handle = self.wait_for_connection_complete(bdaddr)?;
+        let handle = self.wait_for_connection_complete(bdaddr, OPCODE_ACCEPT_CONNECTION_REQUEST)?;
         Ok((bdaddr, handle))
     }
 
@@ -286,9 +341,25 @@ impl<T: Read + Write> HciController<T> {
         ))
     }
 
-    fn wait_for_connection_complete(&mut self, bdaddr: BdAddr) -> Result<u16, SerialDriverError> {
+    fn wait_for_connection_complete(
+        &mut self,
+        bdaddr: BdAddr,
+        command_opcode: u16,
+    ) -> Result<u16, SerialDriverError> {
         for _ in 0..MAX_SKIPPED_PACKETS {
             let (code, event_params) = self.read_event()?;
+            if code == EVENT_COMMAND_STATUS {
+                if let (Some(&status), Some(&[o0, o1])) =
+                    (event_params.first(), event_params.get(2..4))
+                    && u16::from_le_bytes([o0, o1]) == command_opcode
+                    && status != 0
+                {
+                    return Err(SerialDriverError::CommandFailed(format!(
+                        "HCI command {command_opcode:#06x} failed with status {status:#04x}"
+                    )));
+                }
+                continue;
+            }
             if code != EVENT_CONNECTION_COMPLETE {
                 continue;
             }
@@ -303,6 +374,9 @@ impl<T: Read + Write> HciController<T> {
             };
             if addr_bytes != bdaddr.0 {
                 continue; // a different connection's completion, not ours
+            }
+            if event_params.get(9).copied() != Some(LINK_TYPE_ACL) {
+                continue; // only ACL links are supported
             }
             if status != 0 {
                 return Err(SerialDriverError::CommandFailed(format!(
@@ -324,6 +398,7 @@ impl<T: Read + Write> HciController<T> {
     /// `HCI_Disconnection_Complete`. `reason` is usually
     /// [`REASON_REMOTE_USER_TERMINATED`].
     pub fn disconnect(&mut self, handle: u16, reason: u8) -> Result<(), SerialDriverError> {
+        validate_handle(handle)?;
         let mut params = Vec::with_capacity(3);
         params.extend_from_slice(&handle.to_le_bytes());
         params.push(reason);
@@ -331,6 +406,18 @@ impl<T: Read + Write> HciController<T> {
 
         for _ in 0..MAX_SKIPPED_PACKETS {
             let (code, event_params) = self.read_event()?;
+            if code == EVENT_COMMAND_STATUS {
+                if let (Some(&status), Some(&[o0, o1])) =
+                    (event_params.first(), event_params.get(2..4))
+                    && u16::from_le_bytes([o0, o1]) == OPCODE_DISCONNECT
+                    && status != 0
+                {
+                    return Err(SerialDriverError::CommandFailed(format!(
+                        "disconnect handle {handle:#06x} failed with status {status:#04x}"
+                    )));
+                }
+                continue;
+            }
             if code != EVENT_DISCONNECTION_COMPLETE {
                 continue;
             }
@@ -339,6 +426,12 @@ impl<T: Read + Write> HciController<T> {
             };
             if u16::from_le_bytes(handle_bytes.try_into().expect("range of width 2")) != handle {
                 continue;
+            }
+            let status = event_params.first().copied().unwrap_or(0xFF);
+            if status != 0 {
+                return Err(SerialDriverError::CommandFailed(format!(
+                    "disconnect handle {handle:#06x} failed with status {status:#04x}"
+                )));
             }
             return Ok(());
         }
@@ -355,6 +448,7 @@ impl<T: Read + Write> HciController<T> {
     /// a real peer's own fragmented sends are still received and
     /// reassembled correctly by [`Self::read_l2cap_pdu`].
     pub fn send_acl_data(&mut self, handle: u16, payload: &[u8]) -> Result<(), SerialDriverError> {
+        validate_handle(handle)?;
         let len: u16 = payload.len().try_into().map_err(|_| {
             SerialDriverError::Malformed(format!(
                 "ACL payload {} bytes exceeds the 16-bit Data Total Length field",
@@ -380,6 +474,7 @@ impl<T: Read + Write> HciController<T> {
         for _ in 0..MAX_SKIPPED_PACKETS {
             let packet_type = self.read_byte()?;
             if packet_type != PACKET_ACL_DATA {
+                self.skip_non_matching_packet(packet_type)?;
                 continue;
             }
             let b0 = self.read_byte()?;
@@ -407,6 +502,7 @@ impl<T: Read + Write> HciController<T> {
     /// fragment." ACL traffic for a different connection handle is
     /// skipped rather than treated as an error.
     pub fn read_l2cap_pdu(&mut self, expected_handle: u16) -> Result<Vec<u8>, SerialDriverError> {
+        validate_handle(expected_handle)?;
         let mut buf: Vec<u8> = Vec::new();
         let mut target_len: Option<usize> = None;
 
@@ -446,11 +542,16 @@ impl<T: Read + Write> HciController<T> {
                 }
             }
 
-            if let Some(target) = target_len
-                && buf.len() >= target
-            {
-                buf.truncate(target);
-                return Ok(buf);
+            if let Some(target) = target_len {
+                if buf.len() > target {
+                    return Err(SerialDriverError::Malformed(format!(
+                        "L2CAP PDU reassembly overflow: expected {target} bytes, got {}",
+                        buf.len()
+                    )));
+                }
+                if buf.len() == target {
+                    return Ok(buf);
+                }
             }
         }
         Err(SerialDriverError::Malformed(
@@ -505,12 +606,57 @@ mod tests {
 
     #[test]
     fn read_event_gives_up_after_too_many_non_event_packets() {
-        let noise = vec![PACKET_COMMAND; (MAX_SKIPPED_PACKETS + 1) as usize];
+        let one_acl = acl_packet(
+            0x0042,
+            ACL_PB_START,
+            &[PACKET_EVENT, EVENT_COMMAND_COMPLETE, 0],
+        );
+        let mut noise = Vec::new();
+        for _ in 0..=MAX_SKIPPED_PACKETS {
+            noise.extend_from_slice(&one_acl);
+        }
         let mut hci = HciController::new(MockTransport::new(&noise));
         assert!(matches!(
             hci.read_event(),
             Err(SerialDriverError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn read_event_rejects_unknown_h4_packet_type() {
+        let mut hci = HciController::new(MockTransport::new(&[0xFF]));
+        assert!(matches!(
+            hci.read_event(),
+            Err(SerialDriverError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn read_event_skips_preceding_acl_packet_containing_event_type_bytes_in_payload() {
+        // Without draining the ACL packet's body, the embedded 0x04
+        // (PACKET_EVENT) inside its payload would be mistaken for a real
+        // Command Complete event with status 0x99.
+        let spoof = acl_packet(
+            0x0042,
+            ACL_PB_START,
+            &[PACKET_EVENT, EVENT_COMMAND_COMPLETE, 4, 1, 0x03, 0x0C, 0x99],
+        );
+        let mut inbound = spoof;
+        inbound.extend_from_slice(&command_complete(OPCODE_RESET, 0x00));
+        let mut hci = HciController::new(MockTransport::new(&inbound));
+        assert_eq!(hci.reset().unwrap(), 0x00);
+    }
+
+    #[test]
+    fn read_l2cap_pdu_skips_interleaved_hci_events_containing_acl_type_bytes() {
+        let pdu = l2cap_pdu(0x0040, b"a longer payload split across fragments");
+        let (first, rest) = pdu.split_at(10);
+        let mut inbound = acl_packet(0x0042, ACL_PB_START, first);
+        // Event whose opcode (0x0202) and status (0x02) contain PACKET_ACL_DATA bytes.
+        inbound.extend_from_slice(&command_complete(0x0202, 0x02));
+        inbound.extend_from_slice(&acl_packet(0x0042, ACL_PB_CONT, rest));
+        let mut hci = HciController::new(MockTransport::new(&inbound));
+        assert_eq!(hci.read_l2cap_pdu(0x0042).unwrap(), pdu);
     }
 
     #[test]
@@ -731,5 +877,82 @@ mod tests {
     #[test]
     fn bdaddr_display_reverses_wire_order() {
         assert_eq!(PEER.to_string(), "06:05:04:03:02:01");
+    }
+
+    #[test]
+    fn disconnect_fails_on_nonzero_status() {
+        let mut inbound = vec![PACKET_EVENT, EVENT_DISCONNECTION_COMPLETE, 4, 0x12];
+        inbound.extend_from_slice(&0x0042u16.to_le_bytes());
+        inbound.push(0x16);
+        let mut hci = HciController::new(MockTransport::new(&inbound));
+        assert!(matches!(
+            hci.disconnect(0x0042, REASON_REMOTE_USER_TERMINATED),
+            Err(SerialDriverError::CommandFailed(_))
+        ));
+    }
+
+    #[test]
+    fn connect_ignores_non_acl_connection_complete() {
+        let mut non_acl = vec![PACKET_EVENT, EVENT_CONNECTION_COMPLETE, 11, 0x00];
+        non_acl.extend_from_slice(&0x0099u16.to_le_bytes());
+        non_acl.extend_from_slice(&PEER.0);
+        non_acl.push(0x00); // SCO link_type
+        non_acl.push(0x00);
+
+        let mut acl = vec![PACKET_EVENT, EVENT_CONNECTION_COMPLETE, 11, 0x00];
+        acl.extend_from_slice(&0x0042u16.to_le_bytes());
+        acl.extend_from_slice(&PEER.0);
+        acl.push(LINK_TYPE_ACL);
+        acl.push(0x00);
+
+        let mut inbound = non_acl;
+        inbound.extend_from_slice(&acl);
+        let mut hci = HciController::new(MockTransport::new(&inbound));
+        assert_eq!(
+            hci.wait_for_connection_complete(PEER, OPCODE_CREATE_CONNECTION)
+                .unwrap(),
+            0x0042
+        );
+    }
+
+    #[test]
+    fn read_l2cap_pdu_rejects_oversized_reassembly() {
+        let mut first_header = 2u16.to_le_bytes().to_vec();
+        first_header.extend_from_slice(&0x0040u16.to_le_bytes());
+        first_header.extend_from_slice(b"abcde"); // 5 bytes > declared 2
+        let inbound = acl_packet(0x0042, super::ACL_PB_START, &first_header);
+        let mut hci = HciController::new(MockTransport::new(&inbound));
+        assert!(matches!(
+            hci.read_l2cap_pdu(0x0042),
+            Err(SerialDriverError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_handle_exceeding_12_bits() {
+        let mut hci = HciController::new(MockTransport::new(&[]));
+        assert!(matches!(
+            hci.send_acl_data(0x1000, b"hi"),
+            Err(SerialDriverError::Malformed(_))
+        ));
+        assert!(matches!(
+            hci.disconnect(0x1000, REASON_REMOTE_USER_TERMINATED),
+            Err(SerialDriverError::Malformed(_))
+        ));
+        assert!(matches!(
+            hci.read_l2cap_pdu(0x1000),
+            Err(SerialDriverError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn create_connection_fails_early_on_nonzero_command_status() {
+        let mut pkt = vec![PACKET_EVENT, EVENT_COMMAND_STATUS, 4, 0x0C, 1];
+        pkt.extend_from_slice(&OPCODE_CREATE_CONNECTION.to_le_bytes());
+        let mut hci = HciController::new(MockTransport::new(&pkt));
+        assert!(matches!(
+            hci.create_connection(PEER, ACL_PACKET_TYPE_ANY, PAGE_SCAN_REPETITION_MODE_R1),
+            Err(SerialDriverError::CommandFailed(_))
+        ));
     }
 }

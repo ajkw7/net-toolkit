@@ -63,12 +63,23 @@ pub enum LongPacketType {
 }
 
 impl LongPacketType {
-    fn from_bits(bits: u8) -> Self {
-        match bits & 0b11 {
-            0 => Self::Initial,
-            1 => Self::ZeroRtt,
-            2 => Self::Handshake,
-            _ => Self::Retry,
+    fn from_bits(bits: u8, version: u32) -> Self {
+        const QUIC_V2: u32 = 0x6b33_43cf;
+        if version == QUIC_V2 {
+            // RFC 9369 §3.2: v2 rotates long-header packet types by +1 mod 4.
+            match bits & 0b11 {
+                0 => Self::Retry,
+                1 => Self::Initial,
+                2 => Self::ZeroRtt,
+                _ => Self::Handshake,
+            }
+        } else {
+            match bits & 0b11 {
+                0 => Self::Initial,
+                1 => Self::ZeroRtt,
+                2 => Self::Handshake,
+                _ => Self::Retry,
+            }
         }
     }
 
@@ -124,11 +135,16 @@ pub enum QuicPacket {
 pub fn parse_header(payload: &[u8], dcid_len: Option<u8>) -> Option<QuicPacket> {
     let first = *payload.first()?;
 
-    if first & FIXED_BIT == 0 {
-        return None;
-    }
-
     if first & HEADER_FORM_LONG == 0 {
+        if first & FIXED_BIT == 0 {
+            return None;
+        }
+        // RFC 9000 §17.3.1 / RFC 9001 §5.4.2: a 1-RTT packet carries at least
+        // 1 flags byte + DCID + >=1 packet-number byte + 16-byte AEAD tag.
+        let min_len = 1 + usize::from(dcid_len.unwrap_or(0)) + 17;
+        if payload.len() < min_len {
+            return None;
+        }
         let dcid = dcid_len.and_then(|len| payload.get(1..1 + usize::from(len)));
         return Some(QuicPacket::Short {
             dcid: dcid.map(<[u8]>::to_vec),
@@ -136,16 +152,23 @@ pub fn parse_header(payload: &[u8], dcid_len: Option<u8>) -> Option<QuicPacket> 
     }
 
     let version = read_be_u32(payload, 1)?;
-
-    let (dcid, next) = read_connection_id(payload, 5)?;
-    let (scid, _) = read_connection_id(payload, next)?;
-
     if version == 0 {
+        // RFC 9000 §17.2.1: Version Negotiation does not require the Fixed Bit
+        // and allows connection ID lengths up to 255.
+        let (dcid, next) = read_connection_id_with_max(payload, 5, usize::from(u8::MAX))?;
+        let (scid, _) = read_connection_id_with_max(payload, next, usize::from(u8::MAX))?;
         return Some(QuicPacket::VersionNegotiation { dcid, scid });
     }
 
+    if first & FIXED_BIT == 0 {
+        return None;
+    }
+
+    let (dcid, next) = read_connection_id_with_max(payload, 5, MAX_CONNECTION_ID_LEN)?;
+    let (scid, _) = read_connection_id_with_max(payload, next, MAX_CONNECTION_ID_LEN)?;
+
     Some(QuicPacket::Long {
-        packet_type: LongPacketType::from_bits(first >> 4),
+        packet_type: LongPacketType::from_bits(first >> 4, version),
         version,
         dcid,
         scid,
@@ -155,9 +178,13 @@ pub fn parse_header(payload: &[u8], dcid_len: Option<u8>) -> Option<QuicPacket> 
 /// Reads one length-prefixed connection ID starting at `payload[offset]`
 /// (a 1-byte length followed by that many bytes), returning the ID and
 /// the offset of the byte just past it.
-fn read_connection_id(payload: &[u8], offset: usize) -> Option<(Vec<u8>, usize)> {
+fn read_connection_id_with_max(
+    payload: &[u8],
+    offset: usize,
+    max_len: usize,
+) -> Option<(Vec<u8>, usize)> {
     let len = usize::from(*payload.get(offset)?);
-    if len > MAX_CONNECTION_ID_LEN {
+    if len > max_len {
         return None;
     }
     let start = offset + 1;
@@ -190,7 +217,7 @@ fn read_varint(payload: &[u8], offset: usize) -> Option<(u64, usize)> {
 /// Length exceeding what's left in `payload`).
 fn initial_pn_offset_and_length(payload: &[u8], after_scid: usize) -> Option<(usize, usize)> {
     let (token_len, after_token_len) = read_varint(payload, after_scid)?;
-    let after_token = after_token_len + usize::try_from(token_len).ok()?;
+    let after_token = after_token_len.checked_add(usize::try_from(token_len).ok()?)?;
     let (length, pn_offset) = read_varint(payload, after_token)?;
     let length = usize::try_from(length).ok()?;
     if pn_offset.checked_add(length)? > payload.len() {
@@ -339,6 +366,11 @@ impl Tracker {
         self.flow_to_connection
             .retain(|_, (key, _)| !stale.contains(key));
         self.cids.retain(|_, (key, _)| !stale.contains(key));
+        self.cid_lens = self
+            .cids
+            .keys()
+            .filter_map(|cid| u8::try_from(cid.len()).ok())
+            .collect();
         self.last_seen.retain(|key, _| !stale.contains(key));
         self.warned_connections_full = false;
         self.warned_cids_full = false;
@@ -427,16 +459,18 @@ impl QuicConnectionTracker {
         } else {
             state.scid_len_b = Some(len);
         }
-        if tracker.cids.len() < MAX_TRACKED_CIDS || tracker.cids.contains_key(scid) {
-            tracker.cids.insert(scid.to_vec(), (key, src_is_a));
-        } else if !tracker.warned_cids_full {
-            tracker.warned_cids_full = true;
-            log::warn!(
-                "QUIC connection-ID tracker at capacity ({MAX_TRACKED_CIDS} entries); \
-                 new connection IDs won't be recognized after a future migration"
-            );
+        if !scid.is_empty() {
+            if tracker.cids.len() < MAX_TRACKED_CIDS || tracker.cids.contains_key(scid) {
+                tracker.cids.insert(scid.to_vec(), (key, src_is_a));
+                tracker.cid_lens.insert(len);
+            } else if !tracker.warned_cids_full {
+                tracker.warned_cids_full = true;
+                log::warn!(
+                    "QUIC connection-ID tracker at capacity ({MAX_TRACKED_CIDS} entries); \
+                     new connection IDs won't be recognized after a future migration"
+                );
+            }
         }
-        tracker.cid_lens.insert(len);
     }
 
     /// The Destination Connection ID length a short-header packet from
@@ -485,7 +519,10 @@ impl QuicConnectionTracker {
         let now = Instant::now();
         let mut tracker = self.lock();
         tracker.sweep_if_due(now);
-        let lens: Vec<u8> = tracker.cid_lens.iter().copied().collect();
+        if tracker.flow_to_connection.contains_key(&flow) {
+            return None;
+        }
+        let lens: Vec<u8> = tracker.cid_lens.iter().rev().copied().collect();
         for len in lens {
             let Some(candidate) = payload.get(1..1 + usize::from(len)) else {
                 continue;
@@ -502,9 +539,7 @@ impl QuicConnectionTracker {
                 } else {
                     cid_owner_is_a
                 };
-                if tracker.flow_to_connection.len() < MAX_CONNECTIONS
-                    || tracker.flow_to_connection.contains_key(&flow)
-                {
+                if tracker.flow_to_connection.len() < MAX_CONNECTIONS {
                     tracker
                         .flow_to_connection
                         .insert(flow, (key, flow_a_is_role_a));
@@ -517,10 +552,8 @@ impl QuicConnectionTracker {
     }
 
     /// Records `dcid` as this connection's client Initial DCID — see
-    /// [`ConnectionState::client_initial_dcid`]. Idempotent: the value
-    /// can't legitimately change mid-connection short of a Retry (which
-    /// this tracker doesn't distinguish), so the first confirmed value
-    /// wins rather than being overwritten by a later, possibly-spurious one.
+    /// [`ConnectionState::client_initial_dcid`]. Overwrites any prior value
+    /// so a client Initial re-sent after Retry updates the remembered DCID.
     fn record_client_initial_dcid(
         &self,
         src: IpAddr,
@@ -537,9 +570,9 @@ impl QuicConnectionTracker {
             return; // at MAX_CONNECTIONS capacity; see Tracker::resolve
         };
         let state = tracker.connections.entry(key).or_default();
-        if state.client_initial_dcid.is_none() {
-            state.client_initial_dcid = Some(dcid.to_vec());
-        }
+        // Update even if previously set so a client Initial re-sent after Retry
+        // updates the remembered Initial DCID.
+        state.client_initial_dcid = Some(dcid.to_vec());
     }
 
     /// This connection's client Initial DCID, if a client Initial packet
@@ -663,16 +696,19 @@ pub fn handle_quic(
         None => return false,
     };
 
-    // Version Negotiation deliberately excluded: it aborts the connection
-    // attempt rather than establishing one, so its `scid` doesn't predict
-    // any future short-header packet's DCID like a genuine
-    // Initial/0-RTT/Handshake/Retry packet's does.
-    if let QuicPacket::Long { scid, .. } = &packet {
+    // Version Negotiation and Retry deliberately excluded: neither
+    // establishes a 1-RTT DCID (after Retry the server picks a fresh SCID).
+    if let QuicPacket::Long {
+        packet_type, scid, ..
+    } = &packet
+        && *packet_type != LongPacketType::Retry
+    {
         tracker.record_scid_len(src, sport, dst, dport, scid);
     }
 
     let decrypted_initial = if let QuicPacket::Long {
         packet_type: LongPacketType::Initial,
+        version: 1,
         dcid,
         scid,
         ..
@@ -816,16 +852,19 @@ mod tests {
 
     #[test]
     fn short_header_without_a_known_dcid_len_reports_no_connection_id() {
-        let packet = vec![FIXED_BIT | 0x01, 0xAA, 0xBB, 0xCC];
+        let mut packet = vec![FIXED_BIT | 0x01, 0xAA, 0xBB, 0xCC];
+        packet.extend_from_slice(&[0u8; 17]);
         assert_eq!(
             parse_header(&packet, None),
             Some(QuicPacket::Short { dcid: None })
         );
+        assert_eq!(parse_header(&[FIXED_BIT | 0x01], None), None);
     }
 
     #[test]
     fn short_header_with_a_known_dcid_len_extracts_it() {
-        let packet = vec![FIXED_BIT | 0x01, 0xAA, 0xBB, 0xCC, 0xDD];
+        let mut packet = vec![FIXED_BIT | 0x01, 0xAA, 0xBB, 0xCC];
+        packet.extend_from_slice(&[0u8; 17]);
         assert_eq!(
             parse_header(&packet, Some(3)),
             Some(QuicPacket::Short {
@@ -835,12 +874,9 @@ mod tests {
     }
 
     #[test]
-    fn short_header_with_a_known_dcid_len_longer_than_the_packet_reports_no_connection_id() {
+    fn short_header_with_a_known_dcid_len_longer_than_the_packet_returns_none() {
         let packet = vec![FIXED_BIT | 0x01, 0xAA, 0xBB];
-        assert_eq!(
-            parse_header(&packet, Some(8)),
-            Some(QuicPacket::Short { dcid: None })
-        );
+        assert_eq!(parse_header(&packet, Some(8)), None);
     }
 
     #[test]
@@ -1066,7 +1102,7 @@ mod tests {
 
         let mut migrated_short = vec![FIXED_BIT | 0x01];
         migrated_short.extend_from_slice(&[0xAA; 6]); // the server's announced scid
-        migrated_short.extend_from_slice(&[0xBB; 4]);
+        migrated_short.extend_from_slice(&[0xBB; 17]);
         let migrated_port = 61234; // a new source port, not the original 51234
         assert!(handle_quic(
             Endpoints {
@@ -1134,7 +1170,7 @@ mod tests {
 
         let mut client_short = vec![FIXED_BIT | 0x01];
         client_short.extend_from_slice(&[0xAA; 6]); // dcid: the server's announced scid
-        client_short.extend_from_slice(&[0xBB; 4]); // stand-in for the rest of the packet
+        client_short.extend_from_slice(&[0xBB; 17]); // stand-in for PN + AEAD tag
         assert!(handle_quic(
             Endpoints {
                 src: client,
@@ -1270,5 +1306,96 @@ mod tests {
             "020304",
         ));
         assert_eq!(server_plaintext, expected_server_payload); // 117 (Length) - 2 (pn) - 16 (tag) = 99
+    }
+
+    #[test]
+    fn initial_pn_offset_and_length_rejects_overflowing_token_length_without_panicking() {
+        // 8-byte QUIC varint encoding the max 62-bit value (0x3FFF_FFFF_FFFF_FFFF).
+        let payload = [0xFFu8; 8];
+        assert_eq!(initial_pn_offset_and_length(&payload, 0), None);
+    }
+
+    #[test]
+    fn empty_scid_does_not_hijack_unrelated_short_header_packets() {
+        let tracker = QuicConnectionTracker::new();
+        let client: IpAddr = "192.0.2.1".parse().unwrap();
+        let server: IpAddr = "192.0.2.2".parse().unwrap();
+        tracker.record_scid_len(client, 50000, server, 443, &[]);
+
+        let other_a: IpAddr = "198.51.100.1".parse().unwrap();
+        let other_b: IpAddr = "198.51.100.2".parse().unwrap();
+        let short_pkt = [0x40u8, 1, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(
+            tracker.recover_migrated_dcid(other_a, 12345, other_b, 443, &short_pkt),
+            None
+        );
+    }
+
+    #[test]
+    fn version_negotiation_allows_zero_fixed_bit_and_v2_decodes_packet_types() {
+        // Long header with fixed bit = 0, version = 0 (Version Negotiation).
+        let vn = [0x80, 0, 0, 0, 0, 4, 1, 2, 3, 4, 4, 5, 6, 7, 8, 0, 0, 0, 1];
+        assert!(matches!(
+            parse_header(&vn, None),
+            Some(QuicPacket::VersionNegotiation { .. })
+        ));
+
+        // QUIC v2 (0x6b3343cf) Initial has bits 0b01 (0xd0) and Retry has bits 0b00 (0xc0).
+        let v2_initial = [0xd0, 0x6b, 0x33, 0x43, 0xcf, 0, 0];
+        assert!(matches!(
+            parse_header(&v2_initial, None),
+            Some(QuicPacket::Long {
+                packet_type: LongPacketType::Initial,
+                version: 0x6b33_43cf,
+                ..
+            })
+        ));
+        let v2_retry = [0xc0, 0x6b, 0x33, 0x43, 0xcf, 0, 0];
+        assert!(matches!(
+            parse_header(&v2_retry, None),
+            Some(QuicPacket::Long {
+                packet_type: LongPacketType::Retry,
+                version: 0x6b33_43cf,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn recover_migrated_dcid_does_not_hijack_existing_flow_and_retry_scid_not_recorded() {
+        let tracker = QuicConnectionTracker::new();
+        let c_ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let s_ip: IpAddr = "198.51.100.1".parse().unwrap();
+
+        // Record an unrelated connection with CID [0xaa, 0xbb, 0xcc, 0xdd].
+        let other_a: IpAddr = "192.0.2.9".parse().unwrap();
+        tracker.record_scid_len(other_a, 1111, s_ip, 443, &[0xaa, 0xbb, 0xcc, 0xdd]);
+
+        // Establish flow (c_ip:2222 -> s_ip:443) via client SCID [1, 2, 3, 4],
+        // so flow_to_connection already contains this 4-tuple even though
+        // server SCID length is still None.
+        tracker.record_scid_len(c_ip, 2222, s_ip, 443, &[1, 2, 3, 4]);
+        let mut short_pkt = vec![FIXED_BIT | 0x01, 0xaa, 0xbb, 0xcc, 0xdd];
+        short_pkt.extend_from_slice(&[0u8; 17]);
+        assert_eq!(
+            tracker.recover_migrated_dcid(c_ip, 2222, s_ip, 443, &short_pkt),
+            None
+        );
+
+        // A Retry packet must not pollute dcid_len_for / cid_lens.
+        let retry_pkt = [0xf0, 0, 0, 0, 1, 2, 1, 2, 4, 9, 9, 9, 9];
+        let args = test_args();
+        let stats = Arc::new(Stats::new());
+        let retry_ep = Endpoints {
+            src: "198.51.100.2".parse().unwrap(),
+            dst: "192.0.2.50".parse().unwrap(),
+            sport: 443,
+            dport: 5555,
+        };
+        assert!(handle_quic(retry_ep, &retry_pkt, &args, &stats, &tracker));
+        assert_eq!(
+            tracker.dcid_len_for(retry_ep.dst, retry_ep.dport, retry_ep.src, retry_ep.sport),
+            None
+        );
     }
 }

@@ -47,6 +47,14 @@ MAX_RESOURCE_SIZE = int(
 # is the only cap on how many a peer can open.
 MAX_CONCURRENT_LINKS = int(os.environ.get("NETFT_MAX_CONCURRENT_LINKS", "32"))
 
+for _name, _val in (
+    ("CHUNK_SIZE", CHUNK_SIZE),
+    ("MAX_RESOURCE_SIZE", MAX_RESOURCE_SIZE),
+    ("MAX_CONCURRENT_LINKS", MAX_CONCURRENT_LINKS),
+):
+    if _val < 1:
+        raise ValueError(f"{_name} must be >= 1, got {_val}")
+
 # Retry count/interval for the sender's "did you actually finish?"
 # file_check request (bridge._on_file_check) after every chunk it sent
 # was acknowledged — an ack alone doesn't prove the receiver's own

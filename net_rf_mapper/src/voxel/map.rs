@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write as _};
+use std::io::{BufReader, BufWriter, Read as _, Write as _};
 use std::path::Path;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -19,7 +19,9 @@ pub const MAX_DBM: f32 = -30.0;
 /// poll of an untrusted external file), so a corrupted or
 /// runaway-growing file can't force unbounded allocation or parsing.
 const MAX_CSV_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CSV_ROWS: usize = 1_000_000;
+const MAX_VOXELS: usize = 1_000_000;
 
 /// A signal strength in dBm, always within `[MIN_DBM, MAX_DBM]`.
 ///
@@ -297,8 +299,17 @@ impl VoxelMap {
     /// Duplicate coordinates in the file collapse to their last entry,
     /// same as calling [`VoxelMap::push`] repeatedly.
     pub fn load_from_file(path: impl AsRef<Path>) -> Result<Self, VoxelMapError> {
+        let path = path.as_ref();
+        let len = std::fs::metadata(path)?.len();
+        if len > MAX_JSON_BYTES {
+            return Err(VoxelMapError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("JSON file too large ({len} bytes, max {MAX_JSON_BYTES})"),
+            )));
+        }
         let file = File::open(path)?;
-        serde_json::from_reader(BufReader::new(file)).map_err(VoxelMapError::Decode)
+        let limited = BufReader::new(file).take(MAX_JSON_BYTES + 1);
+        serde_json::from_reader(limited).map_err(VoxelMapError::Decode)
     }
 
     /// Reads voxels from a CSV file with columns `x,y,z,strength_dbm`
@@ -324,16 +335,29 @@ impl VoxelMap {
         path: impl AsRef<Path>,
         header: CsvHeader,
     ) -> Result<Self, VoxelMapError> {
-        let path = path.as_ref();
+        let file = File::open(path.as_ref())?;
+        let len = file.metadata()?.len();
+        Self::load_from_csv_file(file, len, header)
+    }
 
-        let len = std::fs::metadata(path)?.len();
+    pub(crate) fn load_from_csv_file(
+        file: File,
+        len: u64,
+        header: CsvHeader,
+    ) -> Result<Self, VoxelMapError> {
         if len > MAX_CSV_BYTES {
             return Err(VoxelMapError::Csv(format!(
                 "file too large ({len} bytes, max {MAX_CSV_BYTES})"
             )));
         }
 
-        let contents = std::fs::read_to_string(path)?;
+        let mut contents = String::with_capacity(len as usize);
+        file.take(MAX_CSV_BYTES + 1).read_to_string(&mut contents)?;
+        if contents.len() as u64 > MAX_CSV_BYTES {
+            return Err(VoxelMapError::Csv(format!(
+                "file too large (>{MAX_CSV_BYTES} bytes)"
+            )));
+        }
         let mut map = VoxelMap::new();
         let mut seen_first_line = false;
 
@@ -345,13 +369,16 @@ impl VoxelMap {
                 )));
             }
 
-            let line = raw_line.trim();
+            let mut line = raw_line.trim();
+            let is_first_line = !seen_first_line;
+            if is_first_line {
+                line = line.strip_prefix('\u{feff}').unwrap_or(line).trim();
+            }
 
             if line.is_empty() {
                 continue;
             }
 
-            let is_first_line = !seen_first_line;
             seen_first_line = true;
 
             if is_first_line && header.line_is_header(line) {
@@ -442,9 +469,13 @@ fn parse_csv_row(line: &str) -> Result<Voxel, String> {
             .map_err(|_| format!("invalid {name} value {field:?}"))
     };
     let parse_f32 = |field: &str, name: &str| {
-        field
+        let val = field
             .parse::<f32>()
-            .map_err(|_| format!("invalid {name} value {field:?}"))
+            .map_err(|_| format!("invalid {name} value {field:?}"))?;
+        if !val.is_finite() {
+            return Err(format!("non-finite {name} value {field:?}"));
+        }
+        Ok(val)
     };
 
     let x = parse_i32(x, "x")?;
@@ -468,14 +499,35 @@ impl Serialize for VoxelMap {
 
 impl<'de> Deserialize<'de> for VoxelMap {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let voxels = Vec::<Voxel>::deserialize(deserializer)?;
-        let mut map = VoxelMap::new();
+        struct VoxelMapVisitor;
 
-        for voxel in voxels {
-            map.push(voxel);
+        impl<'de> serde::de::Visitor<'de> for VoxelMapVisitor {
+            type Value = VoxelMap;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON array of Voxel entries")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut map = VoxelMap::new();
+                let mut count = 0usize;
+                while let Some(voxel) = seq.next_element::<Voxel>()? {
+                    count += 1;
+                    if count > MAX_VOXELS {
+                        return Err(serde::de::Error::custom(format!(
+                            "too many voxels in JSON map (max {MAX_VOXELS})"
+                        )));
+                    }
+                    map.push(voxel);
+                }
+                Ok(map)
+            }
         }
 
-        Ok(map)
+        deserializer.deserialize_seq(VoxelMapVisitor)
     }
 }
 
@@ -694,5 +746,44 @@ mod tests {
         std::fs::remove_file(&path).ok();
 
         assert!(matches!(result, Err(VoxelMapError::Csv(_))));
+    }
+
+    #[test]
+    fn load_from_csv_rejects_non_finite_strength_and_strips_utf8_bom() {
+        let path_nan =
+            std::env::temp_dir().join(format!("net_rf_mapper_test_nan_{}.csv", std::process::id()));
+        std::fs::write(&path_nan, "0,0,0,NaN\n").unwrap();
+        assert!(matches!(
+            VoxelMap::load_from_csv(&path_nan),
+            Err(VoxelMapError::Csv(_))
+        ));
+        std::fs::remove_file(&path_nan).ok();
+
+        let path_bom =
+            std::env::temp_dir().join(format!("net_rf_mapper_test_bom_{}.csv", std::process::id()));
+        std::fs::write(&path_bom, "\u{feff}1,2,3,-55\n").unwrap();
+        let map = VoxelMap::load_from_csv_with_header(&path_bom, CsvHeader::Auto).unwrap();
+        std::fs::remove_file(&path_bom).ok();
+        assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn streaming_json_deserializer_round_trips_and_handles_empty() {
+        let map: VoxelMap = serde_json::from_str("[]").unwrap();
+        assert!(map.is_empty());
+
+        let mut src = VoxelMap::new();
+        src.push(Voxel::new(VoxelCoord::new(1, 2, 3), -60.0));
+        let json = serde_json::to_string(&src).unwrap();
+        let decoded: VoxelMap = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(
+            decoded
+                .get(VoxelCoord::new(1, 2, 3))
+                .unwrap()
+                .strength()
+                .dbm(),
+            -60.0
+        );
     }
 }

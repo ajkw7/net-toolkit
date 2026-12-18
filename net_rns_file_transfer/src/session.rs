@@ -128,18 +128,18 @@ impl Session {
 
         self.sender = Some(sender);
 
-        for event in pending {
-            self.dispatch(&event);
-        }
-
-        // Only through the sender, not the full `dispatch`: if a receiver
-        // is already attached, its own `attach_receiver` does its own
-        // targeted replay of this same list. Going through `dispatch`
-        // here would hand each event to that receiver a second time,
-        // e.g. re-sending an already-decided accept/reject to the bridge.
+        // Replay session-level startup events first, then events captured
+        // during Sender::open_link's handshake.
         for event in &self.pending_events {
             if let Some(sender) = self.sender.as_mut() {
                 sender.on_event(event);
+            }
+        }
+
+        for event in pending {
+            self.dispatch(&event);
+            if self.receiver.is_none() {
+                self.pending_events.push(event);
             }
         }
         Ok(())
@@ -186,7 +186,10 @@ impl Session {
             if let Some(receiver) = self.receiver.as_mut()
                 && let Some(path) = receiver.on_event(&mut self.bridge, event)
             {
-                log::info!("saved incoming file to {path}");
+                log::info!(
+                    "saved incoming file to {}",
+                    crate::progress::sanitize_for_terminal(&path)
+                );
             }
         }
         Ok(())
@@ -233,7 +236,7 @@ impl Session {
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     if auto_reconnect {
-                        self.reconnect()?;
+                        self.reconnect(&running)?;
                     } else {
                         return Err(FtError::Protocol(
                             "bridge process exited unexpectedly".to_string(),
@@ -262,7 +265,9 @@ impl Session {
     /// in `rns_bridge`), so `identity_hash`/`destination_hash` come back
     /// unchanged — a peer that already has this session's destination
     /// hash doesn't need to be told about the reconnect.
-    fn reconnect(&mut self) -> Result<()> {
+    fn reconnect(&mut self, running: &AtomicBool) -> Result<()> {
+        self.bridge.shutdown();
+        self.pending_events.clear();
         if let Some(sender) = self.sender.as_mut() {
             sender.mark_disconnected();
         }
@@ -272,15 +277,27 @@ impl Session {
 
         let mut last_err = None;
         for attempt in 0..RECONNECT_ATTEMPTS {
+            if !running.load(Ordering::SeqCst) {
+                return Err(FtError::Protocol(
+                    "session stopped during reconnect".to_string(),
+                ));
+            }
             if attempt > 0 {
                 std::thread::sleep(RECONNECT_INTERVAL);
+                if !running.load(Ordering::SeqCst) {
+                    return Err(FtError::Protocol(
+                        "session stopped during reconnect".to_string(),
+                    ));
+                }
             }
             match spawn_and_wait_ready(&self.net_dir) {
                 Ok(ready) => {
                     self.bridge = ready.bridge;
                     self.identity_hash = ready.identity_hash;
                     self.destination_hash = ready.destination_hash;
-                    self.pending_events = ready.pending_events;
+                    for event in &ready.pending_events {
+                        self.dispatch(event);
+                    }
                     log::info!("reconnected to a fresh bridge process");
                     return Ok(());
                 }
@@ -303,7 +320,10 @@ impl Session {
         if let Some(receiver) = self.receiver.as_mut()
             && let Some(path) = receiver.on_event(&mut self.bridge, event)
         {
-            log::info!("saved incoming file to {path}");
+            log::info!(
+                "saved incoming file to {}",
+                crate::progress::sanitize_for_terminal(&path)
+            );
         }
     }
 }

@@ -73,9 +73,12 @@ pub fn run(args: Args) -> Result<()> {
     let running = Arc::new(AtomicBool::new(true));
     {
         let running = running.clone();
-        ctrlc::set_handler(move || {
+        match ctrlc::set_handler(move || {
             running.store(false, Ordering::SeqCst);
-        })?;
+        }) {
+            Ok(()) | Err(ctrlc::Error::MultipleHandlers) => {}
+            Err(err) => return Err(err.into()),
+        }
     }
 
     let mut engine = CaptureEngine::new(

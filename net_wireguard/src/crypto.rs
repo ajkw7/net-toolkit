@@ -20,6 +20,7 @@ use chacha20poly1305::aead::array::Array;
 use chacha20poly1305::aead::{Aead as _, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, XChaCha20Poly1305};
 use digest::{Digest, KeyInit, Mac as _, consts::U16};
+use zeroize::Zeroizing;
 
 /// BLAKE2s's block size (RFC 7693 §3, and confirmed directly in the
 /// `blake2` crate's own macro instantiation for `Blake2sVarCore`) —
@@ -51,7 +52,7 @@ pub fn mac(key: &[u8], data: &[u8]) -> [u8; 16] {
 /// from. Distinct from [`mac2`]'s native-keyed-hash construction — see
 /// the module docs for why this isn't the `hmac` crate.
 fn hmac(key: &[u8], input: &[u8]) -> [u8; 32] {
-    let mut key_block = [0u8; BLAKE2S_BLOCK_LEN];
+    let mut key_block = Zeroizing::new([0u8; BLAKE2S_BLOCK_LEN]);
     if key.len() > BLAKE2S_BLOCK_LEN {
         let hashed: [u8; 32] = Blake2s256::digest(key).into();
         if let Some(dst) = key_block.get_mut(..32) {
@@ -61,22 +62,22 @@ fn hmac(key: &[u8], input: &[u8]) -> [u8; 32] {
         dst.copy_from_slice(key);
     }
 
-    let mut ipad = key_block;
-    let mut opad = key_block;
-    for byte in &mut ipad {
+    let mut ipad = Zeroizing::new(*key_block);
+    let mut opad = Zeroizing::new(*key_block);
+    for byte in ipad.iter_mut() {
         *byte ^= 0x36;
     }
-    for byte in &mut opad {
+    for byte in opad.iter_mut() {
         *byte ^= 0x5c;
     }
 
     let mut inner = Blake2s256::new();
-    inner.update(ipad);
+    inner.update(*ipad);
     inner.update(input);
     let inner_hash = inner.finalize();
 
     let mut outer = Blake2s256::new();
-    outer.update(opad);
+    outer.update(*opad);
     outer.update(inner_hash);
     outer.finalize().into()
 }
@@ -106,12 +107,12 @@ pub fn kdf3(key: &[u8], input: &[u8]) -> ([u8; 32], [u8; 32], [u8; 32]) {
 /// via the `hkdf` crate — see the module docs) since `N` is always a
 /// small compile-time constant (1..=3), so this loop is trivially bounded.
 fn kdf<const N: usize>(key: &[u8], input: &[u8]) -> [[u8; 32]; N] {
-    let t0 = hmac(key, input);
+    let t0 = Zeroizing::new(hmac(key, input));
     let mut out = [[0u8; 32]; N];
     // buf holds `τᵢ₋₁ ‖ i`: 32 bytes of the previous output plus a
     // 1-byte counter, or just the 1-byte counter for τ1 (i=0 has no
     // previous output to prepend).
-    let mut buf = [0u8; 33];
+    let mut buf = Zeroizing::new([0u8; 33]);
     for i in 0..N {
         #[allow(clippy::cast_possible_truncation)] // i+1 is always 1..=3
         let counter = (i + 1) as u8;
@@ -136,7 +137,7 @@ fn kdf<const N: usize>(key: &[u8], input: &[u8]) -> [[u8; 32]; N] {
         };
         let tau = buf
             .get(..input_len)
-            .map(|slice| hmac(&t0, slice))
+            .map(|slice| hmac(&*t0, slice))
             .unwrap_or_default();
         if let Some(dst) = out.get_mut(i) {
             *dst = tau;

@@ -141,7 +141,7 @@ impl<T: Read + Write> SpinelRcp<T> {
         let mut frame = vec![header];
         frame.extend(pack_uint(cmd));
         frame.extend_from_slice(payload);
-        let framed = hdlc::stuff(&frame);
+        let framed = hdlc::stuff_spinel(&frame);
         self.io.write_all(&framed).map_err(map_io_err)?;
         self.io.flush().map_err(map_io_err)
     }
@@ -153,16 +153,14 @@ impl<T: Read + Write> SpinelRcp<T> {
         self.write_frame(0x80 | tid, cmd, payload)?;
         for _ in 0..MAX_UNRELATED_FRAMES {
             let raw = read_stuffed_frame(&mut self.io)?;
-            let unstuffed = hdlc::unstuff(&raw)?;
+            let unstuffed = hdlc::unstuff_spinel(&raw)?;
             if unstuffed.is_empty() {
                 continue;
             }
-            if *unstuffed
+            let header = *unstuffed
                 .first()
-                .expect("unstuffed.is_empty() checked above")
-                & 0x0F
-                != tid
-            {
+                .expect("unstuffed.is_empty() checked above");
+            if (header & 0xF0) != 0x80 || (header & 0x0F) != tid {
                 continue;
             }
             let rest = unstuffed
@@ -244,7 +242,7 @@ mod tests {
     fn ncp_version_response_frame(tid: u8) -> Vec<u8> {
         let mut payload = vec![0x80 | tid, CMD_PROP_VALUE_IS as u8, PROP_NCP_VERSION as u8];
         payload.extend_from_slice(b"OPENTHREAD/mock\0");
-        hdlc::stuff(&payload)
+        hdlc::stuff_spinel(&payload)
     }
 
     #[test]
@@ -256,7 +254,8 @@ mod tests {
 
     #[test]
     fn get_property_skips_unrelated_tid_notifications() {
-        let mut inbound = hdlc::stuff(&[0x80, CMD_PROP_VALUE_IS as u8, PROP_LAST_STATUS as u8, 0]); // async, tid 0
+        let mut inbound =
+            hdlc::stuff_spinel(&[0x80, CMD_PROP_VALUE_IS as u8, PROP_LAST_STATUS as u8, 0]); // async, tid 0
         inbound.extend_from_slice(&ncp_version_response_frame(1));
         let mut rcp = SpinelRcp::new(MockTransport::new(&inbound));
         assert_eq!(rcp.ncp_version().unwrap(), "OPENTHREAD/mock");
@@ -266,7 +265,7 @@ mod tests {
     fn transact_gives_up_after_too_many_unrelated_frames() {
         let mut inbound = Vec::new();
         for _ in 0..=MAX_UNRELATED_FRAMES {
-            inbound.extend_from_slice(&hdlc::stuff(&[
+            inbound.extend_from_slice(&hdlc::stuff_spinel(&[
                 0x80,
                 CMD_PROP_VALUE_IS as u8,
                 PROP_LAST_STATUS as u8,
@@ -285,7 +284,7 @@ mod tests {
         let mut transport = MockTransport::new(&ncp_version_response_frame(1));
         let mut rcp = SpinelRcp::new(&mut transport);
         rcp.ncp_version().unwrap();
-        let sent = hdlc::unstuff(&transport.outbound).unwrap();
+        let sent = hdlc::unstuff_spinel(&transport.outbound).unwrap();
         assert_eq!(
             sent,
             vec![0x81, CMD_PROP_VALUE_GET as u8, PROP_NCP_VERSION as u8]
@@ -374,10 +373,60 @@ mod tests {
         response.extend(pack_uint(CMD_PROP_VALUE_IS));
         response.extend(pack_uint(property));
         response.extend_from_slice(&[0xAB, 0xCD]);
-        let framed = hdlc::stuff(&response);
+        let framed = hdlc::stuff_spinel(&response);
 
         let mut rcp = SpinelRcp::new(MockTransport::new(&framed));
         let value = rcp.get_property(property).unwrap();
         assert_eq!(value, vec![0xAB, 0xCD]);
+    }
+
+    #[test]
+    fn transact_rejects_bad_spinel_fcs() {
+        let mut framed =
+            hdlc::stuff_spinel(&[0x81, CMD_PROP_VALUE_IS as u8, PROP_NCP_VERSION as u8]);
+        if let Some(b) = framed.get_mut(2) {
+            *b ^= 0xFF;
+        }
+        let mut rcp = SpinelRcp::new(MockTransport::new(&framed));
+        assert!(matches!(
+            rcp.get_property(PROP_NCP_VERSION),
+            Err(SerialDriverError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn write_frame_escapes_xon_xoff_and_vendor_bytes() {
+        let mut transport = MockTransport::new(&[]);
+        {
+            let mut rcp = SpinelRcp::new(&mut transport);
+            rcp.write_frame(1, CMD_PROP_VALUE_GET, &[0x11, 0x13, 0xF8])
+                .unwrap();
+        }
+        let inner = transport
+            .outbound
+            .get(1..transport.outbound.len() - 1)
+            .unwrap();
+        assert!(!inner.iter().any(|b| matches!(b, 0x7E | 0x11 | 0x13 | 0xF8)));
+        let decoded = hdlc::unstuff_spinel(&transport.outbound).unwrap();
+        assert_eq!(decoded.get(2..), Some(&[0x11, 0x13, 0xF8][..]));
+    }
+
+    #[test]
+    fn transact_skips_frame_with_non_spinel_flag_nibble() {
+        let mut inbound = Vec::new();
+        // Header 0x01 has matching TID 1 in low nibble, but high nibble != 0x80.
+        let mut bad_hdr = vec![0x01u8];
+        bad_hdr.extend_from_slice(&pack_uint(CMD_PROP_VALUE_IS));
+        bad_hdr.push(0x00);
+        inbound.extend_from_slice(&hdlc::stuff_spinel(&bad_hdr));
+
+        let mut valid_body = vec![0x81u8];
+        valid_body.extend_from_slice(&pack_uint(CMD_PROP_VALUE_IS));
+        valid_body.extend_from_slice(&pack_uint(PROP_NCP_VERSION));
+        valid_body.extend_from_slice(b"v2");
+        inbound.extend_from_slice(&hdlc::stuff_spinel(&valid_body));
+
+        let mut rcp = SpinelRcp::new(MockTransport::new(&inbound));
+        assert_eq!(rcp.ncp_version().unwrap(), "v2");
     }
 }

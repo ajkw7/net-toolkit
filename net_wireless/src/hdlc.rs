@@ -104,6 +104,69 @@ pub fn read_frame<T: Read>(io: &mut T) -> Result<Vec<u8>, SerialDriverError> {
     ))
 }
 
+/// CRC-16/X.25 (RFC 1662 / OpenThread Spinel HDLC-Lite): reflected
+/// poly `0x8408`, init `0xFFFF`, final XOR `0xFFFF`.
+pub fn crc16_x25(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0xFFFF;
+    for &byte in data {
+        crc ^= u16::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0x8408
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// Frames `payload` for OpenThread Spinel HDLC-Lite: appends 2-byte LE
+/// [`crc16_x25`], escapes `{0x7E, 0x7D, 0x11, 0x13, 0xF8}`, and wraps
+/// in `0x7E` flags.
+pub fn stuff_spinel(payload: &[u8]) -> Vec<u8> {
+    let fcs = crc16_x25(payload).to_le_bytes();
+    let mut out = Vec::with_capacity(payload.len() + 6);
+    out.push(FLAG);
+    for &b in payload.iter().chain(fcs.iter()) {
+        if matches!(b, FLAG | ESCAPE | 0x11 | 0x13 | 0xF8) {
+            out.push(ESCAPE);
+            out.push(b ^ ESCAPE_XOR);
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(FLAG);
+    out
+}
+
+/// Unstuffs a Spinel HDLC-Lite frame and verifies its trailing 2-byte
+/// little-endian [`crc16_x25`] FCS, returning the unframed payload.
+pub fn unstuff_spinel(raw: &[u8]) -> Result<Vec<u8>, SerialDriverError> {
+    let decoded = unstuff(raw)?;
+    let split = decoded.len().checked_sub(2).ok_or_else(|| {
+        SerialDriverError::Malformed("Spinel HDLC frame shorter than 2-byte FCS".into())
+    })?;
+    let body = decoded.get(..split).ok_or_else(|| {
+        SerialDriverError::Malformed("Spinel HDLC frame shorter than 2-byte FCS".into())
+    })?;
+    let fcs_bytes = decoded.get(split..).ok_or_else(|| {
+        SerialDriverError::Malformed("Spinel HDLC frame shorter than 2-byte FCS".into())
+    })?;
+    let received = u16::from_le_bytes(
+        fcs_bytes
+            .try_into()
+            .expect("range of width 2, checked above"),
+    );
+    let computed = crc16_x25(body);
+    if computed != received {
+        return Err(SerialDriverError::Malformed(format!(
+            "Spinel HDLC FCS mismatch: expected {computed:#06x}, got {received:#06x}"
+        )));
+    }
+    Ok(body.to_vec())
+}
+
 /// CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, no reflection.
 pub fn crc16_ccitt(data: &[u8]) -> u16 {
     let mut crc: u16 = 0xFFFF;
@@ -173,6 +236,34 @@ mod tests {
         let mut cursor = std::io::Cursor::new(noise);
         assert!(matches!(
             read_frame(&mut cursor),
+            Err(SerialDriverError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn crc16_x25_matches_standard_check_value() {
+        assert_eq!(crc16_x25(b"123456789"), 0x906E);
+    }
+
+    #[test]
+    fn stuff_and_unstuff_spinel_escape_special_bytes_and_verify_fcs() {
+        let payload = vec![0x7E, 0x7D, 0x11, 0x13, 0xF8, 0x42];
+        let stuffed = stuff_spinel(&payload);
+        assert!(
+            !stuffed
+                .get(1..stuffed.len() - 1)
+                .unwrap()
+                .iter()
+                .any(|b| matches!(b, 0x7E | 0x11 | 0x13 | 0xF8))
+        );
+        assert_eq!(unstuff_spinel(&stuffed).unwrap(), payload);
+
+        let mut bad = stuffed;
+        if let Some(b) = bad.get_mut(2) {
+            *b ^= 0x01;
+        }
+        assert!(matches!(
+            unstuff_spinel(&bad),
             Err(SerialDriverError::Malformed(_))
         ));
     }

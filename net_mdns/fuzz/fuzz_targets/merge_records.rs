@@ -2,7 +2,7 @@
 
 use dns_parser::Packet;
 use libfuzzer_sys::fuzz_target;
-use net_mdns::record::fuzz_merge_records_into;
+use net_mdns::record::{fuzz_merge_records_for_service, fuzz_merge_records_into};
 use std::collections::HashMap;
 
 // `Packet::parse` is `dns_parser`'s own wire-format decode (an already
@@ -23,4 +23,9 @@ fuzz_target!(|data: &[u8]| {
     // paths (goodbye-removes-a-known-address, TTL overwrite, ...) that a
     // single pass from an empty map can't reach.
     fuzz_merge_records_into(&mut instances, &mut instance_ttls, &packet);
+
+    let mut filtered = HashMap::new();
+    let mut filtered_ttls = HashMap::new();
+    fuzz_merge_records_for_service(&mut filtered, &mut filtered_ttls, &packet, "_http._tcp.local");
+    fuzz_merge_records_for_service(&mut filtered, &mut filtered_ttls, &packet, "_http._tcp.local");
 });

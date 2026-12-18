@@ -34,11 +34,11 @@ pub fn resolve_a(
     path: &str,
     timeout: Duration,
 ) -> Result<Vec<Ipv4Addr>, ResolverError> {
+    let query = message::build_query(name, QUERY_ID)?;
     let mut stream = tls::connect(server, PORT, &[b"http/1.1"], timeout)?;
 
-    let query = message::build_query(name, QUERY_ID)?;
     http::write_post_request(&mut stream, server, path, &query)?;
     let body = http::read_response(&mut stream)?;
 
-    message::parse_response(&body, QUERY_ID)
+    message::parse_response(&body, QUERY_ID, name)
 }

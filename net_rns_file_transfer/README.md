@@ -2,19 +2,19 @@
 
 Library-only Reticulum (RNS) file-transfer client (`net_file_transfer`: `Session`, `Sender`, `Receiver`), driving the `rns_bridge` Python helper over stdin/stdout JSON lines.
 
-## Protocol (stdin/stdout JSON lines)
+## Protocol
 
-- **Request** (Rust -> Python): `{"id": 1, "cmd": "link.open", "dest_hash": "..."}`
-  Commands: `ping`, `link.open`, `resource.send`, `resource.accept`, `resource.reject`, `announce`.
-- **Response** (Python -> Rust): `{"type": "response", "id": 1, "ok": true, "result": {...}}`
-- **Event** (Python -> Rust): `{"type": "event", "event": "resource.progress", "resource_id": "...", "progress": 0.42}`
-  Events: `ready`, `announce.received`, `link.established`, `link.closed`, `resource.incoming`, `resource.progress`, `resource.concluded`.
+Line-delimited JSON over stdin/stdout:
+
+- **Request** (Rust -> Python): `{"id": 1, "cmd": "link.open", "dest_hash": "..."}`. Commands: `ping`, `link.open`, `resource.send`, `resource.accept`, `resource.reject`, `announce`.
+- **Response** (Python -> Rust): `{"type": "response", "id": 1, "ok": true, "result": {...}}`.
+- **Event** (Python -> Rust): `{"type": "event", "event": "resource.progress", "resource_id": "...", "progress": 0.42}`. Events: `ready`, `announce.received`, `link.established`, `link.closed`, `resource.incoming`, `resource.progress`, `resource.concluded`.
 
 `resource.incoming`'s `file_name` carries the sender's basename from `file_offer` (`rns_bridge/chunked_transfer.py`; `Option<String>` in Rust). Declining via `resource.reject` rejects at the RNS layer before any bytes are written.
 
 ## Usage
 
-```bash
+```sh
 pip install -r rns_bridge/requirements.txt
 ```
 
@@ -32,7 +32,7 @@ session.attach_sender(sender)?;
 session.run(true, running)?;
 ```
 
-- `Session::run_with_reconnect`: opt-in auto-respawn if the bridge process exits (recovers the connection, though any in-flight transfer must be restarted by the caller).
+- `Session::run_with_reconnect`: opt-in auto-respawn if the bridge process exits (recovers the connection; in-flight transfers must be restarted by the caller).
 - `BridgeClient::call_async` + `PendingCall::try_wait`: non-blocking alternative to `call`.
 
 ## Testing
@@ -41,4 +41,4 @@ session.run(true, running)?;
 cargo test -p net_rns_file_transfer
 ```
 
-See `fuzz/README.md` for `cargo-fuzz` testing of the JSON parser.
+See [fuzz/README.md](fuzz/README.md) for `cargo-fuzz` testing of the JSON parser.

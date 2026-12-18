@@ -12,6 +12,9 @@ on:
         description: "Seconds to fuzz each target"
         default: "300"
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -65,9 +68,16 @@ jobs:
       - run: cargo install cargo-fuzz --locked
       - name: Fuzz ${{ matrix.crate }}/${{ matrix.target }}
         working-directory: ${{ matrix.crate }}
+        env:
+          FUZZ_SECONDS: ${{ github.event.inputs.seconds_per_target || '300' }}
+          FUZZ_TARGET: ${{ matrix.target }}
         run: |
-          cargo +nightly fuzz run ${{ matrix.target }} -- \
-            -max_total_time=${{ github.event.inputs.seconds_per_target || 300 }}
+          if ! [[ "$FUZZ_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
+            echo "invalid seconds_per_target: $FUZZ_SECONDS" >&2
+            exit 1
+          fi
+          cargo +nightly fuzz run "$FUZZ_TARGET" -- \
+            -max_total_time="$FUZZ_SECONDS"
       - name: Upload crash artifacts
         if: failure()
         uses: actions/upload-artifact@v7

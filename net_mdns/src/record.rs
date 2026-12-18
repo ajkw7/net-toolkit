@@ -121,15 +121,32 @@ impl ServiceRecord {
     /// The full DNS-SD service name, e.g. `"_ipp._tcp.local"` — what a
     /// browser queries for and what this instance's PTR record answers.
     pub fn service_name(&self) -> String {
-        format!("{}.{}", self.service_type, self.domain)
+        format!(
+            "{}.{}",
+            self.service_type.trim_end_matches('.'),
+            self.domain.trim_end_matches('.')
+        )
     }
 
     /// The full instance name, e.g. `"My Printer._ipp._tcp.local"`.
     pub fn full_instance_name(&self) -> String {
         format!(
             "{}.{}.{}",
-            self.instance_name, self.service_type, self.domain
+            self.instance_name,
+            self.service_type.trim_end_matches('.'),
+            self.domain.trim_end_matches('.')
         )
+    }
+
+    /// Splits the full instance name into DNS labels while keeping
+    /// `instance_name` as a single literal label (RFC 6763 §4.1.1 allows
+    /// dots in instance names, e.g. `"Node v1.2"`).
+    pub(crate) fn full_instance_labels(&self) -> Vec<&str> {
+        let mut labels = Vec::with_capacity(4);
+        labels.push(self.instance_name.as_str());
+        labels.extend(self.service_type.trim_end_matches('.').split('.'));
+        labels.extend(self.domain.trim_end_matches('.').split('.'));
+        labels
     }
 }
 
@@ -139,21 +156,43 @@ impl ServiceRecord {
 /// anything that can't be represented on the wire: an empty name, a
 /// label over 63 bytes, or a total encoded length over 255 bytes
 /// (RFC 1035 §3.1).
+pub(crate) fn names_equal(a: &str, b: &str) -> bool {
+    a.trim_end_matches('.')
+        .eq_ignore_ascii_case(b.trim_end_matches('.'))
+}
+
+pub(crate) fn normalize_name(name: &str) -> String {
+    name.trim_end_matches('.').to_ascii_lowercase()
+}
+
 pub(crate) fn write_name(buf: &mut Vec<u8>, name: &str) -> Result<(), MdnsError> {
-    if name.is_empty() {
-        return Err(MdnsError::InvalidName(name.to_string()));
+    let trimmed = name.strip_suffix('.').unwrap_or(name);
+    if trimmed.is_empty() {
+        return Err(MdnsError::InvalidName(trimmed.to_string()));
+    }
+    let labels: Vec<&str> = trimmed.split('.').collect();
+    write_labels(buf, &labels, trimmed)
+}
+
+pub(crate) fn write_labels(
+    buf: &mut Vec<u8>,
+    labels: &[&str],
+    display: &str,
+) -> Result<(), MdnsError> {
+    if labels.is_empty() {
+        return Err(MdnsError::InvalidName(display.to_string()));
     }
     let mut encoded_len = 1usize; // the terminating zero byte
-    for label in name.split('.') {
+    for label in labels {
         if label.is_empty() || label.len() > 63 {
-            return Err(MdnsError::InvalidName(name.to_string()));
+            return Err(MdnsError::InvalidName(display.to_string()));
         }
         encoded_len += label.len() + 1;
     }
     if encoded_len > 255 {
-        return Err(MdnsError::InvalidName(name.to_string()));
+        return Err(MdnsError::InvalidName(display.to_string()));
     }
-    for label in name.split('.') {
+    for label in labels {
         buf.push(label.len() as u8);
         buf.extend_from_slice(label.as_bytes());
     }
@@ -208,19 +247,32 @@ impl NameCompressor {
     /// length, total encoded length) — compression only changes what
     /// ends up on the wire, not what's a legal name.
     fn write(&mut self, buf: &mut Vec<u8>, name: &str) -> Result<(), MdnsError> {
-        if name.is_empty() {
-            return Err(MdnsError::InvalidName(name.to_string()));
+        let trimmed = name.strip_suffix('.').unwrap_or(name);
+        if trimmed.is_empty() {
+            return Err(MdnsError::InvalidName(trimmed.to_string()));
         }
-        let labels: Vec<&str> = name.split('.').collect();
+        let labels: Vec<&str> = trimmed.split('.').collect();
+        self.write_labels(buf, &labels, trimmed)
+    }
+
+    fn write_labels(
+        &mut self,
+        buf: &mut Vec<u8>,
+        labels: &[&str],
+        display: &str,
+    ) -> Result<(), MdnsError> {
+        if labels.is_empty() {
+            return Err(MdnsError::InvalidName(display.to_string()));
+        }
         let mut encoded_len = 1usize; // the terminating zero byte, or what a pointer replaces
-        for label in &labels {
+        for label in labels {
             if label.is_empty() || label.len() > 63 {
-                return Err(MdnsError::InvalidName(name.to_string()));
+                return Err(MdnsError::InvalidName(display.to_string()));
             }
             encoded_len += label.len() + 1;
         }
         if encoded_len > 255 {
-            return Err(MdnsError::InvalidName(name.to_string()));
+            return Err(MdnsError::InvalidName(display.to_string()));
         }
 
         // Longest already-written suffix: checking from the whole name
@@ -228,7 +280,7 @@ impl NameCompressor {
         let mut pointer_target = None;
         let mut literal_labels = labels.len();
         for (i, _) in labels.iter().enumerate() {
-            let suffix = suffix_key(&labels, i);
+            let suffix = suffix_key(labels, i);
             if let Some(&offset) = self.offsets.get(&suffix) {
                 pointer_target = Some(offset);
                 literal_labels = i;
@@ -240,7 +292,7 @@ impl NameCompressor {
             if let Ok(offset) = u16::try_from(buf.len())
                 && offset <= MAX_COMPRESSION_OFFSET
             {
-                self.offsets.entry(suffix_key(&labels, i)).or_insert(offset);
+                self.offsets.entry(suffix_key(labels, i)).or_insert(offset);
             }
             buf.push(label.len() as u8);
             buf.extend_from_slice(label.as_bytes());
@@ -278,7 +330,12 @@ pub(crate) fn encode_txt(entries: &[TxtEntry]) -> Result<Vec<u8>, MdnsError> {
     }
     let mut out = Vec::new();
     for entry in entries {
-        if entry.key.is_empty() || entry.key.contains('=') {
+        if entry.key.is_empty()
+            || !entry
+                .key
+                .bytes()
+                .all(|b| (0x20..=0x7E).contains(&b) && b != b'=')
+        {
             return Err(MdnsError::InvalidTxtKey(entry.key.clone()));
         }
         let mut item = entry.key.clone().into_bytes();
@@ -304,7 +361,9 @@ fn decode_txt(record: &dns_parser::rdata::txt::Record) -> Vec<TxtEntry> {
     record
         .iter()
         .filter(|chunk| !chunk.is_empty())
-        .map(|chunk| match chunk.iter().position(|&b| b == b'=') {
+        .filter_map(|chunk| match chunk.iter().position(|&b| b == b'=') {
+            // RFC 6763 §6.4: strings beginning with `=` have an empty key and MUST be ignored.
+            Some(0) => None,
             Some(eq) => {
                 let key = chunk
                     .get(..eq)
@@ -312,12 +371,12 @@ fn decode_txt(record: &dns_parser::rdata::txt::Record) -> Vec<TxtEntry> {
                 let value = chunk.get(eq + 1..).expect(
                     "eq came from position() over this same chunk, so eq + 1.. is in bounds",
                 );
-                TxtEntry {
+                Some(TxtEntry {
                     key: String::from_utf8_lossy(key).into_owned(),
                     value: Some(value.to_vec()),
-                }
+                })
             }
-            None => TxtEntry::flag(String::from_utf8_lossy(chunk).into_owned()),
+            None => Some(TxtEntry::flag(String::from_utf8_lossy(chunk).into_owned())),
         })
         .collect()
 }
@@ -332,17 +391,30 @@ pub(crate) fn write_record(
     names: &mut NameCompressor,
     name: &str,
     rtype: u16,
+    cache_flush: bool,
     ttl_secs: u32,
     rdata: &[u8],
 ) -> Result<(), MdnsError> {
     names.write(buf, name)?;
+    write_record_body(buf, name, rtype, cache_flush, ttl_secs, rdata)
+}
+
+fn write_record_body(
+    buf: &mut Vec<u8>,
+    display: &str,
+    rtype: u16,
+    cache_flush: bool,
+    ttl_secs: u32,
+    rdata: &[u8],
+) -> Result<(), MdnsError> {
     buf.extend_from_slice(&rtype.to_be_bytes());
-    buf.extend_from_slice(&(0x8001u16).to_be_bytes()); // class IN, cache-flush bit set
+    let rrclass: u16 = if cache_flush { 0x8001 } else { 0x0001 };
+    buf.extend_from_slice(&rrclass.to_be_bytes());
     buf.extend_from_slice(&ttl_secs.to_be_bytes());
     let rdlen: u16 = rdata
         .len()
         .try_into()
-        .map_err(|_| MdnsError::InvalidName(name.to_string()))?;
+        .map_err(|_| MdnsError::MessageTooLarge(display.to_string()))?;
     buf.extend_from_slice(&rdlen.to_be_bytes());
     buf.extend_from_slice(rdata);
     Ok(())
@@ -355,51 +427,90 @@ pub(crate) fn write_record(
 /// packet (RFC 6762 §10.1) — host-bound records (SRV/A/AAAA) use
 /// [`HOST_TTL_SECS`], or `0` too when `ttl_secs` is `0`.
 pub(crate) fn build_response(record: &ServiceRecord, ttl_secs: u32) -> Result<Vec<u8>, MdnsError> {
-    let host_ttl = if ttl_secs == 0 { 0 } else { HOST_TTL_SECS };
+    build_response_inner(record, 0, &[], ttl_secs, true)
+}
+
+/// Builds an RFC 6762 §6.7 legacy unicast response (for queries from a
+/// source port other than 5353): echoes the query `id` and `questions`
+/// section, clears the cache-flush bit, and caps TTLs to 10 seconds.
+pub(crate) fn build_legacy_response(
+    record: &ServiceRecord,
+    id: u16,
+    questions: &[dns_parser::Question],
+    ttl_secs: u32,
+) -> Result<Vec<u8>, MdnsError> {
+    build_response_inner(record, id, questions, ttl_secs.min(10), false)
+}
+
+fn build_response_inner(
+    record: &ServiceRecord,
+    id: u16,
+    questions: &[dns_parser::Question],
+    ttl_secs: u32,
+    cache_flush: bool,
+) -> Result<Vec<u8>, MdnsError> {
+    let host_ttl = if ttl_secs == 0 {
+        0
+    } else if cache_flush {
+        HOST_TTL_SECS
+    } else {
+        ttl_secs
+    };
     let service_name = record.service_name();
     let instance_name = record.full_instance_name();
+    let instance_labels = record.full_instance_labels();
 
-    // Known upfront (PTR + SRV + TXT + one A/AAAA per address), so the
-    // header can be written first and every record written straight
-    // into the final buffer — required for compression pointers below
-    // to reference the message's real final offsets, not a sub-buffer's.
+    let qdcount: u16 = questions
+        .len()
+        .try_into()
+        .map_err(|_| MdnsError::MessageTooLarge(instance_name.clone()))?;
     let answer_count: u16 = (3 + record.addresses_v4.len() + record.addresses_v6.len())
         .try_into()
-        .map_err(|_| MdnsError::InvalidName(instance_name.clone()))?;
+        .map_err(|_| MdnsError::MessageTooLarge(instance_name.clone()))?;
 
     let mut buf = Vec::new();
-    write_header(&mut buf, 0x8400, 0, answer_count, 0);
+    write_header_with_id(&mut buf, id, 0x8400, qdcount, answer_count, 0);
     let mut names = NameCompressor::new();
+
+    for q in questions {
+        let qname = q.qname.to_string();
+        names.write(&mut buf, &qname)?;
+        buf.extend_from_slice(&(q.qtype as u16).to_be_bytes());
+        buf.extend_from_slice(&(q.qclass as u16).to_be_bytes());
+    }
 
     write_record(
         &mut buf,
         &mut names,
         &service_name,
         12, /* PTR */
+        false,
         ttl_secs,
-        &ptr_rdata(&instance_name)?,
+        &ptr_rdata_labels(&instance_labels, &instance_name)?,
     )?;
 
-    write_record(
+    names.write_labels(&mut buf, &instance_labels, &instance_name)?;
+    write_record_body(
         &mut buf,
-        &mut names,
         &instance_name,
         33, /* SRV */
+        cache_flush,
         host_ttl,
         &srv_rdata(record)?,
     )?;
 
     let txt_rdata = encode_txt(&record.txt)?;
-    write_record(
+    names.write_labels(&mut buf, &instance_labels, &instance_name)?;
+    write_record_body(
         &mut buf,
-        &mut names,
         &instance_name,
         16, /* TXT */
+        cache_flush,
         ttl_secs,
         &txt_rdata,
     )?;
 
-    write_address_records(&mut buf, &mut names, record, host_ttl)?;
+    write_address_records(&mut buf, &mut names, record, host_ttl, cache_flush)?;
 
     Ok(buf)
 }
@@ -411,6 +522,7 @@ fn write_address_records(
     names: &mut NameCompressor,
     record: &ServiceRecord,
     host_ttl: u32,
+    cache_flush: bool,
 ) -> Result<(), MdnsError> {
     for addr in &record.addresses_v4 {
         write_record(
@@ -418,6 +530,7 @@ fn write_address_records(
             names,
             &record.host,
             1, /* A */
+            cache_flush,
             host_ttl,
             &addr.octets(),
         )?;
@@ -428,6 +541,7 @@ fn write_address_records(
             names,
             &record.host,
             28, /* AAAA */
+            cache_flush,
             host_ttl,
             &addr.octets(),
         )?;
@@ -436,14 +550,16 @@ fn write_address_records(
 }
 
 /// The PTR rdata for `instance_name`: its own name, encoded the same as
-/// any other DNS name. Shared by [`build_response`] and
-/// [`proposed_record_from_rdata`] — this crate never probes for its own
-/// PTR (a shared service-type record), but another implementation's
-/// incoming probe could carry one, and reconstructing it the same way
-/// lets it be compared.
+/// any other DNS name.
 fn ptr_rdata(instance_name: &str) -> Result<Vec<u8>, MdnsError> {
     let mut rdata = Vec::new();
     write_name(&mut rdata, instance_name)?;
+    Ok(rdata)
+}
+
+fn ptr_rdata_labels(labels: &[&str], display: &str) -> Result<Vec<u8>, MdnsError> {
+    let mut rdata = Vec::new();
+    write_labels(&mut rdata, labels, display)?;
     Ok(rdata)
 }
 
@@ -482,15 +598,43 @@ pub(crate) fn build_probe_query(
     name: &str,
     proposed: &[ProposedRecord],
 ) -> Result<Vec<u8>, MdnsError> {
+    let trimmed = name.strip_suffix('.').unwrap_or(name);
+    if trimmed.is_empty() {
+        return Err(MdnsError::InvalidName(name.to_string()));
+    }
+    let labels: Vec<&str> = trimmed.split('.').collect();
+    build_probe_query_labels(&labels, trimmed, proposed)
+}
+
+pub(crate) fn build_probe_query_for_records(
+    records: &[ServiceRecord],
+    name: &str,
+    proposed: &[ProposedRecord],
+) -> Result<Vec<u8>, MdnsError> {
+    if let Some(rec) = records
+        .iter()
+        .find(|r| names_equal(&r.full_instance_name(), name))
+    {
+        let labels = rec.full_instance_labels();
+        return build_probe_query_labels(&labels, &rec.full_instance_name(), proposed);
+    }
+    build_probe_query(name, proposed)
+}
+
+fn build_probe_query_labels(
+    labels: &[&str],
+    display: &str,
+    proposed: &[ProposedRecord],
+) -> Result<Vec<u8>, MdnsError> {
     let nscount: u16 = proposed
         .len()
         .try_into()
-        .map_err(|_| MdnsError::InvalidName(name.to_string()))?;
+        .map_err(|_| MdnsError::MessageTooLarge(display.to_string()))?;
 
     let mut buf = Vec::new();
     write_header(&mut buf, 0x0000, 1, 0, nscount);
     let mut names = NameCompressor::new();
-    names.write(&mut buf, name)?;
+    names.write_labels(&mut buf, labels, display)?;
     buf.extend_from_slice(&255u16.to_be_bytes()); // QTYPE ANY
     buf.extend_from_slice(&1u16.to_be_bytes()); // QCLASS IN, unicast-response bit clear
 
@@ -499,11 +643,12 @@ pub(crate) fn build_probe_query(
     // probed), so every one past the first compresses down to a 2-byte
     // pointer.
     for record in proposed {
-        write_record(
+        names.write_labels(&mut buf, labels, display)?;
+        write_record_body(
             &mut buf,
-            &mut names,
-            name,
+            display,
             record.rrtype,
+            false,
             record.ttl,
             &record.rdata,
         )?;
@@ -517,7 +662,18 @@ pub(crate) fn build_probe_query(
 /// [`build_probe_query`] each know theirs upfront. `ARCOUNT` is always
 /// `0` (nothing this crate builds populates it).
 fn write_header(buf: &mut Vec<u8>, flags: u16, qdcount: u16, ancount: u16, nscount: u16) {
-    buf.extend_from_slice(&0u16.to_be_bytes()); // ID
+    write_header_with_id(buf, 0, flags, qdcount, ancount, nscount);
+}
+
+fn write_header_with_id(
+    buf: &mut Vec<u8>,
+    id: u16,
+    flags: u16,
+    qdcount: u16,
+    ancount: u16,
+    nscount: u16,
+) {
+    buf.extend_from_slice(&id.to_be_bytes());
     buf.extend_from_slice(&flags.to_be_bytes());
     buf.extend_from_slice(&qdcount.to_be_bytes());
     buf.extend_from_slice(&ancount.to_be_bytes());
@@ -585,7 +741,7 @@ pub(crate) fn proposed_records_for(
 ) -> Result<Vec<ProposedRecord>, MdnsError> {
     let mut proposed: Vec<ProposedRecord> = Vec::new();
     for record in records {
-        if name == record.full_instance_name() {
+        if names_equal(name, &record.full_instance_name()) {
             proposed.push(ProposedRecord {
                 rrtype: 33, // SRV
                 rrclass: 1, // IN
@@ -599,7 +755,7 @@ pub(crate) fn proposed_records_for(
                 rdata: encode_txt(&record.txt)?,
             });
         }
-        if name == record.host {
+        if names_equal(name, &record.host) {
             for addr in &record.addresses_v4 {
                 push_unique_address(&mut proposed, 1, addr.octets().to_vec());
             }
@@ -645,7 +801,20 @@ pub(crate) fn proposed_record_from_rdata(rr: &ResourceRecord) -> Option<Proposed
             write_name(&mut rdata, &srv.target.to_string()).ok()?;
             (33u16, rdata)
         }
-        RData::TXT(txt) => (16u16, encode_txt(&decode_txt(txt)).ok()?),
+        RData::TXT(txt) => {
+            let mut rdata = Vec::new();
+            let mut count = 0usize;
+            for chunk in txt.iter() {
+                let len = u8::try_from(chunk.len()).ok()?;
+                rdata.push(len);
+                rdata.extend_from_slice(chunk);
+                count += 1;
+            }
+            if count == 0 {
+                rdata.push(0);
+            }
+            (16u16, rdata)
+        }
         RData::A(a) => (1u16, a.0.octets().to_vec()),
         RData::AAAA(aaaa) => (28u16, aaaa.0.octets().to_vec()),
         _ => return None,
@@ -700,12 +869,73 @@ const MAX_TRACKED_INSTANCES: usize = 4096;
 /// records for the same hostname can't grow the list without bound.
 const MAX_ADDRESSES_PER_INSTANCE: usize = 64;
 
-/// Each collected address paired with its own record's TTL — needed so
-/// [`attach_addresses`] can tell an ordinary address (attach it) from a
-/// goodbye for one (RFC 6762 §10.1: TTL 0 — remove it instead), which
-/// `collect_records` can't decide on its own since it hasn't matched the
-/// address to an instance's `host` yet.
-type AddressMap<A> = std::collections::HashMap<String, Vec<(A, u32)>>;
+const MAX_HOST_CACHE: usize = 256;
+
+/// Persistent cross-packet hostname -> `(v4, v6)` address cache used by
+/// `browse()` and `Browser` so `A`/`AAAA` records arriving before an
+/// `SRV` record still attach once the `SRV` arrives, and cache-flush
+/// replacements honor RFC 6762 §10.2's 1-second burst window.
+#[derive(Default)]
+pub(crate) struct HostAddressCache {
+    entries: std::collections::HashMap<String, CachedHostAddresses>,
+}
+
+impl HostAddressCache {
+    /// Removes expired addresses and drops hosts with no remaining addresses.
+    pub(crate) fn sweep_expired(&mut self, now: std::time::Instant) {
+        self.entries.retain(|_, entry| {
+            entry.v4.retain(|c| c.expires_at > now);
+            entry.v6.retain(|c| c.expires_at > now);
+            !entry.v4.is_empty() || !entry.v6.is_empty()
+        });
+    }
+
+    fn evict_one_if_full(&mut self) {
+        if self.entries.len() < MAX_HOST_CACHE {
+            return;
+        }
+        let victim = self
+            .entries
+            .iter()
+            .filter_map(|(host, entry)| {
+                let earliest = entry
+                    .v4
+                    .iter()
+                    .map(|c| c.expires_at)
+                    .chain(entry.v6.iter().map(|c| c.expires_at))
+                    .min()?;
+                Some((host.clone(), earliest))
+            })
+            .min_by_key(|(_, earliest)| *earliest)
+            .map(|(host, _)| host);
+        if let Some(host) = victim {
+            self.entries.remove(&host);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CachedAddr<A> {
+    addr: A,
+    seen_at: std::time::Instant,
+    expires_at: std::time::Instant,
+}
+
+#[derive(Default)]
+struct CachedHostAddresses {
+    v4: Vec<CachedAddr<Ipv4Addr>>,
+    v6: Vec<CachedAddr<Ipv6Addr>>,
+}
+
+/// Each collected address paired with its own record's TTL and
+/// RFC 6762 §10.2 cache-flush bit.
+type AddressMap<A> = std::collections::HashMap<String, Vec<(A, u32, bool)>>;
+
+/// RFC 2181 §8: TTL values with the most-significant bit set MUST be
+/// treated as 0.
+pub(crate) fn sanitize_ttl(ttl: u32) -> u32 {
+    if ttl > 0x7FFF_FFFF { 0 } else { ttl }
+}
 
 /// Scans a parsed mDNS/DNS message's answer and additional sections for
 /// DNS-SD records, folding them into `instances` (keyed by instance
@@ -728,19 +958,58 @@ type AddressMap<A> = std::collections::HashMap<String, Vec<(A, u32)>>;
 /// every instance sharing its `host`, while one with TTL 0 (RFC 6762
 /// §10.1 goodbye) removes that specific address instead — independent of
 /// whether the instance itself is being withdrawn via its PTR/SRV/TXT.
+#[cfg(any(test, fuzzing))]
 pub(crate) fn merge_records_into(
     instances: &mut std::collections::HashMap<String, ServiceInstance>,
     instance_ttls: &mut std::collections::HashMap<String, u32>,
     packet: &Packet,
 ) {
-    let (addresses_v4, addresses_v6) = collect_records(instances, instance_ttls, packet);
-    attach_addresses(instances, &addresses_v4, &addresses_v6);
+    merge_records_for_service(instances, instance_ttls, packet, None);
 }
 
-/// Fuzz-only entry point for `merge_records_into`, which `fuzz/`'s
-/// external `cargo fuzz` build can't otherwise reach (`pub(crate)`, not
-/// `pub`) — this crate's real public API is `browse()`/`Browser`, not
-/// raw record merging.
+#[cfg(any(test, fuzzing))]
+pub(crate) fn merge_records_for_service(
+    instances: &mut std::collections::HashMap<String, ServiceInstance>,
+    instance_ttls: &mut std::collections::HashMap<String, u32>,
+    packet: &Packet,
+    service_filter: Option<&str>,
+) {
+    merge_records_with_cache(
+        instances,
+        instance_ttls,
+        None,
+        None,
+        None,
+        packet,
+        service_filter,
+    );
+}
+
+pub(crate) fn merge_records_with_cache(
+    instances: &mut std::collections::HashMap<String, ServiceInstance>,
+    instance_ttls: &mut std::collections::HashMap<String, u32>,
+    srv_ttls: Option<&mut std::collections::HashMap<String, u32>>,
+    mut host_cache: Option<&mut HostAddressCache>,
+    now: Option<std::time::Instant>,
+    packet: &Packet,
+    service_filter: Option<&str>,
+) {
+    let (addresses_v4, addresses_v6) =
+        collect_records(instances, instance_ttls, srv_ttls, packet, service_filter);
+    if let (Some(cache), Some(ts)) = (host_cache.as_deref_mut(), now) {
+        update_host_cache(cache, &addresses_v4, &addresses_v6, ts);
+    }
+    attach_addresses(
+        instances,
+        &addresses_v4,
+        &addresses_v6,
+        host_cache.as_deref(),
+    );
+}
+
+/// Fuzz-only entry point for `merge_records_into` and
+/// `merge_records_for_service`, which `fuzz/`'s external `cargo fuzz`
+/// build can't otherwise reach (`pub(crate)`, not `pub`).
 #[cfg(fuzzing)]
 #[doc(hidden)]
 pub fn fuzz_merge_records_into(
@@ -751,6 +1020,18 @@ pub fn fuzz_merge_records_into(
     merge_records_into(instances, instance_ttls, packet);
 }
 
+/// Fuzz-only entry point for service-filtered record merging.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn fuzz_merge_records_for_service(
+    instances: &mut std::collections::HashMap<String, ServiceInstance>,
+    instance_ttls: &mut std::collections::HashMap<String, u32>,
+    packet: &Packet,
+    service_filter: &str,
+) {
+    merge_records_for_service(instances, instance_ttls, packet, Some(service_filter));
+}
+
 /// First pass over `packet`'s records: creates/updates instances from
 /// PTR/SRV/TXT answers (capped at [`MAX_TRACKED_INSTANCES`]), and
 /// collects A/AAAA addresses by hostname for [`attach_addresses`] — a
@@ -759,10 +1040,43 @@ pub fn fuzz_merge_records_into(
 /// [`touch_instance`] actually returns one — a name the cap turned away
 /// records no TTL either, so it can't grow a caller's expiry tracking
 /// (e.g. [`crate::browse::Browser`]'s) past the same cap.
+fn record_instance_ttl(
+    instance_ttls: &mut std::collections::HashMap<String, u32>,
+    key: String,
+    ttl: u32,
+) {
+    instance_ttls
+        .entry(key)
+        .and_modify(|existing| {
+            if ttl == 0 || *existing == 0 {
+                *existing = 0;
+            } else {
+                *existing = (*existing).min(ttl);
+            }
+        })
+        .or_insert(ttl);
+}
+
+fn instance_matches_service(instance_name: &str, service_filter: Option<&str>) -> bool {
+    let Some(svc) = service_filter else {
+        return true;
+    };
+    let inst_norm = normalize_name(instance_name);
+    let svc_norm = normalize_name(svc);
+    inst_norm.len() > svc_norm.len() + 1
+        && inst_norm.ends_with(&svc_norm)
+        && inst_norm
+            .as_bytes()
+            .get(inst_norm.len() - svc_norm.len() - 1)
+            == Some(&b'.')
+}
+
 fn collect_records(
     instances: &mut std::collections::HashMap<String, ServiceInstance>,
     instance_ttls: &mut std::collections::HashMap<String, u32>,
+    mut srv_ttls: Option<&mut std::collections::HashMap<String, u32>>,
     packet: &Packet,
+    service_filter: Option<&str>,
 ) -> (AddressMap<Ipv4Addr>, AddressMap<Ipv6Addr>) {
     let mut addresses_v4: AddressMap<Ipv4Addr> = std::collections::HashMap::new();
     let mut addresses_v6: AddressMap<Ipv6Addr> = std::collections::HashMap::new();
@@ -775,39 +1089,91 @@ fn collect_records(
 
     for record in records {
         let ResourceRecord {
-            name, data, ttl, ..
+            name,
+            data,
+            ttl,
+            multicast_unique,
+            ..
         } = record;
+        let ttl = sanitize_ttl(*ttl);
         match data {
             RData::PTR(ptr) => {
-                let instance_name = ptr.0.to_string();
-                if touch_instance(instances, instance_name.clone()).is_some() {
-                    instance_ttls.insert(instance_name, *ttl);
+                if let Some(svc) = service_filter
+                    && !names_equal(&name.to_string(), svc)
+                {
+                    continue;
+                }
+                let display_name = ptr.0.to_string();
+                let key = normalize_name(&display_name);
+                if ttl == 0 {
+                    if instances.contains_key(&key) {
+                        record_instance_ttl(instance_ttls, key, 0);
+                    }
+                } else if touch_instance(instances, key.clone(), display_name).is_some() {
+                    record_instance_ttl(instance_ttls, key, ttl);
                 }
             }
             RData::SRV(srv) => {
-                if let Some(entry) = touch_instance(instances, name.to_string()) {
-                    entry.host = Some(srv.target.to_string());
+                let display_name = name.to_string();
+                let key = normalize_name(&display_name);
+                if !instances.contains_key(&key)
+                    && !instance_matches_service(&display_name, service_filter)
+                {
+                    continue;
+                }
+                if ttl == 0 {
+                    if instances.contains_key(&key) {
+                        record_instance_ttl(instance_ttls, key.clone(), 0);
+                        if let Some(st) = srv_ttls.as_deref_mut() {
+                            record_instance_ttl(st, key, 0);
+                        }
+                    }
+                } else if let Some(entry) = touch_instance(instances, key.clone(), display_name) {
+                    let new_host = srv.target.to_string();
+                    if entry
+                        .host
+                        .as_deref()
+                        .is_some_and(|old| !names_equal(old, &new_host))
+                    {
+                        entry.addresses_v4.clear();
+                        entry.addresses_v6.clear();
+                    }
+                    entry.host = Some(new_host);
                     entry.port = Some(srv.port);
-                    instance_ttls.insert(name.to_string(), *ttl);
+                    record_instance_ttl(instance_ttls, key.clone(), ttl);
+                    if let Some(st) = srv_ttls.as_deref_mut() {
+                        record_instance_ttl(st, key, ttl);
+                    }
                 }
             }
             RData::TXT(txt) => {
-                if let Some(entry) = touch_instance(instances, name.to_string()) {
+                let display_name = name.to_string();
+                let key = normalize_name(&display_name);
+                if !instances.contains_key(&key)
+                    && !instance_matches_service(&display_name, service_filter)
+                {
+                    continue;
+                }
+                if ttl == 0 {
+                    if instances.contains_key(&key) {
+                        record_instance_ttl(instance_ttls, key, 0);
+                    }
+                } else if let Some(entry) = touch_instance(instances, key.clone(), display_name) {
                     entry.txt = decode_txt(txt);
-                    instance_ttls.insert(name.to_string(), *ttl);
+                    record_instance_ttl(instance_ttls, key, ttl);
                 }
             }
             RData::A(a) => {
                 addresses_v4
-                    .entry(name.to_string())
+                    .entry(normalize_name(&name.to_string()))
                     .or_default()
-                    .push((a.0, *ttl));
+                    .push((a.0, ttl, *multicast_unique));
             }
             RData::AAAA(aaaa) => {
                 addresses_v6
-                    .entry(name.to_string())
+                    .entry(normalize_name(&name.to_string()))
                     .or_default()
-                    .push((aaaa.0, *ttl));
+                    .push((aaaa.0, ttl, *multicast_unique));
             }
             _ => {}
         }
@@ -817,60 +1183,117 @@ fn collect_records(
 }
 
 /// Looks up (or, if under [`MAX_TRACKED_INSTANCES`], creates)
-/// `instance_name`'s entry. Returns `None` only when the map is at
-/// capacity and `instance_name` isn't already tracked — the record that
-/// would have populated it is then simply not recorded, rather than
-/// growing the map further.
+/// `key`'s entry with `display_name`. Returns `None` only when the map is at
+/// capacity and `key` isn't already tracked.
 fn touch_instance(
     instances: &mut std::collections::HashMap<String, ServiceInstance>,
-    instance_name: String,
+    key: String,
+    display_name: String,
 ) -> Option<&mut ServiceInstance> {
-    if !instances.contains_key(&instance_name) && instances.len() >= MAX_TRACKED_INSTANCES {
+    if !instances.contains_key(&key) && instances.len() >= MAX_TRACKED_INSTANCES {
         return None;
     }
     Some(
         instances
-            .entry(instance_name.clone())
-            .or_insert_with(|| ServiceInstance::empty(instance_name)),
+            .entry(key)
+            .or_insert_with(|| ServiceInstance::empty(display_name)),
     )
 }
 
-/// Second pass: applies each collected address to every instance whose
-/// `host` matches — attaching an ordinary (TTL != 0) address, deduplicated
-/// and capped at [`MAX_ADDRESSES_PER_INSTANCE`], or removing one whose
-/// record carried TTL 0 (RFC 6762 §10.1: a goodbye for that specific
-/// address, e.g. a host's IP changing, distinct from a goodbye for the
-/// whole instance via its PTR/SRV/TXT — see [`merge_records_into`]'s
-/// docs). Without this, a withdrawn address would otherwise either be
-/// silently ignored (already present) or, worse, added as if it were
-/// still live (not yet present) — [`collect_records`] can't apply the
-/// removal itself since it hasn't matched the address to an instance's
-/// `host` yet.
+const CACHE_FLUSH_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn update_host_cache(
+    cache: &mut HostAddressCache,
+    addresses_v4: &AddressMap<Ipv4Addr>,
+    addresses_v6: &AddressMap<Ipv6Addr>,
+    now: std::time::Instant,
+) {
+    cache.sweep_expired(now);
+    for (host, v4) in addresses_v4 {
+        if !cache.entries.contains_key(host) {
+            cache.evict_one_if_full();
+        }
+        let entry = cache.entries.entry(host.clone()).or_default();
+        apply_cached_addresses(&mut entry.v4, v4, MAX_ADDRESSES_PER_INSTANCE, now);
+    }
+    for (host, v6) in addresses_v6 {
+        if !cache.entries.contains_key(host) {
+            cache.evict_one_if_full();
+        }
+        let entry = cache.entries.entry(host.clone()).or_default();
+        apply_cached_addresses(&mut entry.v6, v6, MAX_ADDRESSES_PER_INSTANCE, now);
+    }
+    cache
+        .entries
+        .retain(|_, e| !e.v4.is_empty() || !e.v6.is_empty());
+}
+
+fn apply_cached_addresses<A: PartialEq + Copy>(
+    existing: &mut Vec<CachedAddr<A>>,
+    new: &[(A, u32, bool)],
+    cap: usize,
+    now: std::time::Instant,
+) {
+    let mut flushed = false;
+    for &(addr, ttl, cache_flush) in new {
+        if ttl == 0 {
+            existing.retain(|c| c.addr != addr);
+            continue;
+        }
+        if cache_flush && !flushed {
+            // RFC 6762 §10.2: delete records received more than 1s earlier.
+            existing.retain(|c| now.duration_since(c.seen_at) < CACHE_FLUSH_GRACE);
+            flushed = true;
+        }
+        let Some(expires_at) = now.checked_add(std::time::Duration::from_secs(u64::from(ttl)))
+        else {
+            continue;
+        };
+        if let Some(entry) = existing.iter_mut().find(|c| c.addr == addr) {
+            entry.seen_at = now;
+            entry.expires_at = expires_at;
+        } else if existing.len() < cap {
+            existing.push(CachedAddr {
+                addr,
+                seen_at: now,
+                expires_at,
+            });
+        }
+    }
+}
+
+/// Second pass: applies each collected address (and any cached pre-SRV
+/// addresses) to every instance whose `host` matches (case-insensitively).
 fn attach_addresses(
     instances: &mut std::collections::HashMap<String, ServiceInstance>,
     addresses_v4: &AddressMap<Ipv4Addr>,
     addresses_v6: &AddressMap<Ipv6Addr>,
+    host_cache: Option<&HostAddressCache>,
 ) {
     for instance in instances.values_mut() {
         let Some(host) = &instance.host else {
             continue;
         };
-        if let Some(v4) = addresses_v4.get(host) {
+        let host_key = normalize_name(host);
+        if let Some(cached) = host_cache.and_then(|c| c.entries.get(&host_key)) {
+            instance.addresses_v4 = cached.v4.iter().map(|c| c.addr).collect();
+            instance.addresses_v6 = cached.v6.iter().map(|c| c.addr).collect();
+            continue;
+        }
+        if let Some(v4) = addresses_v4.get(&host_key) {
             apply_addresses(&mut instance.addresses_v4, v4, MAX_ADDRESSES_PER_INSTANCE);
         }
-        if let Some(v6) = addresses_v6.get(host) {
+        if let Some(v6) = addresses_v6.get(&host_key) {
             apply_addresses(&mut instance.addresses_v6, v6, MAX_ADDRESSES_PER_INSTANCE);
         }
     }
 }
 
-/// Applies each `(address, ttl)` pair in `new` to `existing`: TTL 0
-/// removes that address immediately (RFC 6762 §10.1 goodbye); any other
-/// TTL appends it unless already present, stopping once `existing`
-/// reaches `cap` — used by [`attach_addresses`] to bound growth per
-/// instance per address family.
-fn apply_addresses<A: PartialEq + Copy>(existing: &mut Vec<A>, new: &[(A, u32)], cap: usize) {
-    for &(addr, ttl) in new {
+/// Applies each `(address, ttl, _cache_flush)` entry in `new` to `existing`:
+/// TTL 0 removes that address immediately (RFC 6762 §10.1 goodbye); any other
+/// TTL appends it unless already present, up to `cap`.
+fn apply_addresses<A: PartialEq + Copy>(existing: &mut Vec<A>, new: &[(A, u32, bool)], cap: usize) {
+    for &(addr, ttl, _) in new {
         if ttl == 0 {
             existing.retain(|&a| a != addr);
             continue;
@@ -996,6 +1419,7 @@ mod tests {
                 &mut NameCompressor::new(),
                 &record.service_name(),
                 12,
+                false,
                 OTHER_TTL_SECS,
                 &ptr_rdata(&record.full_instance_name()).unwrap(),
             )
@@ -1005,6 +1429,7 @@ mod tests {
                 &mut NameCompressor::new(),
                 &record.full_instance_name(),
                 33,
+                true,
                 HOST_TTL_SECS,
                 &srv_rdata(&record).unwrap(),
             )
@@ -1014,6 +1439,7 @@ mod tests {
                 &mut NameCompressor::new(),
                 &record.full_instance_name(),
                 16,
+                true,
                 OTHER_TTL_SECS,
                 &encode_txt(&record.txt).unwrap(),
             )
@@ -1024,6 +1450,7 @@ mod tests {
                     &mut NameCompressor::new(),
                     &record.host,
                     1,
+                    true,
                     HOST_TTL_SECS,
                     &addr.octets(),
                 )
@@ -1294,7 +1721,9 @@ mod tests {
         );
 
         assert_eq!(instances.len(), 1);
-        let instance = instances.get(&record.full_instance_name()).unwrap();
+        let instance = instances
+            .get(&normalize_name(&record.full_instance_name()))
+            .unwrap();
         assert_eq!(instance.host.as_deref(), Some("myhost.local"));
         assert_eq!(instance.port, Some(631));
         assert_eq!(instance.txt, record.txt);
@@ -1322,6 +1751,7 @@ mod tests {
             &mut NameCompressor::new(),
             &record.service_name(),
             12,
+            false,
             OTHER_TTL_SECS,
             &ptr_rdata,
         )
@@ -1335,7 +1765,7 @@ mod tests {
         assert_eq!(instances.len(), 1);
         assert!(instances.values().next().unwrap().host.is_none());
         assert_eq!(
-            ptr_ttls.get(&record.full_instance_name()),
+            ptr_ttls.get(&normalize_name(&record.full_instance_name())),
             Some(&OTHER_TTL_SECS)
         );
 
@@ -1358,6 +1788,7 @@ mod tests {
                 &mut NameCompressor::new(),
                 "_flood._tcp.local",
                 12,
+                false,
                 OTHER_TTL_SECS,
                 &ptr_rdata,
             )
@@ -1394,6 +1825,7 @@ mod tests {
                 &mut NameCompressor::new(),
                 "_flood._tcp.local",
                 12,
+                false,
                 OTHER_TTL_SECS,
                 &ptr_rdata,
             )
@@ -1427,6 +1859,7 @@ mod tests {
             &mut NameCompressor::new(),
             &record.full_instance_name(),
             33,
+            true,
             HOST_TTL_SECS,
             &srv_rdata,
         )
@@ -1447,6 +1880,7 @@ mod tests {
                 &mut NameCompressor::new(),
                 &record.host,
                 1,
+                true,
                 HOST_TTL_SECS,
                 &ip.octets(),
             )
@@ -1459,7 +1893,9 @@ mod tests {
             );
         }
 
-        let instance = instances.get(&record.full_instance_name()).unwrap();
+        let instance = instances
+            .get(&normalize_name(&record.full_instance_name()))
+            .unwrap();
         assert_eq!(instance.addresses_v4.len(), MAX_ADDRESSES_PER_INSTANCE);
     }
 
@@ -1472,6 +1908,7 @@ mod tests {
             &mut NameCompressor::new(),
             host,
             1, /* A */
+            true,
             ttl,
             &addr.octets(),
         )
@@ -1500,7 +1937,7 @@ mod tests {
             .expect("sample_record() always has one v4 address");
         assert_eq!(
             instances
-                .get(&record.full_instance_name())
+                .get(&normalize_name(&record.full_instance_name()))
                 .unwrap()
                 .addresses_v4,
             vec![addr]
@@ -1514,7 +1951,7 @@ mod tests {
         );
 
         let instance = instances
-            .get(&record.full_instance_name())
+            .get(&normalize_name(&record.full_instance_name()))
             .expect("only the address was withdrawn, not the instance itself");
         assert!(
             instance.addresses_v4.is_empty(),
@@ -1544,7 +1981,7 @@ mod tests {
         );
         assert!(
             !instances
-                .get(&record.full_instance_name())
+                .get(&normalize_name(&record.full_instance_name()))
                 .unwrap()
                 .addresses_v4
                 .contains(&never_seen)
@@ -1559,11 +1996,286 @@ mod tests {
 
         assert!(
             !instances
-                .get(&record.full_instance_name())
+                .get(&normalize_name(&record.full_instance_name()))
                 .unwrap()
                 .addresses_v4
                 .contains(&never_seen),
             "a goodbye must never add the address it withdraws"
         );
+    }
+
+    #[test]
+    fn ptr_record_clears_cache_flush_bit_while_unique_records_set_it() {
+        let record = sample_record();
+        let response = build_response(&record, OTHER_TTL_SECS).unwrap();
+        let packet = Packet::parse(&response).unwrap();
+        assert!(
+            !packet.answers.first().unwrap().multicast_unique,
+            "PTR must not set cache-flush"
+        );
+        for answer in packet.answers.get(1..).unwrap() {
+            assert!(answer.multicast_unique, "SRV/TXT/A must set cache-flush");
+        }
+    }
+
+    #[test]
+    fn merge_records_for_service_filters_unrelated_services_and_handles_case() {
+        let mut record = sample_record();
+        record.service_type = "_other._tcp".to_string();
+        let other_resp = build_response(&record, OTHER_TTL_SECS).unwrap();
+        let other_pkt = Packet::parse(&other_resp).unwrap();
+
+        let mut instances = std::collections::HashMap::new();
+        let mut ttls = std::collections::HashMap::new();
+        merge_records_for_service(
+            &mut instances,
+            &mut ttls,
+            &other_pkt,
+            Some("_ipp._tcp.local"),
+        );
+        assert!(instances.is_empty());
+
+        let mut target_record = sample_record();
+        target_record.host = "MyHost.local".to_string();
+        let target_resp = build_response(&target_record, OTHER_TTL_SECS).unwrap();
+        let target_pkt = Packet::parse(&target_resp).unwrap();
+        merge_records_for_service(
+            &mut instances,
+            &mut ttls,
+            &target_pkt,
+            Some("_IPP._TCP.LOCAL."),
+        );
+        assert_eq!(instances.len(), 1);
+    }
+
+    #[test]
+    fn proposed_record_from_rdata_preserves_raw_txt_without_utf8_mangling() {
+        let raw_txt = vec![5, b'=', b'b', b'a', b'd', 0xff];
+        let mut ans = Vec::new();
+        write_record(
+            &mut ans,
+            &mut NameCompressor::new(),
+            "inst._http._tcp.local",
+            16,
+            true,
+            OTHER_TTL_SECS,
+            &raw_txt,
+        )
+        .unwrap();
+        let msg = build_message(0, 0x8400, (0, &[]), (1, &ans), (0, &[]));
+        let pkt = Packet::parse(&msg).unwrap();
+        let proposed = proposed_record_from_rdata(pkt.answers.first().unwrap()).unwrap();
+        assert_eq!(proposed.rdata, raw_txt);
+    }
+
+    #[test]
+    fn instance_name_with_dot_is_encoded_as_single_label_per_rfc6763() {
+        let mut record = sample_record();
+        record.instance_name = "Node v1.2".to_string();
+        let resp = build_response(&record, OTHER_TTL_SECS).unwrap();
+        let pkt = Packet::parse(&resp).unwrap();
+        assert_eq!(pkt.answers.len(), 4);
+        assert!(matches!(
+            &pkt.answers.first().unwrap().data,
+            RData::PTR(ptr) if ptr.0.to_string() == "Node v1.2._ipp._tcp.local"
+        ));
+    }
+
+    #[test]
+    fn decode_txt_skips_leading_equals_and_encode_txt_rejects_non_ascii_keys() {
+        assert!(matches!(
+            encode_txt(&[TxtEntry::flag("bad\x01key")]),
+            Err(MdnsError::InvalidTxtKey(_))
+        ));
+        let mut ans = Vec::new();
+        let raw_txt = vec![4, b'=', b'b', b'a', b'd', 3, b'o', b'k', b'=', 1, b'1'];
+        // Write two TXT strings: "=bad" (4 bytes) and "ok=1" (4 bytes).
+        let _ = raw_txt;
+        let wire_txt = [4u8, b'=', b'b', b'a', b'd', 4, b'o', b'k', b'=', b'1'];
+        write_record(
+            &mut ans,
+            &mut NameCompressor::new(),
+            "inst._ipp._tcp.local",
+            16,
+            true,
+            OTHER_TTL_SECS,
+            &wire_txt,
+        )
+        .unwrap();
+        let msg = build_message(0, 0x8400, (0, &[]), (1, &ans), (0, &[]));
+        let pkt = Packet::parse(&msg).unwrap();
+        let mut instances = std::collections::HashMap::new();
+        let mut ttls = std::collections::HashMap::new();
+        merge_records_into(&mut instances, &mut ttls, &pkt);
+        let txt = &instances.get("inst._ipp._tcp.local").unwrap().txt;
+        assert_eq!(txt, &[TxtEntry::new("ok", "1")]);
+    }
+
+    #[test]
+    fn srv_host_change_clears_stale_ips_and_cache_flush_replaces_old_ips() {
+        let mut rec = sample_record();
+        rec.addresses_v4 = vec![Ipv4Addr::new(10, 0, 0, 1)];
+        let b1 = build_response(&rec, OTHER_TTL_SECS).unwrap();
+        let pkt1 = Packet::parse(&b1).unwrap();
+
+        let t0 = std::time::Instant::now();
+        let mut instances = std::collections::HashMap::new();
+        let mut ttls = std::collections::HashMap::new();
+        let mut cache = HostAddressCache::default();
+        merge_records_with_cache(
+            &mut instances,
+            &mut ttls,
+            None,
+            Some(&mut cache),
+            Some(t0),
+            &pkt1,
+            None,
+        );
+        let key = normalize_name(&rec.full_instance_name());
+        assert_eq!(
+            instances.get(&key).unwrap().addresses_v4,
+            vec![Ipv4Addr::new(10, 0, 0, 1)]
+        );
+
+        // Cache-flush A record for same host >1s later replaces old IP.
+        let mut flush_ans = Vec::new();
+        write_record(
+            &mut flush_ans,
+            &mut NameCompressor::new(),
+            &rec.host,
+            1,
+            true,
+            HOST_TTL_SECS,
+            &Ipv4Addr::new(10, 0, 0, 2).octets(),
+        )
+        .unwrap();
+        let b2 = build_message(0, 0x8400, (0, &[]), (1, &flush_ans), (0, &[]));
+        let pkt2 = Packet::parse(&b2).unwrap();
+        merge_records_with_cache(
+            &mut instances,
+            &mut ttls,
+            None,
+            Some(&mut cache),
+            Some(t0 + std::time::Duration::from_secs(2)),
+            &pkt2,
+            None,
+        );
+        assert_eq!(
+            instances.get(&key).unwrap().addresses_v4,
+            vec![Ipv4Addr::new(10, 0, 0, 2)]
+        );
+
+        // SRV changing host without new A clears old host's IP.
+        rec.host = "other.local".to_string();
+        rec.addresses_v4.clear();
+        let b3 = build_response(&rec, OTHER_TTL_SECS).unwrap();
+        let pkt3 = Packet::parse(&b3).unwrap();
+        merge_records_with_cache(
+            &mut instances,
+            &mut ttls,
+            None,
+            Some(&mut cache),
+            Some(t0 + std::time::Duration::from_secs(3)),
+            &pkt3,
+            None,
+        );
+        assert!(instances.get(&key).unwrap().addresses_v4.is_empty());
+    }
+
+    #[test]
+    fn pre_srv_a_record_is_cached_and_attached_when_srv_arrives() {
+        let rec = sample_record();
+        let b_a = a_record_message(&rec.host, Ipv4Addr::new(192, 0, 2, 55), 120);
+        let a_pkt = Packet::parse(&b_a).unwrap();
+
+        let t0 = std::time::Instant::now();
+        let mut instances = std::collections::HashMap::new();
+        let mut ttls = std::collections::HashMap::new();
+        let mut cache = HostAddressCache::default();
+        merge_records_with_cache(
+            &mut instances,
+            &mut ttls,
+            None,
+            Some(&mut cache),
+            Some(t0),
+            &a_pkt,
+            None,
+        );
+
+        let mut no_addr_rec = rec.clone();
+        no_addr_rec.addresses_v4.clear();
+        let b_srv = build_response(&no_addr_rec, OTHER_TTL_SECS).unwrap();
+        let srv_pkt = Packet::parse(&b_srv).unwrap();
+        merge_records_with_cache(
+            &mut instances,
+            &mut ttls,
+            None,
+            Some(&mut cache),
+            Some(t0),
+            &srv_pkt,
+            None,
+        );
+
+        let key = normalize_name(&rec.full_instance_name());
+        assert_eq!(
+            instances.get(&key).unwrap().addresses_v4,
+            vec![Ipv4Addr::new(192, 0, 2, 55)]
+        );
+    }
+
+    #[test]
+    fn legacy_response_echoes_id_questions_clears_cache_flush_and_caps_ttl() {
+        let rec = sample_record();
+        let q = build_query(&rec.service_name()).unwrap();
+        let q_pkt = Packet::parse(&q).unwrap();
+        let legacy = build_legacy_response(&rec, 0x1234, &q_pkt.questions, 4500).unwrap();
+        let pkt = Packet::parse(&legacy).unwrap();
+        assert_eq!(pkt.header.id, 0x1234);
+        assert_eq!(pkt.questions.len(), 1);
+        for ans in &pkt.answers {
+            assert!(!ans.multicast_unique);
+            assert!(ans.ttl <= 10);
+        }
+    }
+
+    #[test]
+    fn host_address_cache_expires_ttls_and_evicts_at_capacity() {
+        let mut cache = HostAddressCache::default();
+        let t0 = std::time::Instant::now();
+        let mut v4 = AddressMap::new();
+        v4.insert(
+            "short.local".to_string(),
+            vec![(Ipv4Addr::new(10, 0, 0, 1), 10, true)],
+        );
+        update_host_cache(&mut cache, &v4, &AddressMap::new(), t0);
+        assert!(cache.entries.contains_key("short.local"));
+
+        cache.sweep_expired(t0 + std::time::Duration::from_secs(11));
+        assert!(!cache.entries.contains_key("short.local"));
+
+        // Fill cache to MAX_HOST_CACHE and verify a new host evicts one and is admitted.
+        for i in 0..MAX_HOST_CACHE {
+            let mut map = AddressMap::new();
+            map.insert(
+                format!("host-{i}.local"),
+                vec![(
+                    Ipv4Addr::new(10, 1, (i / 256) as u8, (i % 256) as u8),
+                    60 + i as u32,
+                    true,
+                )],
+            );
+            update_host_cache(&mut cache, &map, &AddressMap::new(), t0);
+        }
+        assert_eq!(cache.entries.len(), MAX_HOST_CACHE);
+
+        let mut extra = AddressMap::new();
+        extra.insert(
+            "new-host.local".to_string(),
+            vec![(Ipv4Addr::new(10, 9, 9, 9), 120, true)],
+        );
+        update_host_cache(&mut cache, &extra, &AddressMap::new(), t0);
+        assert_eq!(cache.entries.len(), MAX_HOST_CACHE);
+        assert!(cache.entries.contains_key("new-host.local"));
+        assert!(!cache.entries.contains_key("host-0.local"));
     }
 }

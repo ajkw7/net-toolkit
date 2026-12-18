@@ -198,11 +198,43 @@ impl AddressContexts {
     /// stateful multicast form.
     fn find_multicast_prefix(&self, addr: &Ipv6Addr) -> Option<(u8, AddressContext)> {
         let o = addr.octets();
+        // RFC 3306 / RFC 6282 §3.2.4: Unicast-Prefix-based Multicast requires P=1, T=1.
+        if (o[1] & 0x30) != 0x30 {
+            return None;
+        }
         self.0.iter().enumerate().find_map(|(cid, slot)| {
             let ctx = (*slot)?;
-            (o[3] == ctx.len && o[4..12] == ctx.prefix[0..8]).then_some((cid as u8, ctx))
+            if ctx.len > 64 || o[3] != ctx.len {
+                return None;
+            }
+            let masked = masked_prefix_8(&ctx.prefix, ctx.len);
+            (o[4..12] == masked).then_some((cid as u8, ctx))
         })
     }
+}
+
+fn masked_prefix_8(prefix: &[u8; 16], len: u8) -> [u8; 8] {
+    let bits = len.min(64);
+    let [p0, p1, p2, p3, p4, p5, p6, p7, ..] = *prefix;
+    let mut out = [p0, p1, p2, p3, p4, p5, p6, p7];
+    let full_bytes = usize::from(bits / 8);
+    let rem_bits = bits % 8;
+    if full_bytes < 8 {
+        if rem_bits == 0 {
+            if let Some(tail) = out.get_mut(full_bytes..) {
+                tail.fill(0);
+            }
+        } else {
+            let mask = 0xFFu8 << (8 - rem_bits);
+            if let Some(b) = out.get_mut(full_bytes) {
+                *b &= mask;
+            }
+            if let Some(tail) = out.get_mut(full_bytes + 1..) {
+                tail.fill(0);
+            }
+        }
+    }
+    out
 }
 
 /// An IPv6 header's compressible fields (RFC 6282 IPHC).
@@ -374,8 +406,12 @@ fn nhc_udp(payload: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     let udp_header = payload.get(..8)?;
     let src_port = u16::from_be_bytes(udp_header.get(0..2)?.try_into().ok()?);
     let dst_port = u16::from_be_bytes(udp_header.get(2..4)?.try_into().ok()?);
+    let udp_len = u16::from_be_bytes(udp_header.get(4..6)?.try_into().ok()?);
     let checksum = udp_header.get(6..8)?;
     let udp_payload = payload.get(8..)?;
+    if usize::from(udp_len) != 8 + udp_payload.len() {
+        return None;
+    }
 
     let (p, port_bytes) = compress_ports(src_port, dst_port);
     let mut nhc = Vec::with_capacity(1 + port_bytes.len() + 2);
@@ -512,23 +548,23 @@ impl NextHeaderField {
                     "unsupported IPv6 extension header NHC EID {eid}"
                 )));
             };
-            let &length = data.get(*idx).ok_or(CodecError::Truncated)?;
-            *idx += 1;
-            let length = usize::from(length);
-
             if dispatch & 1 == 0 {
                 let &declared_next = data.get(*idx).ok_or(CodecError::Truncated)?;
-                let options_len = length.checked_sub(1).ok_or_else(|| {
-                    CodecError::InvalidHeader(
-                        "IPv6 extension header NHC length too short for its own Next Header byte"
-                            .into(),
-                    )
-                })?;
-                let options = data
-                    .get(*idx + 1..*idx + 1 + options_len)
-                    .ok_or(CodecError::Truncated)?
-                    .to_vec();
-                *idx += length;
+                *idx += 1;
+                let options = if eid == EID_FRAGMENT {
+                    // RFC 6282 §4.2: Fragment Header has no Length byte; 7 fixed bytes
+                    // follow (1-byte Reserved + 2-byte FragOffset/M + 4-byte ID).
+                    let opts = data.get(*idx..*idx + 7).ok_or(CodecError::Truncated)?;
+                    *idx += 7;
+                    opts.to_vec()
+                } else {
+                    let &length = data.get(*idx).ok_or(CodecError::Truncated)?;
+                    *idx += 1;
+                    let length = usize::from(length);
+                    let opts = data.get(*idx..*idx + length).ok_or(CodecError::Truncated)?;
+                    *idx += length;
+                    opts.to_vec()
+                };
                 ext_layers.push(ExtHeaderLayer { protocol, options });
                 return Ok(Self {
                     ext_layers,
@@ -536,11 +572,18 @@ impl NextHeaderField {
                 });
             }
 
-            let options = data
-                .get(*idx..*idx + length)
-                .ok_or(CodecError::Truncated)?
-                .to_vec();
-            *idx += length;
+            let options = if eid == EID_FRAGMENT {
+                let opts = data.get(*idx..*idx + 7).ok_or(CodecError::Truncated)?;
+                *idx += 7;
+                opts.to_vec()
+            } else {
+                let &length = data.get(*idx).ok_or(CodecError::Truncated)?;
+                *idx += 1;
+                let length = usize::from(length);
+                let opts = data.get(*idx..*idx + length).ok_or(CodecError::Truncated)?;
+                *idx += length;
+                opts.to_vec()
+            };
             ext_layers.push(ExtHeaderLayer { protocol, options });
         }
         Err(CodecError::InvalidHeader(
@@ -575,6 +618,14 @@ impl NextHeaderField {
                 checksum,
             } => {
                 let udp_payload = data.get(idx..).ok_or(CodecError::Truncated)?;
+                let udp_len = 8usize
+                    .checked_add(udp_payload.len())
+                    .and_then(|n| u16::try_from(n).ok())
+                    .ok_or_else(|| {
+                        CodecError::InvalidHeader(
+                            "NHC-UDP payload exceeds 65535-byte UDP length".into(),
+                        )
+                    })?;
                 let checksum = match checksum {
                     Some(c) => c,
                     None => udp_checksum(header, src_port, dst_port, udp_payload),
@@ -582,7 +633,7 @@ impl NextHeaderField {
                 let mut body = Vec::with_capacity(8 + udp_payload.len());
                 body.extend_from_slice(&src_port.to_be_bytes());
                 body.extend_from_slice(&dst_port.to_be_bytes());
-                body.extend_from_slice(&((8 + udp_payload.len()) as u16).to_be_bytes());
+                body.extend_from_slice(&udp_len.to_be_bytes());
                 body.extend_from_slice(&checksum.to_be_bytes());
                 body.extend_from_slice(udp_payload);
                 (17, body)
@@ -595,7 +646,8 @@ impl NextHeaderField {
         let mut next_protocol = tail_protocol;
         let mut reconstructed = tail_bytes;
         for layer in self.ext_layers.into_iter().rev() {
-            let mut header_bytes = reconstruct_ext_header(next_protocol, &layer.options)?;
+            let mut header_bytes =
+                reconstruct_ext_header(layer.protocol, next_protocol, &layer.options)?;
             header_bytes.extend_from_slice(&reconstructed);
             reconstructed = header_bytes;
             next_protocol = layer.protocol;
@@ -621,7 +673,24 @@ fn push_ipv6_padding(out: &mut Vec<u8>, pad: usize) {
 /// Pad1/PadN if the compressor elided it (RFC 6282 §4.2: "A decompressor
 /// MUST ensure that the containing header is padded out to a multiple of
 /// 8 octets").
-fn reconstruct_ext_header(next_header: u8, options: &[u8]) -> Result<Vec<u8>, CodecError> {
+fn reconstruct_ext_header(
+    layer_protocol: u8,
+    next_header: u8,
+    options: &[u8],
+) -> Result<Vec<u8>, CodecError> {
+    if layer_protocol == PROTO_FRAGMENT {
+        if options.len() != 7 {
+            return Err(CodecError::InvalidHeader(
+                "IPv6 Fragment extension header must carry 7 bytes (Reserved + FragOffset/ID)"
+                    .into(),
+            ));
+        }
+        let mut out = Vec::with_capacity(8);
+        out.push(next_header);
+        out.extend_from_slice(options);
+        return Ok(out);
+    }
+
     let unpadded_len = 2 + options.len();
     let padded_len = unpadded_len.div_ceil(8) * 8;
     if padded_len > MAX_EXT_HEADER_OCTETS {
@@ -633,7 +702,13 @@ fn reconstruct_ext_header(next_header: u8, options: &[u8]) -> Result<Vec<u8>, Co
     out.push(next_header);
     out.push(((padded_len / 8) - 1) as u8);
     out.extend_from_slice(options);
-    push_ipv6_padding(&mut out, padded_len - unpadded_len);
+    if matches!(layer_protocol, PROTO_HOP_BY_HOP | PROTO_DESTINATION_OPTIONS) {
+        push_ipv6_padding(&mut out, padded_len - unpadded_len);
+    } else if padded_len != unpadded_len {
+        return Err(CodecError::InvalidHeader(
+            "non-option IPv6 extension header is not 8-octet aligned".into(),
+        ));
+    }
     debug_assert_eq!(out.len(), padded_len);
     Ok(out)
 }
@@ -647,6 +722,12 @@ fn reconstruct_ext_header(next_header: u8, options: &[u8]) -> Result<Vec<u8>, Co
 fn parse_plain_ext_header(next_header: u8, payload: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     protocol_to_eid(next_header)?;
     let &inner_next = payload.first()?;
+    if next_header == PROTO_FRAGMENT {
+        // RFC 2460 §4.5: fixed 8-octet Fragment Header (no Hdr Ext Len).
+        let options = payload.get(1..8)?;
+        let rest = payload.get(8..)?;
+        return Some((inner_next, options, rest));
+    }
     let &hdr_ext_len = payload.get(1)?;
     let total_len = (usize::from(hdr_ext_len) + 1) * 8;
     let options = payload.get(2..total_len)?;
@@ -654,15 +735,6 @@ fn parse_plain_ext_header(next_header: u8, payload: &[u8]) -> Option<(u8, &[u8],
     Some((inner_next, options, rest))
 }
 
-/// Compresses one IPv6 Extension Header (RFC 6282 §4.2) matching
-/// `next_header`, chaining into NHC-UDP for what follows when applicable
-/// — the same opportunistic pattern as [`nhc_udp`]. Never elides this
-/// layer's own trailing Pad1/PadN (always sent inline; the same "never
-/// wrong, only sometimes not maximally compressed" choice already made
-/// for the UDP checksum). At most one layer deep: a second, inner
-/// extension header is left inline rather than NHC-chained further —
-/// [`decompress`] still accepts a longer chain from a peer that does,
-/// via [`NextHeaderField::read`]'s general loop.
 fn nhc_ext_header(next_header: u8, payload: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let (inner_next, options, rest) = parse_plain_ext_header(next_header, payload)?;
     let eid = protocol_to_eid(next_header)?;
@@ -671,17 +743,16 @@ fn nhc_ext_header(next_header: u8, payload: &[u8]) -> Option<(Vec<u8>, Vec<u8>)>
     let layer_nh = u8::from(chained_udp.is_some());
     let dispatch = 0xE0 | (eid << 1) | layer_nh;
 
-    let mut layer_body = Vec::with_capacity(1 + options.len());
-    if layer_nh == 0 {
-        layer_body.push(inner_next);
-    }
-    layer_body.extend_from_slice(options);
-    let length: u8 = layer_body.len().try_into().ok()?;
-
-    let mut nhc = Vec::with_capacity(2 + layer_body.len());
+    let mut nhc = Vec::with_capacity(3 + options.len());
     nhc.push(dispatch);
-    nhc.push(length);
-    nhc.extend_from_slice(&layer_body);
+    if layer_nh == 0 {
+        nhc.push(inner_next);
+    }
+    if eid != EID_FRAGMENT {
+        let length: u8 = options.len().try_into().ok()?;
+        nhc.push(length);
+    }
+    nhc.extend_from_slice(options);
 
     let tail_payload = match chained_udp {
         Some((udp_nhc, udp_payload)) => {
@@ -748,15 +819,14 @@ fn encode_unicast(
                 inline: short.to_vec(),
             };
         }
-        // `iid` inline always reconstructs `addr` exactly: `ctx.matches`
-        // already guarantees agreement on the bits `ctx` covers, and the
-        // rest is `addr`'s own real IID bits, sent verbatim.
-        return AddressEncoding {
-            stateful: true,
-            mode: 0b01,
-            context_id: Some(cid),
-            inline: iid.to_vec(),
-        };
+        if merged_address(&ctx.prefix, ctx.len, iid) == *addr {
+            return AddressEncoding {
+                stateful: true,
+                mode: 0b01,
+                context_id: Some(cid),
+                inline: iid.to_vec(),
+            };
+        }
     }
 
     let (mode, elided) = addr_mode(addr, l2);
@@ -831,15 +901,20 @@ fn multicast_from_context(
     riid: u8,
     group: [u8; 4],
     ctx: &AddressContext,
-) -> Ipv6Addr {
+) -> Result<Ipv6Addr, CodecError> {
+    if ctx.len > 64 {
+        return Err(CodecError::InvalidHeader(
+            "stateful multicast context length exceeds 64 bits".into(),
+        ));
+    }
     let mut o = [0u8; 16];
     o[0] = 0xff;
     o[1] = (flags << 4) | scope;
     o[2] = riid;
     o[3] = ctx.len;
-    o[4..12].copy_from_slice(&ctx.prefix[0..8]);
+    o[4..12].copy_from_slice(&masked_prefix_8(&ctx.prefix, ctx.len));
     o[12..16].copy_from_slice(&group);
-    Ipv6Addr::from(o)
+    Ok(Ipv6Addr::from(o))
 }
 
 /// Chooses how to encode a multicast destination (RFC 6282 §3.2.3/§3.2.4):
@@ -941,27 +1016,28 @@ pub fn compress(
     }
 
     if !tf_elided {
-        out.push(header.traffic_class);
+        // RFC 6282 §3.2.1: ECN (2 MSB) | DSCP (6 LSB).
+        let wire_tc = ((header.traffic_class & 0x03) << 6) | (header.traffic_class >> 2);
+        out.push(wire_tc);
         let fl = header.flow_label & 0x000F_FFFF;
         out.push(((fl >> 16) & 0x0F) as u8);
         out.push(((fl >> 8) & 0xFF) as u8);
         out.push((fl & 0xFF) as u8);
     }
+    if nh == 0 {
+        out.push(header.next_header);
+    }
     if hlim_inline {
         out.push(header.hop_limit);
-    }
-    // Next Header, inline or LOWPAN_NHC — either way this is its wire
-    // position: right after HLIM, before the addresses (RFC 6282
-    // compresses the field in place, it doesn't relocate it).
-    match &nhc {
-        Some((nhc_bytes, _)) => out.extend_from_slice(nhc_bytes),
-        None => out.push(header.next_header),
     }
     out.extend_from_slice(&src.inline);
     out.extend_from_slice(&dst.inline);
 
     match nhc {
-        Some((_, tail_payload)) => out.extend_from_slice(&tail_payload),
+        Some((nhc_bytes, tail_payload)) => {
+            out.extend_from_slice(&nhc_bytes);
+            out.extend_from_slice(&tail_payload);
+        }
         None => out.extend_from_slice(payload),
     }
     out
@@ -975,12 +1051,30 @@ fn parse_traffic_class_flow_label(
     match tf {
         0b11 => Ok((0, 0)),
         0b00 => {
-            let Some(&[tc, b1, b2, b3]) = data.get(*idx..*idx + 4) else {
+            let Some(&[wire_tc, b1, b2, b3]) = data.get(*idx..*idx + 4) else {
                 return Err(CodecError::Truncated);
             };
+            let tc = ((wire_tc & 0x3F) << 2) | (wire_tc >> 6);
             let fl = ((b1 as u32 & 0x0F) << 16) | ((b2 as u32) << 8) | (b3 as u32);
             *idx += 4;
             Ok((tc, fl))
+        }
+        0b01 => {
+            let Some(&[b0, b1, b2]) = data.get(*idx..*idx + 3) else {
+                return Err(CodecError::Truncated);
+            };
+            let ecn = b0 >> 6;
+            let fl = ((b0 as u32 & 0x0F) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+            *idx += 3;
+            Ok((ecn, fl))
+        }
+        0b10 => {
+            let Some(&wire_tc) = data.get(*idx) else {
+                return Err(CodecError::Truncated);
+            };
+            *idx += 1;
+            let tc = ((wire_tc & 0x3F) << 2) | (wire_tc >> 6);
+            Ok((tc, 0))
         }
         _ => Err(CodecError::InvalidHeader("unsupported TF mode".into())),
     }
@@ -1021,6 +1115,32 @@ fn parse_stateless_addr(
 ) -> Result<Ipv6Addr, CodecError> {
     match mode {
         0b00 => read_inline_addr(data, idx),
+        0b01 => {
+            let iid: [u8; 8] = data
+                .get(*idx..*idx + 8)
+                .ok_or(CodecError::Truncated)?
+                .try_into()
+                .expect("range of width 8");
+            *idx += 8;
+            Ok(merged_address(
+                &[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                64,
+                iid,
+            ))
+        }
+        0b10 => {
+            let short: [u8; 2] = data
+                .get(*idx..*idx + 2)
+                .ok_or(CodecError::Truncated)?
+                .try_into()
+                .expect("range of width 2");
+            *idx += 2;
+            Ok(merged_address(
+                &[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                64,
+                iid_from_short_form(short),
+            ))
+        }
         0b11 => {
             let l2 = l2.ok_or_else(|| {
                 CodecError::InvalidHeader("elided address needs an L2 address".into())
@@ -1116,17 +1236,21 @@ pub fn decompress<'a>(
     };
 
     let (traffic_class, flow_label) = parse_traffic_class_flow_label(d.tf, data, &mut idx)?;
+    let inline_next_header = if d.nh == 0 {
+        Some(NextHeaderField::read(0, data, &mut idx)?)
+    } else {
+        None
+    };
     let hop_limit = parse_hop_limit(d.hlim_mode, data, &mut idx)?;
-
-    // Next Header, inline or LOWPAN_NHC: its wire position is right
-    // here, before the addresses — see `NextHeaderField`'s doc for why
-    // resolving it fully (in particular, a UDP checksum RFC 6282's `C=1`
-    // elided) has to wait until the addresses below are known.
-    let next_header_field = NextHeaderField::read(d.nh, data, &mut idx)?;
 
     let (src, dst) = parse_decompress_addresses(
         &d, data, &mut idx, src_cid, dst_cid, src_l2, dst_l2, contexts,
     )?;
+
+    let next_header_field = match inline_next_header {
+        Some(field) => field,
+        None => NextHeaderField::read(d.nh, data, &mut idx)?,
+    };
     debug_assert!(
         idx <= data.len(),
         "parsed index must stay within the input slice"
@@ -1274,7 +1398,7 @@ fn parse_stateful_multicast(
     let scope = bytes[0] & 0x0F;
     let riid = bytes[1];
     let group = [bytes[2], bytes[3], bytes[4], bytes[5]];
-    Ok(multicast_from_context(flags, scope, riid, group, &context))
+    multicast_from_context(flags, scope, riid, group, &context)
 }
 
 const FRAG_FIRST: u8 = 0xC0;
@@ -1393,6 +1517,15 @@ impl Reassembler {
         dst_l2: Option<&L2Addr>,
     ) -> Result<Option<Vec<u8>>, CodecError> {
         let (tag, size, offset_bytes, payload) = parse_fragment_header(frag)?;
+        if payload.is_empty()
+            || offset_bytes
+                .checked_add(payload.len())
+                .is_none_or(|end| end > size)
+        {
+            return Err(CodecError::InvalidHeader(
+                "fragment payload empty or exceeds datagram size".into(),
+            ));
+        }
         let key: ReassemblyKey = (src_l2.copied(), dst_l2.copied(), tag);
 
         self.evict_oldest_if_at_capacity(&key);
@@ -1459,6 +1592,11 @@ fn parse_fragment_header(frag: &[u8]) -> Result<(u16, usize, usize, &[u8]), Code
         let Some(&offset_unit) = frag.get(4) else {
             return Err(CodecError::Truncated);
         };
+        if offset_unit == 0 {
+            return Err(CodecError::InvalidHeader(
+                "subsequent fragment has zero offset".into(),
+            ));
+        }
         let payload = frag.get(5..).expect("frag.get(4) succeeded, so len >= 5");
         ((offset_unit as usize) * 8, payload)
     } else {
@@ -1868,10 +2006,8 @@ mod tests {
         let header = udp_header();
         let udp = udp_payload(40000, 0xF0AB, 0x1234, b"x");
         let compressed = compress(&header, &udp, None, None, &no_contexts());
-        // Dispatch byte immediately after the 2-byte IPHC base (no CID
-        // extension, TF/HLIM elided by udp_header()'s all-default fields
-        // — this test only cares that P encoded to 01).
-        assert_eq!(compressed.get(2).copied(), Some(0xF0 | 0b01));
+        // Dispatch byte follows the 2-byte IPHC base and two 16-byte inline addresses.
+        assert_eq!(compressed.get(34).copied(), Some(0xF0 | 0b01));
         let (decoded, rest) = decompress(&compressed, None, None, &no_contexts()).unwrap();
         assert_eq!(decoded, header);
         assert_eq!(rest.as_ref(), udp);
@@ -1882,7 +2018,7 @@ mod tests {
         let header = udp_header();
         let udp = udp_payload(0xF0CD, 8080, 0x1234, b"x");
         let compressed = compress(&header, &udp, None, None, &no_contexts());
-        assert_eq!(compressed.get(2).copied(), Some(0xF0 | 0b10));
+        assert_eq!(compressed.get(34).copied(), Some(0xF0 | 0b10));
         let (decoded, rest) = decompress(&compressed, None, None, &no_contexts()).unwrap();
         assert_eq!(decoded, header);
         assert_eq!(rest.as_ref(), udp);
@@ -1893,7 +2029,7 @@ mod tests {
         let header = udp_header();
         let udp = udp_payload(0xF0B3, 0xF0BA, 0x1234, b"coap over both-compressed ports");
         let compressed = compress(&header, &udp, None, None, &no_contexts());
-        assert_eq!(compressed.get(2).copied(), Some(0xF0 | 0b11));
+        assert_eq!(compressed.get(34).copied(), Some(0xF0 | 0b11));
         let (decoded, rest) = decompress(&compressed, None, None, &no_contexts()).unwrap();
         assert_eq!(decoded, header);
         assert_eq!(rest.as_ref(), udp);
@@ -1905,7 +2041,7 @@ mod tests {
         let udp = udp_payload(1, 2, 0xABCD, b"");
         let compressed = compress(&header, &udp, None, None, &no_contexts());
         // Dispatch byte's C bit (bit index 2, value 0x04) must be clear.
-        let dispatch = compressed.get(2).copied().unwrap();
+        let dispatch = compressed.get(34).copied().unwrap();
         assert_eq!(dispatch & 0xF8, 0xF0, "must still be the UDP NHC dispatch");
         assert_eq!(dispatch & 0x04, 0, "checksum must not be elided");
     }
@@ -1937,10 +2073,9 @@ mod tests {
             None,
             &no_contexts(),
         );
-        // TF/HLIM are both elided for `udp_header()` and no context/CID
-        // is in play, so the NHC dispatch byte is right after the 2-byte
-        // IPHC base.
-        let dispatch_idx = 2;
+        // TF/HLIM are both elided for `udp_header()`, followed by two
+        // 16-byte inline addresses, so LOWPAN_NHC starts at byte 34.
+        let dispatch_idx = 34;
         let dispatch = frame
             .get(dispatch_idx)
             .copied()
@@ -2102,9 +2237,9 @@ mod tests {
         payload.extend_from_slice(&udp);
 
         let compressed = compress(&header, &payload, None, None, &no_contexts());
-        // Dispatch byte right after the 2-byte IPHC base (TF/HLIM elided):
+        // Dispatch byte follows 2-byte IPHC base + two 16-byte inline addresses:
         // 1110 000 1 = 0xE1 (EID=0 Hop-by-Hop, NH=1 chained into NHC-UDP).
-        assert_eq!(compressed.get(2).copied(), Some(0xE1));
+        assert_eq!(compressed.get(34).copied(), Some(0xE1));
 
         let (decoded, rest) = decompress(&compressed, None, None, &no_contexts()).unwrap();
         assert_eq!(decoded.next_header, PROTO_HOP_BY_HOP);
@@ -2128,7 +2263,7 @@ mod tests {
 
         let compressed = compress(&header, &payload, None, None, &no_contexts());
         assert_eq!(
-            compressed.get(2).copied(),
+            compressed.get(34).copied(),
             Some(0xE0 | (EID_DESTINATION_OPTIONS << 1))
         );
 
@@ -2157,15 +2292,13 @@ mod tests {
         payload.extend_from_slice(b"x");
         let mut compressed = compress(&header, &payload, None, None, &no_contexts());
 
-        // Layout right after the 2-byte IPHC base: dispatch(1), length(1,
-        // =7: the inline inner-next byte + 6 PadN bytes), inner-next(1),
-        // PadN(6). Elide just the PadN — length=1, only the inner-next
-        // byte remains — the shape a peer that drops trailing padding
-        // would send.
-        let length_idx = 3;
-        assert_eq!(compressed.get(length_idx).copied(), Some(7));
-        *compressed.get_mut(length_idx).unwrap() = 1;
-        compressed.drain(length_idx + 2..length_idx + 2 + 6);
+        // Layout after 2-byte IPHC base + 32-byte inline addresses:
+        // dispatch(1), inner-next(1), length(1, =6 PadN bytes), PadN(6).
+        // Elide just the PadN -> length=0.
+        let length_idx = 36;
+        assert_eq!(compressed.get(length_idx).copied(), Some(6));
+        *compressed.get_mut(length_idx).unwrap() = 0;
+        compressed.drain(length_idx + 1..length_idx + 1 + 6);
 
         let (decoded, rest) = decompress(&compressed, None, None, &no_contexts()).unwrap();
         assert_eq!(decoded.next_header, PROTO_HOP_BY_HOP);
@@ -2228,5 +2361,53 @@ mod tests {
         assert_eq!(rest.get(16..18).unwrap(), &1234u16.to_be_bytes());
         assert_eq!(rest.get(18..20).unwrap(), &5678u16.to_be_bytes());
         assert_eq!(rest.get(24..).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn tf00_encodes_ecn_in_top_bits_per_rfc6282() {
+        let header = sample_header(0b1010_1011, 0x12345, 64);
+        let compressed = compress(&header, b"hi", None, None, &no_contexts());
+        // Byte 2 is TF=00 Traffic Class: ECN(2 MSB = 11) | DSCP(6 LSB = 101010) = 0b1110_1010.
+        assert_eq!(compressed.get(2).copied(), Some(0b1110_1010));
+        let (decoded, rest) = decompress(&compressed, None, None, &no_contexts()).unwrap();
+        assert_eq!(decoded, header);
+        assert_eq!(rest.as_ref(), b"hi");
+    }
+
+    #[test]
+    fn nhc_udp_rejects_oversized_payload_without_panicking() {
+        let mut frame = vec![0x7E, 0x00, 0xF0, 0x12, 0x34, 0x56, 0x78];
+        frame.resize(frame.len() + 65_530, 0xAA);
+        assert!(decompress(&frame, None, None, &no_contexts()).is_err());
+    }
+
+    #[test]
+    fn reassembler_does_not_evict_on_malformed_fragment() {
+        let mut r = Reassembler::new();
+        for tag in 0..MAX_PENDING_REASSEMBLIES {
+            let mut frag = vec![0xC0, 20, (tag >> 8) as u8, tag as u8];
+            frag.extend_from_slice(&[1u8; 8]);
+            assert!(r.feed(&frag, None, None).unwrap().is_none());
+        }
+        // Oversized fragment (offset 24 > datagram size 20) must not evict any slot.
+        let bad = [0xE0, 20, 0x99, 0x99, 3, 0xAA];
+        assert!(r.feed(&bad, None, None).is_err());
+        assert_eq!(r.pending.len(), MAX_PENDING_REASSEMBLIES);
+    }
+
+    #[test]
+    fn nhc_fragment_header_decompressed_without_length_byte() {
+        // IPHC: TF=11 (elided), NH=1 (NHC), HL=01 (1), SAM=11, DAM=11 -> 0x7D, 0x33
+        // NHC Frag (EID=2 -> 0b1110_0100 = 0xE4): NH=0 (inline next=59 NoNext), next=59, res=0, off_flags=0x00,0x01, id=0x11223344
+        let frame = [
+            0x7D, 0x33, 0xE4, 59, 0x00, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44, 0xAA,
+        ];
+        let l2 = L2Addr::Short([0x12, 0x34]);
+        let (hdr, rest) = decompress(&frame, Some(&l2), Some(&l2), &no_contexts()).unwrap();
+        assert_eq!(hdr.next_header, 44);
+        assert_eq!(
+            rest.as_ref(),
+            &[59, 0x00, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44, 0xAA]
+        );
     }
 }

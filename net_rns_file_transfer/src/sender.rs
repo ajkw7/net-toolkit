@@ -100,6 +100,7 @@ impl Sender {
     /// the handshake times out/fails). Returns the link id, to be
     /// reused across one or more [`Sender::start_send`] calls.
     pub fn open_link(&mut self, bridge: &mut BridgeClient, dest_hash: &str) -> Result<String> {
+        validate_dest_hash(dest_hash)?;
         let result = bridge.call(
             cmd::LINK_OPEN,
             json!({ "dest_hash": dest_hash }),
@@ -127,17 +128,21 @@ impl Sender {
         link_id: &str,
         file: &Path,
     ) -> Result<()> {
+        let file_path = file
+            .to_str()
+            .ok_or_else(|| FtError::Protocol("file path is not valid UTF-8".to_string()))?;
+
         let label = file
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "sending".to_string());
 
+        self.link_id = Some(link_id.to_string());
         self.resource_id = None;
         self.done = false;
         self.failed = false;
         self.bar = ProgressBar::new(label, 100);
 
-        let file_path = file.to_string_lossy();
         let outcome = bridge
             .call(
                 cmd::RESOURCE_SEND,
@@ -261,6 +266,16 @@ impl Sender {
     }
 }
 
+fn validate_dest_hash(dest_hash: &str) -> Result<()> {
+    if dest_hash.is_empty()
+        || !dest_hash.len().is_multiple_of(2)
+        || !dest_hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(FtError::BadDestinationHash(dest_hash.to_string()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +337,18 @@ mod tests {
 
         assert!(sender.failed, "the earlier failure must stick");
         assert!(!sender.done, "a late 'complete' must not override it");
+    }
+
+    #[test]
+    fn validate_dest_hash_rejects_non_hex() {
+        assert!(matches!(
+            validate_dest_hash("zzzz"),
+            Err(FtError::BadDestinationHash(_))
+        ));
+        assert!(matches!(
+            validate_dest_hash("abc"),
+            Err(FtError::BadDestinationHash(_))
+        ));
+        assert!(validate_dest_hash("0123abcd").is_ok());
     }
 }

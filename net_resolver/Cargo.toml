@@ -2,7 +2,7 @@
 name = "net_resolver"
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 description = "A DNS-over-HTTPS (RFC 8484) and DNS-over-TLS (RFC 7858) resolver client."

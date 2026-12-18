@@ -14,14 +14,14 @@ pub struct Args {
     pub target: Ipv4Addr,
 
     /// Maximum TTL to probe before giving up.
-    #[arg(short = 'm', long, default_value_t = DEFAULT_MAX_HOPS)]
+    #[arg(short = 'm', long, default_value_t = DEFAULT_MAX_HOPS, value_parser = clap::value_parser!(u8).range(1..))]
     pub max_hops: u8,
 
     /// Probes sent per hop.
-    #[arg(short = 'q', long, default_value_t = DEFAULT_PROBES_PER_HOP)]
+    #[arg(short = 'q', long, default_value_t = DEFAULT_PROBES_PER_HOP, value_parser = clap::value_parser!(u8).range(1..))]
     pub probes_per_hop: u8,
 
     /// Per-probe timeout, in milliseconds.
-    #[arg(short = 'w', long, default_value_t = 1000)]
+    #[arg(short = 'w', long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..))]
     pub timeout_ms: u64,
 }

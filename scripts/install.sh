@@ -1,5 +1,6 @@
+#!/usr/bin/env bash
 # Installs to ~/.local/share/net-tools/{bin,rns_bridge}, and drops a
-# thin wrapper per tool into ~/.local/bin that passes --net-dir
+# thin wrapper per example binary into ~/.local/bin.
 #
 # Usage: ./scripts/install.sh
 
@@ -18,25 +19,24 @@ if ! command -v python3 &>/dev/null; then
     exit 1
 fi
 
-echo "==> building release binaries"
-cargo build --workspace --release
+echo "==> building release examples"
+cargo build --workspace --examples --release
 
 echo "==> installing to $PREFIX"
 mkdir -p "$PREFIX/bin" "$BIN_DIR"
 rm -rf "$PREFIX/rns_bridge"   # cp -r into an existing dir nests instead of replacing
 cp -r rns_bridge "$PREFIX/rns_bridge"
+rm -rf "$PREFIX/rns_bridge/__pycache__" "$PREFIX/rns_bridge"/.mypy_cache "$PREFIX/rns_bridge"/.pytest_cache "$PREFIX/rns_bridge"/.ruff_cache "$PREFIX/rns_bridge/tests/__pycache__"
 python3 -m pip install -q -r "$PREFIX/rns_bridge/requirements.txt"
 
-for bin in target/release/*; do
-    [[ -f "$bin" && -x "$bin" ]] || continue
+for bin in target/release/examples/*; do
+    [[ -f "$bin" && -x "$bin" && "$bin" != *.so && "$bin" != *.dylib ]] || continue
     name="$(basename "$bin")"
+    [[ "$name" =~ -[0-9a-f]{16}(\.exe)?$ ]] && continue
     cp "$bin" "$PREFIX/bin/$name"
 
     wrapper="$BIN_DIR/$name"
-    cat > "$wrapper" <<EOF
-#!/usr/bin/env bash
-exec "$PREFIX/bin/$name" --net-dir "$PREFIX" "\$@"
-EOF
+    printf '#!/usr/bin/env bash\nexec %q "$@"\n' "$PREFIX/bin/$name" > "$wrapper"
     chmod +x "$wrapper"
     echo "  installed $name -> $wrapper"
 done

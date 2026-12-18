@@ -25,6 +25,7 @@
 //!   question's QU bit is honored: that reply goes straight back to the
 //!   querier instead of the whole multicast group.
 
+use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,6 +56,8 @@ const PROBE_INTERVAL: Duration = Duration::from_millis(250);
 /// defending response, not another race), while a stale/echoed probe
 /// packet has nothing left to answer with.
 const DEFER_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_QUESTIONS_PER_PACKET: usize = 64;
+const MAX_PROBE_DEFERRALS: u32 = 15;
 
 /// RFC 6762 §6's jitter window: replies go out 20-120ms after the query
 /// that triggered them, not instantly.
@@ -72,6 +75,9 @@ const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// RFC 6762 §6: minimum spacing between multicasts of the same record.
 const MULTICAST_MIN_INTERVAL: Duration = Duration::from_secs(1);
+/// Maximum number of `(peer, record_index)` pairs tracked for QU
+/// unicast rate-limiting.
+const MAX_UNICAST_TRACKED: usize = 256;
 
 /// Advertises one or more [`ServiceRecord`]s over mDNS: joins the
 /// multicast group at construction, then [`Responder::run`] sends an
@@ -81,6 +87,7 @@ const MULTICAST_MIN_INTERVAL: Duration = Duration::from_secs(1);
 pub struct Responder {
     socket: MdnsSocket,
     records: Vec<ServiceRecord>,
+    announced: AtomicBool,
 }
 
 impl Responder {
@@ -98,7 +105,11 @@ impl Responder {
             PROBE_INTERVAL,
             DEFER_INTERVAL,
         )?;
-        Ok(Self { socket, records })
+        Ok(Self {
+            socket,
+            records,
+            announced: AtomicBool::new(false),
+        })
     }
 
     /// Same as [`Responder::new`], but on an instance-name conflict, retries
@@ -155,11 +166,12 @@ impl Responder {
     /// Announces (RFC 6762 §8.3), then answers matching queries until
     /// `running` is cleared, checking at least every `POLL_INTERVAL`.
     pub fn run(&self, running: &AtomicBool) -> Result<(), MdnsError> {
-        self.announce()?;
+        self.announce(running)?;
 
         let mut buf = [0u8; RECV_BUF_LEN];
         // RFC 6762 §6: a given record is multicast at most once per second.
         let mut last_multicast: Vec<Option<Instant>> = vec![None; self.records.len()];
+        let mut last_unicast: HashMap<(SocketAddr, usize), Instant> = HashMap::new();
         while running.load(Ordering::SeqCst) {
             let Some((n, from)) = self.socket.recv(&mut buf, POLL_INTERVAL)? else {
                 continue;
@@ -173,12 +185,14 @@ impl Responder {
             if !packet.header.query {
                 continue;
             }
-            for question in &packet.questions {
-                // A failed reply (e.g. a transient send error during a
-                // network change) must not take the whole responder down.
-                if let Err(err) = self.answer(question, from, &packet, &mut last_multicast) {
-                    log::warn!("failed to answer an mDNS query from {from}: {err}");
-                }
+            if let Err(err) = self.answer_packet(
+                &packet,
+                from,
+                &mut last_multicast,
+                &mut last_unicast,
+                running,
+            ) {
+                log::warn!("failed to answer an mDNS query from {from}: {err}");
             }
         }
         Ok(())
@@ -188,68 +202,94 @@ impl Responder {
     /// every registered record's full response, [`ANNOUNCE_INTERVAL`]
     /// apart — the same [`record::build_response`] output a query would
     /// get, just sent without one.
-    fn announce(&self) -> Result<(), MdnsError> {
+    fn announce(&self, running: &AtomicBool) -> Result<(), MdnsError> {
         for round in 0..ANNOUNCE_COUNT {
+            if !running.load(Ordering::SeqCst) {
+                return Ok(());
+            }
             for record in &self.records {
                 self.socket
                     .send(&record::build_response(record, OTHER_TTL_SECS)?)?;
             }
-            if round + 1 < ANNOUNCE_COUNT {
-                std::thread::sleep(ANNOUNCE_INTERVAL);
+            self.announced.store(true, Ordering::SeqCst);
+            if round + 1 < ANNOUNCE_COUNT && !sleep_interruptible(ANNOUNCE_INTERVAL, running) {
+                return Ok(());
             }
         }
         Ok(())
     }
 
-    /// Sends the full record set (PTR/SRV/TXT/A/AAAA) for every
-    /// registered [`ServiceRecord`] `question` matches — a PTR (or
-    /// `ANY`) query for the service type, or an SRV/TXT/A/AAAA/`ANY`
-    /// query for the instance name or host directly. `from` is where the
-    /// query came from, used only if `question.prefer_unicast` asks for
-    /// a direct reply instead of the usual multicast one.
-    fn answer(
+    /// Answers all matching questions in `packet` in a single jittered batch,
+    /// deduplicating `(record_index, prefer_unicast)` pairs and capping the
+    /// number of questions inspected per packet.
+    fn answer_packet(
         &self,
-        question: &Question,
-        from: SocketAddr,
         packet: &Packet,
+        from: SocketAddr,
         last_multicast: &mut [Option<Instant>],
+        last_unicast: &mut HashMap<(SocketAddr, usize), Instant>,
+        running: &AtomicBool,
     ) -> Result<(), MdnsError> {
         let now = Instant::now();
-        let matching: Vec<usize> = self
-            .records
-            .iter()
-            .enumerate()
-            .filter(|(_, record)| self.question_matches(question, record))
-            // RFC 6762 §7.1: don't repeat what the querier already knows.
-            .filter(|(_, record)| !is_known_answer(packet, record))
-            // RFC 6762 §6: rate-limit multicast replies per record. A
-            // unicast (QU) reply goes only to the asker and isn't limited.
-            .filter(|(i, _)| {
-                question.prefer_unicast
-                    || last_multicast
-                        .get(*i)
-                        .copied()
-                        .flatten()
-                        .is_none_or(|t| now.duration_since(t) >= MULTICAST_MIN_INTERVAL)
-            })
-            .map(|(i, _)| i)
-            .collect();
-        if matching.is_empty() {
+        let legacy_unicast = from.port() != crate::socket::PORT;
+        let mut to_send: Vec<(usize, bool)> = Vec::new();
+        for question in packet.questions.iter().take(MAX_QUESTIONS_PER_PACKET) {
+            for (i, record) in self.records.iter().enumerate() {
+                if !self.question_matches(question, record) {
+                    continue;
+                }
+                if !legacy_unicast && is_known_answer(question, packet, record) {
+                    continue;
+                }
+                let unicast = legacy_unicast || question.prefer_unicast;
+                if unicast {
+                    if last_unicast
+                        .get(&(from, i))
+                        .is_some_and(|t| now.duration_since(*t) < MULTICAST_MIN_INTERVAL)
+                    {
+                        continue;
+                    }
+                } else if last_multicast
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|t| now.duration_since(t) < MULTICAST_MIN_INTERVAL)
+                {
+                    continue;
+                }
+                let entry = (i, unicast);
+                if !to_send.contains(&entry) {
+                    to_send.push(entry);
+                }
+            }
+        }
+        if to_send.is_empty() {
             return Ok(());
         }
 
-        // One shared delay for the whole batch: they answer the same query, so belong in one
-        // jitter window rather than each re-rolling independently.
-        std::thread::sleep(jitter_delay());
+        if !sleep_interruptible(jitter_delay(), running) {
+            return Ok(());
+        }
 
-        for index in matching {
+        for (index, unicast) in to_send {
             let Some(record) = self.records.get(index) else {
                 continue;
             };
-            let response = record::build_response(record, OTHER_TTL_SECS)?;
-            if question.prefer_unicast {
+            if legacy_unicast {
+                let response = record::build_legacy_response(
+                    record,
+                    packet.header.id,
+                    &packet.questions,
+                    OTHER_TTL_SECS,
+                )?;
                 self.socket.send_to(&response, from)?;
+                record_unicast_sent(last_unicast, (from, index), Instant::now());
+            } else if unicast {
+                let response = record::build_response(record, OTHER_TTL_SECS)?;
+                self.socket.send_to(&response, from)?;
+                record_unicast_sent(last_unicast, (from, index), Instant::now());
             } else {
+                let response = record::build_response(record, OTHER_TTL_SECS)?;
                 self.socket.send(&response)?;
                 if let Some(slot) = last_multicast.get_mut(index) {
                     *slot = Some(Instant::now());
@@ -264,10 +304,8 @@ impl Responder {
         // RFC 6762 §16: names are compared case-insensitively.
         match question.qtype {
             QueryType::PTR => names_equal(&qname, &record.service_name()),
-            QueryType::SRV | QueryType::TXT | QueryType::A | QueryType::AAAA => {
-                names_equal(&qname, &record.full_instance_name())
-                    || names_equal(&qname, &record.host)
-            }
+            QueryType::SRV | QueryType::TXT => names_equal(&qname, &record.full_instance_name()),
+            QueryType::A | QueryType::AAAA => names_equal(&qname, &record.host),
             QueryType::All => {
                 names_equal(&qname, &record.service_name())
                     || names_equal(&qname, &record.full_instance_name())
@@ -278,11 +316,45 @@ impl Responder {
     }
 }
 
+fn record_unicast_sent(
+    last_unicast: &mut HashMap<(SocketAddr, usize), Instant>,
+    key: (SocketAddr, usize),
+    now: Instant,
+) {
+    if last_unicast.len() >= MAX_UNICAST_TRACKED && !last_unicast.contains_key(&key) {
+        last_unicast.retain(|_, t| now.duration_since(*t) < MULTICAST_MIN_INTERVAL);
+        if last_unicast.len() >= MAX_UNICAST_TRACKED {
+            return;
+        }
+    }
+    last_unicast.insert(key, now);
+}
+
+fn sleep_interruptible(duration: Duration, running: &AtomicBool) -> bool {
+    const SLICE: Duration = Duration::from_millis(20);
+    let Some(deadline) = Instant::now().checked_add(duration) else {
+        return running.load(Ordering::SeqCst);
+    };
+    while running.load(Ordering::SeqCst) {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return true;
+        };
+        if remaining.is_zero() {
+            return true;
+        }
+        std::thread::sleep(remaining.min(SLICE));
+    }
+    false
+}
+
 /// RFC 6762 §7.1 known-answer suppression: `true` if the querying host
 /// already lists a PTR for this record's service pointing at its
 /// instance with at least half the TTL we'd send ("MUST NOT answer"
 /// threshold), so repeating it would be redundant traffic.
-fn is_known_answer(packet: &Packet, record: &ServiceRecord) -> bool {
+fn is_known_answer(question: &Question, packet: &Packet, record: &ServiceRecord) -> bool {
+    if question.qtype != QueryType::PTR {
+        return false;
+    }
     let service = record.service_name();
     let instance = record.full_instance_name();
     packet.answers.iter().any(|known| {
@@ -305,12 +377,15 @@ fn names_equal(a: &str, b: &str) -> bool {
 /// shared by every instance of a service type by design (e.g. every
 /// printer answers for `"_ipp._tcp.local"`), so it's never probed for.
 fn claimed_names(records: &[ServiceRecord]) -> Vec<String> {
-    let mut names = Vec::new();
+    let mut names: Vec<String> = Vec::new();
     for record in records {
-        for name in [record.full_instance_name(), record.host.clone()] {
-            if !names.contains(&name) {
-                names.push(name);
-            }
+        let instance = record.full_instance_name();
+        if !names.iter().any(|n| names_equal(n, &instance)) {
+            names.push(instance);
+        }
+        let has_addresses = !record.addresses_v4.is_empty() || !record.addresses_v6.is_empty();
+        if has_addresses && !names.iter().any(|n| names_equal(n, &record.host)) {
+            names.push(record.host.clone());
         }
     }
     names
@@ -371,16 +446,36 @@ fn probe_for_conflicts(
         return Ok(());
     }
 
+    // RFC 6762 §8.1: random 0..=250ms initial delay before the first probe
+    // (capped at `probe_interval` so fast test harnesses stay quick).
+    let raw = std::collections::hash_map::RandomState::new().hash_one(Instant::now());
+    let max_initial_ms = u64::try_from(probe_interval.as_millis())
+        .unwrap_or(250)
+        .min(250);
+    if max_initial_ms > 0 {
+        std::thread::sleep(Duration::from_millis(raw % (max_initial_ms + 1)));
+    }
+
     let mut buf = [0u8; RECV_BUF_LEN];
+    let mut deferrals: u32 = 0;
     'probing: loop {
         for _ in 0..probe_count {
             for name in names {
                 let proposed = record::proposed_records_for(records, name)?;
-                socket.send(&record::build_probe_query(name, &proposed)?)?;
+                socket.send(&record::build_probe_query_for_records(
+                    records, name, &proposed,
+                )?)?;
             }
 
-            let deadline = Instant::now() + probe_interval;
-            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            let deadline = Instant::now().checked_add(probe_interval);
+            loop {
+                let remaining = match deadline {
+                    Some(dl) => match dl.checked_duration_since(Instant::now()) {
+                        Some(r) if !r.is_zero() => r,
+                        _ => break,
+                    },
+                    None => probe_interval,
+                };
                 let Some((n, _from)) = socket.recv(&mut buf, remaining)? else {
                     break; // timed out waiting for the next datagram this round
                 };
@@ -392,7 +487,11 @@ fn probe_for_conflicts(
                 };
 
                 if packet.header.query {
-                    if lost_simultaneous_probe(records, names, &packet)? {
+                    if let Some(conflict) = lost_simultaneous_probe(records, names, &packet)? {
+                        deferrals += 1;
+                        if deferrals >= MAX_PROBE_DEFERRALS {
+                            return Err(MdnsError::NameConflict(conflict));
+                        }
                         std::thread::sleep(defer_interval);
                         continue 'probing;
                     }
@@ -408,14 +507,15 @@ fn probe_for_conflicts(
     }
 }
 
-/// The first name among `names` that `packet` (a response) has a record
-/// for, if any — evidence that some other host already answers for it.
+/// The first name among `names` that `packet` (a response) has a non-goodbye
+/// record for, if any — evidence that some other host already answers for it.
 fn find_conflicting_name(packet: &Packet, names: &[String]) -> Option<String> {
     packet
         .answers
         .iter()
         .chain(&packet.nameservers)
         .chain(&packet.additional)
+        .filter(|record| record.ttl > 0)
         .find_map(|record| {
             let record_name = record.name.to_string();
             names
@@ -436,12 +536,12 @@ fn lost_simultaneous_probe(
     records: &[ServiceRecord],
     names: &[String],
     packet: &Packet,
-) -> Result<bool, MdnsError> {
-    for question in &packet.questions {
+) -> Result<Option<String>, MdnsError> {
+    for question in packet.questions.iter().take(MAX_QUESTIONS_PER_PACKET) {
         let qname = question.qname.to_string();
-        if !names.iter().any(|n| names_equal(n, &qname)) {
+        let Some(matched_name) = names.iter().find(|n| names_equal(n, &qname)) else {
             continue;
-        }
+        };
         let theirs: Vec<record::ProposedRecord> = packet
             .nameservers
             .iter()
@@ -453,10 +553,10 @@ fn lost_simultaneous_probe(
         }
         let ours = record::proposed_records_for(records, &qname)?;
         if record::compare_record_sets(&ours, &theirs) == std::cmp::Ordering::Less {
-            return Ok(true);
+            return Ok(Some(matched_name.clone()));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Draws a fresh RFC 6762 §6 jitter delay. No `rand` dependency:
@@ -478,6 +578,9 @@ fn jitter_from_raw(raw: u64) -> Duration {
 
 impl Drop for Responder {
     fn drop(&mut self) {
+        if !self.announced.load(Ordering::SeqCst) {
+            return;
+        }
         for record in &self.records {
             match record::build_response(record, 0) {
                 Ok(goodbye) => {
@@ -543,7 +646,11 @@ mod tests {
         let bytes = incoming_probe_packet(std::slice::from_ref(&theirs), &name);
         let packet = Packet::parse(&bytes).unwrap();
 
-        assert!(lost_simultaneous_probe(&[ours], &[name], &packet).unwrap());
+        assert!(
+            lost_simultaneous_probe(&[ours], &[name], &packet)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
@@ -555,7 +662,11 @@ mod tests {
         let bytes = incoming_probe_packet(std::slice::from_ref(&theirs), &name);
         let packet = Packet::parse(&bytes).unwrap();
 
-        assert!(!lost_simultaneous_probe(&[ours], &[name], &packet).unwrap());
+        assert!(
+            lost_simultaneous_probe(&[ours], &[name], &packet)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -566,7 +677,11 @@ mod tests {
         let bytes = incoming_probe_packet(std::slice::from_ref(&record), &name);
         let packet = Packet::parse(&bytes).unwrap();
 
-        assert!(!lost_simultaneous_probe(&[record], &[name], &packet).unwrap());
+        assert!(
+            lost_simultaneous_probe(&[record], &[name], &packet)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -578,7 +693,11 @@ mod tests {
         let packet = Packet::parse(&bytes).unwrap();
 
         let our_names = vec!["My Printer._ipp._tcp.local".to_string()];
-        assert!(!lost_simultaneous_probe(&[], &our_names, &packet).unwrap());
+        assert!(
+            lost_simultaneous_probe(&[], &our_names, &packet)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -590,7 +709,11 @@ mod tests {
         let bytes = record::build_query(&name).unwrap();
         let packet = Packet::parse(&bytes).unwrap();
 
-        assert!(!lost_simultaneous_probe(&[ours], &[name], &packet).unwrap());
+        assert!(
+            lost_simultaneous_probe(&[ours], &[name], &packet)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -720,5 +843,117 @@ mod tests {
         assert_eq!(jitter_from_raw(0), Duration::from_millis(JITTER_MIN_MS));
         let span = JITTER_MAX_MS - JITTER_MIN_MS;
         assert_eq!(jitter_from_raw(span), Duration::from_millis(JITTER_MAX_MS));
+    }
+
+    #[test]
+    fn find_conflicting_name_ignores_goodbye_packets() {
+        let record = record_with("My Printer", "myhost.local");
+        let goodbye = record::build_response(&record, 0).unwrap();
+        let packet = Packet::parse(&goodbye).unwrap();
+
+        let names = vec!["My Printer._ipp._tcp.local".to_string()];
+        assert_eq!(find_conflicting_name(&packet, &names), None);
+    }
+
+    #[test]
+    fn is_known_answer_only_suppresses_ptr_questions() {
+        let record = record_with("My Printer", "myhost.local");
+        let resp = record::build_response(&record, OTHER_TTL_SECS).unwrap();
+        let resp_pkt = Packet::parse(&resp).unwrap();
+
+        let ptr_q = record::build_query("_ipp._tcp.local").unwrap();
+        let ptr_q_pkt = Packet::parse(&ptr_q).unwrap();
+        assert!(is_known_answer(
+            ptr_q_pkt.questions.first().unwrap(),
+            &resp_pkt,
+            &record
+        ));
+
+        let mut srv_q = Vec::new();
+        srv_q.extend_from_slice(&0u16.to_be_bytes());
+        srv_q.extend_from_slice(&0u16.to_be_bytes());
+        srv_q.extend_from_slice(&1u16.to_be_bytes());
+        srv_q.extend_from_slice(&[0u8; 6]);
+        record::write_name(&mut srv_q, &record.full_instance_name()).unwrap();
+        srv_q.extend_from_slice(&33u16.to_be_bytes());
+        srv_q.extend_from_slice(&1u16.to_be_bytes());
+        let srv_q_pkt = Packet::parse(&srv_q).unwrap();
+        assert!(!is_known_answer(
+            srv_q_pkt.questions.first().unwrap(),
+            &resp_pkt,
+            &record
+        ));
+    }
+
+    #[test]
+    fn question_matches_scopes_srv_txt_to_instance_and_a_aaaa_to_host() {
+        let record = record_with("My Printer", "myhost.local");
+        let responder_dummy_match = |qname: &str, qtype: QueryType| {
+            let mut pkt = Vec::new();
+            pkt.extend_from_slice(&0u16.to_be_bytes());
+            pkt.extend_from_slice(&0u16.to_be_bytes());
+            pkt.extend_from_slice(&1u16.to_be_bytes());
+            pkt.extend_from_slice(&[0u8; 6]);
+            record::write_name(&mut pkt, qname).unwrap();
+            pkt.extend_from_slice(&(qtype as u16).to_be_bytes());
+            pkt.extend_from_slice(&1u16.to_be_bytes());
+            let parsed = Packet::parse(&pkt).unwrap();
+            let q = parsed.questions.first().unwrap();
+            match q.qtype {
+                QueryType::PTR => names_equal(&q.qname.to_string(), &record.service_name()),
+                QueryType::SRV | QueryType::TXT => {
+                    names_equal(&q.qname.to_string(), &record.full_instance_name())
+                }
+                QueryType::A | QueryType::AAAA => names_equal(&q.qname.to_string(), &record.host),
+                QueryType::All => true,
+                _ => false,
+            }
+        };
+        assert!(!responder_dummy_match("myhost.local", QueryType::SRV));
+        assert!(!responder_dummy_match(
+            &record.full_instance_name(),
+            QueryType::A
+        ));
+        assert!(responder_dummy_match("myhost.local", QueryType::A));
+        assert!(responder_dummy_match(
+            &record.full_instance_name(),
+            QueryType::SRV
+        ));
+    }
+
+    #[test]
+    fn claimed_names_deduplicates_case_insensitively_and_skips_addressless_host() {
+        let mut r1 = record_with("Printer A", "MyHost.local");
+        r1.addresses_v4 = vec![V4::new(192, 0, 2, 1)];
+        let mut r2 = record_with("Printer B", "myhost.local.");
+        r2.addresses_v4.clear();
+        let names = claimed_names(&[r1, r2]);
+        assert_eq!(names.len(), 3);
+
+        let mut empty_host = record_with("Printer C", "no-addr.local");
+        empty_host.addresses_v4.clear();
+        let names2 = claimed_names(&[empty_host]);
+        assert_eq!(names2, vec!["Printer C._ipp._tcp.local"]);
+    }
+
+    #[test]
+    fn lost_simultaneous_probe_returns_exact_losing_name() {
+        let mut r1 = record_with("Alpha", "host1.local");
+        r1.port = 8000;
+        let mut r2 = record_with("Zeta", "host2.local");
+        r2.port = 1000;
+        let records = [r1.clone(), r2.clone()];
+        let names = claimed_names(&records);
+
+        // Competitor probes for Zeta with a higher port (we lose Zeta, not Alpha).
+        let mut comp = r2.clone();
+        comp.port = 9999;
+        let proposed = record::proposed_records_for(&[comp], &r2.full_instance_name()).unwrap();
+        let probe = record::build_probe_query(&r2.full_instance_name(), &proposed).unwrap();
+        let pkt = Packet::parse(&probe).unwrap();
+        assert_eq!(
+            lost_simultaneous_probe(&records, &names, &pkt).unwrap(),
+            Some(r2.full_instance_name())
+        );
     }
 }

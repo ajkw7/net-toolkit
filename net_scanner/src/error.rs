@@ -19,10 +19,11 @@ pub enum ScanError {
     #[error("no suitable network interface found: {0}")]
     NoInterface(String),
 
-    /// More targets than a 16-bit ICMP sequence number can distinguish;
-    /// scanning them would silently misattribute replies, so the scan is
-    /// refused instead. Split the target list into smaller batches.
-    #[error("too many targets for one ICMP sweep ({0}; max {max})", max = crate::icmp::MAX_TARGETS)]
+    /// More targets than a 16-bit sequence number or single sweep can
+    /// distinguish; scanning them would silently misattribute replies or
+    /// exhaust memory, so the scan is refused instead. Split the target
+    /// list into smaller batches.
+    #[error("too many targets for one sweep ({0}; max {max})", max = crate::icmp::MAX_TARGETS)]
     TooManyTargets(usize),
 
     /// Sending a probe or reading a reply failed for a reason other

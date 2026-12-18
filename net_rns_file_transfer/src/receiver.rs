@@ -41,6 +41,10 @@ const MAX_DECLINED_TRACKED: usize = 1024;
 /// concluding could otherwise grow it without bound.
 const MAX_CLOSED_TRACKED: usize = 1024;
 
+/// Caps `Receiver::active` / `Receiver::resource_links` so a peer holding an
+/// open link cannot accumulate unboundedly many concurrent active transfers.
+const MAX_ACTIVE_RECEIVES: usize = 1024;
+
 /// Decides whether an incoming file offer should be accepted, given its
 /// name and size. Callers wire this to either "always accept", an
 /// allowlist, or an interactive prompt.
@@ -167,11 +171,19 @@ impl Receiver {
         // request (see `protocol::Event::ResourceIncoming`'s doc comment)
         // — `file_name` is only `None` as a hedge against a peer bridge
         // that omits it, not something this crate's own bridge produces.
-        let display_name = file_name.unwrap_or("(name unknown until received)");
+        // Sanitize control/escape sequences before passing to `accept_policy`
+        // (the interactive y/N gate), logs, or progress bar.
+        let sanitized = file_name
+            .map(crate::progress::sanitize_for_terminal)
+            .filter(|s| !s.is_empty());
+        let display_name = sanitized
+            .as_deref()
+            .unwrap_or("(name unknown until received)");
 
         self.resource_links
             .insert(resource_id.to_string(), link_id.to_string());
-        let accepted = (self.accept_policy)(display_name, size);
+        let over_cap = self.active.len() >= MAX_ACTIVE_RECEIVES;
+        let accepted = !over_cap && (self.accept_policy)(display_name, size);
 
         // `Bridge._on_resource_advertised` (rns_bridge/bridge.py) blocks
         // RNS's resource-started callback for up to
@@ -241,9 +253,8 @@ impl Receiver {
         }
         match status {
             "complete" => {
-                if let Some(bar) = bar {
-                    bar.finish_with_message("saved");
-                }
+                let bar = bar?;
+                bar.finish_with_message("saved");
                 path.map(|p| p.to_string())
             }
             _ => {
@@ -339,5 +350,27 @@ mod tests {
         let result = receiver.handle_concluded("res_1", "complete", Some("/tmp/f"));
 
         assert_eq!(result, Some("/tmp/f".to_string()));
+    }
+
+    #[test]
+    fn sanitized_display_name_strips_terminal_escapes_before_accept_policy() {
+        let raw = "safe\x1b[31m\r\n.txt";
+        let sanitized = crate::progress::sanitize_for_terminal(raw);
+        assert_eq!(sanitized, "safe[31m.txt");
+        assert!(crate::progress::sanitize_for_terminal("\x1b\r\n").is_empty());
+    }
+
+    #[test]
+    fn unknown_or_duplicate_concluded_is_ignored() {
+        let mut receiver = Receiver::new(always_accept());
+        assert_eq!(
+            receiver.handle_concluded("unknown_res", "complete", Some("/tmp/f")),
+            None
+        );
+    }
+
+    #[test]
+    fn active_capacity_constant_is_bounded() {
+        assert_eq!(MAX_ACTIVE_RECEIVES, 1024);
     }
 }

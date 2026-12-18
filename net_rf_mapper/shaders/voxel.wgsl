@@ -85,11 +85,8 @@ fn fs_main(
     // nothing in this shader needs to — normalization happens entirely
     // on the Rust side.
     let s = input.strength;
+    let srgb = vec3<f32>(s, s * 0.25, 1.0 - s);
+    let linear = pow(srgb, vec3<f32>(2.2));
 
-    return vec4<f32>(
-        s,
-        s * 0.25,
-        1.0 - s,
-        1.0
-    );
+    return vec4<f32>(linear, 1.0);
 }
