@@ -4,6 +4,26 @@
 
 use std::io::{self, Write};
 
+/// Strips control characters (including ANSI ESC `\x1b`, `\r`, `\n`) and
+/// Unicode BiDi override/isolate controls so an untrusted peer-supplied
+/// filename cannot spoof terminal prompt/progress lines.
+pub(crate) fn sanitize_for_terminal(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{061C}'
+                )
+        })
+        .collect()
+}
+
 /// A redrawn single-line terminal progress bar for one transfer.
 pub struct ProgressBar {
     label: String,
@@ -15,7 +35,7 @@ impl ProgressBar {
     /// Creates a bar labeled `label`, tracking progress out of `total` (a percentage: pass 100).
     pub fn new(label: impl Into<String>, total: u32) -> Self {
         Self {
-            label: label.into(),
+            label: sanitize_for_terminal(&label.into()),
             total,
             last_printed: u32::MAX,
         }
@@ -82,5 +102,23 @@ mod tests {
         let mut bar = ProgressBar::new("test", 100);
         bar.update(150);
         assert_eq!(bar.last_printed, 100);
+    }
+
+    #[test]
+    fn sanitize_for_terminal_strips_control_and_escape_bytes() {
+        assert_eq!(
+            sanitize_for_terminal("evil\x1b[2J\r\nname.bin\x07"),
+            "evil[2Jname.bin"
+        );
+        let bar = ProgressBar::new("a\x1b[31mb", 100);
+        assert_eq!(bar.label, "a[31mb");
+    }
+
+    #[test]
+    fn sanitize_for_terminal_strips_bidi_controls() {
+        assert_eq!(
+            sanitize_for_terminal("safe\u{202E}gpj.exe\u{202C}"),
+            "safegpj.exe"
+        );
     }
 }

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use etherparse::ArpPacket;
+use etherparse::{ArpHardwareId, ArpPacket, EtherType};
 
 use crate::{
     cli::{Args, ProtocolFilter},
@@ -20,7 +20,9 @@ pub fn handle_arp(packet: &[u8], args: &Args, stats: &Arc<Stats>) {
         Err(_) => return,
     };
 
-    stats.arp();
+    if arp.hw_addr_type != ArpHardwareId::ETHERNET || arp.proto_addr_type != EtherType::IPV4 {
+        return;
+    }
 
     let src_ip = match ipv4_from_bytes(arp.sender_protocol_addr()) {
         Some(ip) => ip,
@@ -35,6 +37,8 @@ pub fn handle_arp(packet: &[u8], args: &Args, stats: &Arc<Stats>) {
     if !args.host_allowed(src_ip.into(), dst_ip.into()) {
         return;
     }
+
+    stats.arp();
 
     let src_mac = match mac_from_bytes(arp.sender_hw_addr()) {
         Some(mac) => mac,
@@ -61,4 +65,38 @@ pub fn handle_arp(packet: &[u8], args: &Args, stats: &Arc<Stats>) {
         dst_ip,
         dst_mac,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use etherparse::{ArpEthIpv4Packet, ArpOperation};
+
+    #[test]
+    fn filtered_arp_does_not_increment_stats() {
+        let arp = ArpEthIpv4Packet {
+            operation: ArpOperation::REQUEST,
+            sender_mac: [1, 2, 3, 4, 5, 6],
+            sender_ipv4: [10, 0, 0, 1],
+            target_mac: [0; 6],
+            target_ipv4: [10, 0, 0, 2],
+        };
+        let bytes = arp.to_bytes();
+        let args = Args {
+            interface: None,
+            host: Some("192.168.1.1".parse().unwrap()),
+            port: None,
+            hex: false,
+            hex_limit: 64,
+            max_packets: None,
+            no_color: false,
+            drop_privileges_to: None,
+            protocols: Vec::new(),
+            write: None,
+            verbose: false,
+        };
+        let stats = Arc::new(Stats::new());
+        handle_arp(&bytes, &args, &stats);
+        assert_eq!(stats.arp_count(), 0);
+    }
 }

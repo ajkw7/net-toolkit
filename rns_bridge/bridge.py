@@ -21,9 +21,11 @@ and full schema.
 """
 
 import json
+import math
 import os
 import sys
 import threading
+from collections import OrderedDict
 
 import RNS
 
@@ -49,6 +51,7 @@ _resource_decisions: dict[str, bool] = {}
 # receiving chunks for (see chunked_transfer.py's module doc). Armed by
 # _on_file_offer, consumed by _on_resource_advertised/_on_resource_concluded.
 _expecting_chunks: dict[str, dict] = {}
+_pending_offers: set[str] = set()
 
 # resource_id -> {"link", "file_path", "chunk_size", "chunk_count",
 # "to_send": list[int]} for a file this bridge is currently sending
@@ -61,13 +64,23 @@ _chunked_sends: dict[str, dict] = {}
 # infer it from every chunk it sent being acknowledged. Capped the same
 # way receiver.rs's own `declined` set is, so a long-lived receiver
 # fielding many transfers doesn't grow this without bound.
-_completed_file_ids: set[str] = set()
+_completed_file_ids: OrderedDict[tuple[str, str], None] = OrderedDict()
 MAX_COMPLETED_TRACKED = 1024
+_confirm_timers: dict[str, threading.Timer] = {}
+
+
+def _record_completed_file_id(link_id: str, file_id: str) -> None:
+    key = (link_id, file_id)
+    with _state_lock:
+        _completed_file_ids[key] = None
+        _completed_file_ids.move_to_end(key)
+        while len(_completed_file_ids) > MAX_COMPLETED_TRACKED:
+            _completed_file_ids.popitem(last=False)
 
 
 def _emit(obj):
     with _out_lock:
-        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.write(json.dumps(obj, allow_nan=False) + "\n")
         sys.stdout.flush()
 
 
@@ -101,8 +114,26 @@ def _link_id_for(link):
         return next((k for k, v in _links.items() if v is link), None)
 
 
+def _resolve_link_id(raw_link_id):
+    if isinstance(raw_link_id, str):
+        return raw_link_id
+    if isinstance(raw_link_id, (bytes, bytearray)):
+        raw_bytes = bytes(raw_link_id)
+        with _state_lock:
+            for k, v in _links.items():
+                if getattr(v, "link_id", None) == raw_bytes:
+                    return k
+        return raw_bytes.hex()
+    return str(raw_link_id)
+
+
 class Bridge:
     def __init__(self):
+        # Route RNS logging to stderr before initializing Reticulum so log
+        # output never corrupts the JSON-RPC stream on stdout.
+        if hasattr(RNS, "LOG_CALLBACK"):
+            RNS.logdest = RNS.LOG_CALLBACK
+            RNS.logcall = lambda msg: sys.stderr.write(f"{msg}\n")
         RNS.Reticulum(config.RETICULUM_CONFIG_DIR)
         self.identity = self._load_or_create_identity()
         self.destination = RNS.Destination(
@@ -133,11 +164,26 @@ class Bridge:
         path = config.IDENTITY_PATH
         if os.path.exists(path):
             return RNS.Identity.from_file(path)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        parent = os.path.dirname(path) or "."
+        os.makedirs(parent, exist_ok=True)
         identity = RNS.Identity()
-        identity.to_file(path)
-        if os.name == "posix":  # tighten beyond whatever the process umask gives
-            os.chmod(path, 0o600)
+        if os.name == "posix" and hasattr(identity, "get_private_key"):
+            tmp_path = f"{path}.{os.getpid()}.tmp"
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(identity.get_private_key())
+                os.replace(tmp_path, path)
+            except Exception:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+                raise
+        else:
+            identity.to_file(path)
+            if os.name == "posix":  # tighten beyond whatever the process umask gives
+                os.chmod(path, 0o600)
         return identity
 
     def ready_event(self):
@@ -147,8 +193,11 @@ class Bridge:
     # --- RNS callbacks -> events -------------------------------------
 
     def _on_announce(self, dest_hash_hex, app_data):
-        _event("announce.received", dest_hash=dest_hash_hex,
-               app_data=app_data.hex() if app_data else None)
+        try:
+            _event("announce.received", dest_hash=dest_hash_hex,
+                   app_data=app_data.hex() if app_data else None)
+        except Exception as e:  # noqa: BLE001
+            RNS.log(f"[bridge] _on_announce error: {e}", RNS.LOG_ERROR)
 
     def _register_link(self, link):
         link_id = _new_id("link")
@@ -157,37 +206,57 @@ class Bridge:
         return link_id
 
     def _on_incoming_link(self, link_id, link):
-        # `link` is already registered into `_links`, so len() includes it.
-        with _state_lock:
-            over_capacity = _at_link_capacity(len(_links))
+        try:
+            # `link` is already registered into `_links`, so len() includes it.
+            with _state_lock:
+                over_capacity = _at_link_capacity(len(_links))
+                if over_capacity:
+                    _links.pop(link_id, None)
             if over_capacity:
-                _links.pop(link_id, None)
-        if over_capacity:
-            RNS.log(
-                f"rejecting link {link_id}: at MAX_CONCURRENT_LINKS "
-                f"({config.MAX_CONCURRENT_LINKS})",
-                RNS.LOG_WARNING,
-            )
-            link.teardown()
-            return
+                RNS.log(
+                    f"rejecting link {link_id}: at MAX_CONCURRENT_LINKS "
+                    f"({config.MAX_CONCURRENT_LINKS})",
+                    RNS.LOG_WARNING,
+                )
+                link.teardown()
+                return
 
-        resource_mod.listen_for_incoming(
-            link,
-            on_advertised=lambda adv: self._on_resource_advertised(link_id, adv),
-            on_started=lambda r: None,
-            on_progress=self._on_resource_progress,
-            on_concluded=self._on_resource_concluded,
-        )
-        _event("link.established", link_id=link_id, direction="in")
+            resource_mod.listen_for_incoming(
+                link,
+                on_advertised=lambda adv: self._on_resource_advertised(link_id, adv),
+                on_started=lambda r: None,
+                on_progress=self._on_resource_progress,
+                on_concluded=self._on_resource_concluded,
+            )
+            _event("link.established", link_id=link_id, direction="in")
+        except Exception as e:  # noqa: BLE001
+            RNS.log(f"[bridge] _on_incoming_link error: {e}", RNS.LOG_ERROR)
 
     def _on_link_closed(self, link):
-        with _state_lock:
-            link_id = next((k for k, v in _links.items() if v is link), None)
+        try:
+            aborted_ids = []
+            timers_to_cancel = []
+            with _state_lock:
+                link_id = next((k for k, v in _links.items() if v is link), None)
+                if link_id:
+                    _links.pop(link_id, None)
+                    exp = _expecting_chunks.pop(link_id, None)
+                    if exp is not None:
+                        aborted_ids.append(exp["resource_id"])
+                for res_id in [k for k, st in _chunked_sends.items() if st.get("link") is link]:
+                    _chunked_sends.pop(res_id, None)
+                    aborted_ids.append(res_id)
+                    timer = _confirm_timers.pop(res_id, None)
+                    if timer is not None:
+                        timers_to_cancel.append(timer)
+            for timer in timers_to_cancel:
+                timer.cancel()
+            for res_id in aborted_ids:
+                _event("resource.concluded", resource_id=res_id, status="failed", path=None)
             if link_id:
-                _links.pop(link_id, None)
-                _expecting_chunks.pop(link_id, None)
-        if link_id:
-            _event("link.closed", link_id=link_id)
+                _event("link.closed", link_id=link_id)
+        except Exception as e:  # noqa: BLE001
+            RNS.log(f"[bridge] _on_link_closed error: {e}", RNS.LOG_ERROR)
 
     def _on_file_offer(self, path, data, request_id, link_id, remote_identity, requested_at):
         """`RNS.Link.request` handler for `"file_offer"`: the accept/reject
@@ -199,13 +268,36 @@ class Bridge:
         sends the requester no response at all, which looks like a
         timeout rather than a clean reject.
         """
+        link_id = _resolve_link_id(link_id)
         try:
             file_id = str(data["file_id"])
             file_name = str(data["file_name"])
-            file_size = int(data["file_size"])
-            chunk_count = int(data["chunk_count"])
+            raw_size = data["file_size"]
+            raw_chunks = data["chunk_count"]
+            if isinstance(raw_size, bool) or isinstance(raw_chunks, bool):
+                raise TypeError("bool is not a valid size or chunk_count")
+            file_size = int(raw_size)
+            chunk_count = int(raw_chunks)
         except (TypeError, KeyError, ValueError):
             RNS.log(f"[bridge] malformed file_offer on link {link_id}", RNS.LOG_WARNING)
+            return {"accept": False}
+
+        if len(file_name) > 1024:
+            RNS.log(
+                f"[bridge] rejecting file_offer on link {link_id}: file_name too long",
+                RNS.LOG_WARNING,
+            )
+            return {"accept": False}
+
+        if (
+            file_size < 0
+            or (file_size == 0 and chunk_count != 1)
+            or (file_size > 0 and chunk_count > file_size)
+        ):
+            RNS.log(
+                f"[bridge] inconsistent file_size/chunk_count on link {link_id}",
+                RNS.LOG_WARNING,
+            )
             return {"accept": False}
 
         if not chunked_transfer.is_valid_offer_ids(file_id, chunk_count):
@@ -224,42 +316,92 @@ class Bridge:
             )
             return {"accept": False}
 
-        resource_id = _new_id("res")
-        event = threading.Event()
         with _state_lock:
-            _resource_events[resource_id] = event
-        _event(
-            "resource.incoming", resource_id=resource_id, link_id=link_id,
-            file_name=file_name, size=file_size,
-        )
-        # Fail closed: no decision in time means reject, not accept.
-        event.wait(config.RESOURCE_ACCEPT_TIMEOUT)
-        with _state_lock:
-            decision = _resource_decisions.pop(resource_id, None)
-            _resource_events.pop(resource_id, None)
-        accepted = False if decision is None else decision
-        if not accepted:
-            return {"accept": False}
-
-        have_chunks = chunked_transfer.existing_chunks(
-            config.DEFAULT_RECEIVE_DIR, file_id, chunk_count
-        )
-        with _state_lock:
-            if link_id in _expecting_chunks:
+            if link_id in _expecting_chunks or link_id in _pending_offers:
                 RNS.log(
-                    f"[bridge] link {link_id} already has a pending file "
-                    "offer; overwriting (progress/conclusion tracking for "
-                    "the earlier one will be lost)",
+                    f"[bridge] rejecting overlapping file_offer on link {link_id}",
                     RNS.LOG_WARNING,
                 )
-            _expecting_chunks[link_id] = {
-                "file_id": file_id,
-                "file_name": file_name,
-                "chunk_count": chunk_count,
-                "resource_id": resource_id,
-                "received": set(have_chunks),
-            }
-        return {"accept": True, "have_chunks": have_chunks}
+                return {"accept": False}
+            _pending_offers.add(link_id)
+
+        try:
+            resource_id = _new_id("res")
+            event = threading.Event()
+            with _state_lock:
+                _resource_events[resource_id] = event
+            try:
+                _event(
+                    "resource.incoming", resource_id=resource_id, link_id=link_id,
+                    file_name=file_name, size=file_size,
+                )
+                # Fail closed: no decision in time means reject, not accept.
+                event.wait(config.RESOURCE_ACCEPT_TIMEOUT)
+            finally:
+                with _state_lock:
+                    decision = _resource_decisions.pop(resource_id, None)
+                    _resource_events.pop(resource_id, None)
+            accepted = False if decision is None else decision
+            if not accepted:
+                return {"accept": False}
+
+            have_chunks = chunked_transfer.existing_chunks(
+                config.DEFAULT_RECEIVE_DIR, file_id, chunk_count
+            )
+            if len(have_chunks) == chunk_count:
+                try:
+                    final_path = chunked_transfer.try_finalize(
+                        config.DEFAULT_RECEIVE_DIR, file_id, chunk_count, file_name,
+                        expected_size=file_size,
+                    )
+                except chunked_transfer.ReassemblyError:
+                    have_chunks = []
+                else:
+                    if final_path is not None:
+                        _record_completed_file_id(link_id, file_id)
+                        _event(
+                            "resource.concluded",
+                            resource_id=resource_id,
+                            status="complete",
+                            path=final_path,
+                        )
+                        return {"accept": True, "have_chunks": have_chunks}
+
+            bytes_received = 0
+            for i in have_chunks:
+                try:
+                    bytes_received += os.path.getsize(
+                        chunked_transfer._chunk_path(config.DEFAULT_RECEIVE_DIR, file_id, i)
+                    )
+                except OSError:
+                    pass
+
+            with _state_lock:
+                if link_id in _expecting_chunks:
+                    RNS.log(
+                        f"[bridge] rejecting raced file_offer on link {link_id}",
+                        RNS.LOG_WARNING,
+                    )
+                    _event(
+                        "resource.concluded",
+                        resource_id=resource_id,
+                        status="failed",
+                        path=None,
+                    )
+                    return {"accept": False}
+                _expecting_chunks[link_id] = {
+                    "file_id": file_id,
+                    "file_name": file_name,
+                    "file_size": file_size,
+                    "chunk_count": chunk_count,
+                    "resource_id": resource_id,
+                    "received": set(have_chunks),
+                    "bytes_received": bytes_received,
+                }
+            return {"accept": True, "have_chunks": have_chunks}
+        finally:
+            with _state_lock:
+                _pending_offers.discard(link_id)
 
     def _on_file_check(self, path, data, request_id, link_id, remote_identity, requested_at):
         """`RNS.Link.request` handler for `"file_check"`: "have you
@@ -274,18 +416,19 @@ class Bridge:
         believing "complete" while this side never finishes. Called by
         `_confirm_delivery`.
         """
+        link_id = _resolve_link_id(link_id)
         try:
             file_id = str(data["file_id"])
-            chunk_count = int(data["chunk_count"])
+            raw_chunks = data["chunk_count"]
+            if isinstance(raw_chunks, bool):
+                raise TypeError("bool is not a valid chunk_count")
+            chunk_count = int(raw_chunks)
         except (TypeError, KeyError, ValueError):
             return {"complete": False}
         if not chunked_transfer.is_valid_offer_ids(file_id, chunk_count):
             return {"complete": False}
         with _state_lock:
-            if file_id in _completed_file_ids:
-                return {"complete": True}
-        have = chunked_transfer.existing_chunks(config.DEFAULT_RECEIVE_DIR, file_id, chunk_count)
-        return {"complete": len(have) == chunk_count}
+            return {"complete": (link_id, file_id) in _completed_file_ids}
 
     def _on_resource_advertised(self, link_id, advertisement):
         """The only resources this app-level strategy ever sees are
@@ -297,110 +440,190 @@ class Bridge:
         (anything over Resource.MAX_EFFICIENT_SIZE) also surfaces
         advertisements through this layer.
         """
+        adv_size = advertisement.get_data_size()
         with _state_lock:
             expecting = _expecting_chunks.get(link_id)
-        if expecting is None:
-            RNS.log(
-                f"[bridge] rejecting resource advertised on link {link_id} "
-                "outside an accepted file offer",
-                RNS.LOG_WARNING,
+            if expecting is None:
+                RNS.log(
+                    f"[bridge] rejecting resource advertised on link {link_id} "
+                    "outside an accepted file offer",
+                    RNS.LOG_WARNING,
+                )
+                return False
+            max_allowed = min(
+                config.CHUNK_SIZE,
+                expecting.get("file_size", config.MAX_RESOURCE_SIZE),
             )
-            return False
-        if _exceeds_max_size(advertisement.get_data_size()):
+        if _exceeds_max_size(adv_size) or adv_size > max_allowed:
             return False
         return True
 
     def _on_resource_progress(self, resource, fraction):
-        link_id = _link_id_for(resource.link)
-        with _state_lock:
-            expecting = _expecting_chunks.get(link_id) if link_id else None
-        if not expecting:
-            return
-        chunk_count = expecting["chunk_count"]
-        overall = (len(expecting["received"]) + fraction) / chunk_count
-        _event(
-            "resource.progress",
-            resource_id=expecting["resource_id"],
-            progress=overall,
-            chunk_index=Bridge._read_chunk_index(resource, chunk_count),
-            chunk_count=chunk_count,
-            chunk_progress=fraction,
-        )
+        try:
+            if (
+                isinstance(fraction, bool)
+                or not isinstance(fraction, (int, float))
+                or not math.isfinite(fraction)
+            ):
+                return
+            link_id = _link_id_for(resource.link)
+            with _state_lock:
+                expecting = _expecting_chunks.get(link_id) if link_id else None
+                if not expecting:
+                    return
+                resource_id = expecting["resource_id"]
+                chunk_count = expecting["chunk_count"]
+                received_count = len(expecting["received"])
+            overall = (received_count + fraction) / chunk_count
+            _event(
+                "resource.progress",
+                resource_id=resource_id,
+                progress=overall,
+                chunk_index=Bridge._read_chunk_index(resource, chunk_count),
+                chunk_count=chunk_count,
+                chunk_progress=float(fraction),
+            )
+        except Exception as e:  # noqa: BLE001
+            RNS.log(f"[bridge] _on_resource_progress error: {e}", RNS.LOG_ERROR)
 
     def _on_resource_concluded(self, resource):
-        link_id = _link_id_for(resource.link)
-        with _state_lock:
-            expecting = _expecting_chunks.get(link_id) if link_id else None
-        if not expecting:
-            return  # not a chunk this bridge is tracking (e.g. link already gone)
-
-        resource_id = expecting["resource_id"]
-        if resource.status != RNS.Resource.COMPLETE:
-            with _state_lock:
-                _expecting_chunks.pop(link_id, None)
-            _event("resource.concluded", resource_id=resource_id, status="failed", path=None)
-            return
-
-        chunk_index = Bridge._read_chunk_index(resource, expecting["chunk_count"])
-        if chunk_index is None:
-            RNS.log(
-                f"[bridge] chunk resource concluded with a missing/invalid "
-                f"chunk_index on link {link_id}",
-                RNS.LOG_ERROR,
-            )
-            with _state_lock:
-                _expecting_chunks.pop(link_id, None)
-            _event("resource.concluded", resource_id=resource_id, status="failed", path=None)
-            return
-
         try:
-            chunked_transfer.write_chunk(
-                config.DEFAULT_RECEIVE_DIR, expecting["file_id"], chunk_index, resource.data.read()
-            )
-        except Exception as e:  # noqa: BLE001 - must still resolve the transfer below
-            RNS.log(f"[bridge] failed writing chunk {chunk_index}: {e}", RNS.LOG_ERROR)
+            link_id = _link_id_for(resource.link)
             with _state_lock:
-                _expecting_chunks.pop(link_id, None)
-            _event("resource.concluded", resource_id=resource_id, status="failed", path=None)
-            return
+                expecting = _expecting_chunks.get(link_id) if link_id else None
+            if not expecting:
+                return  # not a chunk this bridge is tracking (e.g. link already gone)
 
-        with _state_lock:
-            expecting["received"].add(chunk_index)
-            received, chunk_count = len(expecting["received"]), expecting["chunk_count"]
-        _event(
-            "resource.progress",
-            resource_id=resource_id,
-            progress=received / chunk_count,
-            chunk_index=chunk_index,
-            chunk_count=chunk_count,
-            chunk_progress=1.0,
-        )
-        if received < chunk_count:
-            return
+            resource_id = expecting["resource_id"]
+            if resource.status != RNS.Resource.COMPLETE:
+                with _state_lock:
+                    _expecting_chunks.pop(link_id, None)
+                _event("resource.concluded", resource_id=resource_id, status="failed", path=None)
+                return
 
-        with _state_lock:
-            _expecting_chunks.pop(link_id, None)
-        try:
-            path = chunked_transfer.try_finalize(
-                config.DEFAULT_RECEIVE_DIR, expecting["file_id"], chunk_count,
-                expecting["file_name"],
+            if getattr(resource, "has_metadata", False) and isinstance(resource.metadata, dict):
+                meta_fid = resource.metadata.get("file_id")
+                if meta_fid is not None and meta_fid != expecting["file_id"]:
+                    RNS.log(
+                        f"[bridge] chunk resource file_id {meta_fid!r} mismatches expected "
+                        f"{expecting['file_id']!r} on link {link_id}",
+                        RNS.LOG_ERROR,
+                    )
+                    with _state_lock:
+                        _expecting_chunks.pop(link_id, None)
+                    _event(
+                        "resource.concluded", resource_id=resource_id, status="failed", path=None
+                    )
+                    return
+
+            chunk_index = Bridge._read_chunk_index(resource, expecting["chunk_count"])
+            if chunk_index is None:
+                RNS.log(
+                    f"[bridge] chunk resource concluded with a missing/invalid "
+                    f"chunk_index on link {link_id}",
+                    RNS.LOG_ERROR,
+                )
+                with _state_lock:
+                    _expecting_chunks.pop(link_id, None)
+                _event("resource.concluded", resource_id=resource_id, status="failed", path=None)
+                return
+
+            with _state_lock:
+                if chunk_index in expecting["received"]:
+                    RNS.log(
+                        f"[bridge] rejecting duplicate chunk {chunk_index} on link {link_id}",
+                        RNS.LOG_WARNING,
+                    )
+                    _expecting_chunks.pop(link_id, None)
+                    _event(
+                        "resource.concluded", resource_id=resource_id, status="failed", path=None
+                    )
+                    return
+
+            data = resource.data.read()
+            max_file_size = expecting.get("file_size")
+            prev_bytes = expecting.get("bytes_received", 0)
+            if len(data) > config.CHUNK_SIZE or (
+                max_file_size is not None and prev_bytes + len(data) > max_file_size
+            ):
+                RNS.log(
+                    f"[bridge] chunk {chunk_index} size {len(data)} exceeds limits "
+                    f"on link {link_id}",
+                    RNS.LOG_ERROR,
+                )
+                with _state_lock:
+                    _expecting_chunks.pop(link_id, None)
+                _event("resource.concluded", resource_id=resource_id, status="failed", path=None)
+                return
+
+            try:
+                chunked_transfer.write_chunk(
+                    config.DEFAULT_RECEIVE_DIR,
+                    expecting["file_id"],
+                    chunk_index,
+                    data,
+                )
+            except Exception as e:  # noqa: BLE001 - must still resolve the transfer below
+                RNS.log(f"[bridge] failed writing chunk {chunk_index}: {e}", RNS.LOG_ERROR)
+                with _state_lock:
+                    _expecting_chunks.pop(link_id, None)
+                _event("resource.concluded", resource_id=resource_id, status="failed", path=None)
+                return
+
+            with _state_lock:
+                expecting["received"].add(chunk_index)
+                expecting["bytes_received"] = prev_bytes + len(data)
+                received, chunk_count = len(expecting["received"]), expecting["chunk_count"]
+                done = received >= chunk_count
+                if done:
+                    _expecting_chunks.pop(link_id, None)
+            _event(
+                "resource.progress",
+                resource_id=resource_id,
+                progress=received / chunk_count,
+                chunk_index=chunk_index,
+                chunk_count=chunk_count,
+                chunk_progress=1.0,
             )
-        except Exception as e:  # noqa: BLE001 - covers chunked_transfer.ReassemblyError too
-            RNS.log(f"[bridge] failed finalizing {expecting['file_id']}: {e}", RNS.LOG_ERROR)
-            _event("resource.concluded", resource_id=resource_id, status="failed", path=None)
-            return
-        with _state_lock:
-            _completed_file_ids.add(expecting["file_id"])
-            if len(_completed_file_ids) > MAX_COMPLETED_TRACKED:
-                _completed_file_ids.clear()
-        _event("resource.concluded", resource_id=resource_id, status="complete", path=path)
+            if not done:
+                return
+
+            try:
+                path = chunked_transfer.try_finalize(
+                    config.DEFAULT_RECEIVE_DIR, expecting["file_id"], chunk_count,
+                    expecting["file_name"], expected_size=expecting.get("file_size"),
+                )
+            except Exception as e:  # noqa: BLE001 - covers chunked_transfer.ReassemblyError too
+                RNS.log(f"[bridge] failed finalizing {expecting['file_id']}: {e}", RNS.LOG_ERROR)
+                _event("resource.concluded", resource_id=resource_id, status="failed", path=None)
+                return
+            if path is None:
+                RNS.log(
+                    f"[bridge] try_finalize returned None for {expecting['file_id']}",
+                    RNS.LOG_ERROR,
+                )
+                _event("resource.concluded", resource_id=resource_id, status="failed", path=None)
+                return
+            _record_completed_file_id(link_id, expecting["file_id"])
+            _event("resource.concluded", resource_id=resource_id, status="complete", path=path)
+        finally:
+            data_handle = getattr(resource, "data", None)
+            if data_handle is not None and hasattr(data_handle, "close"):
+                try:
+                    data_handle.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
     @staticmethod
     def _read_chunk_index(resource, chunk_count):
         if not getattr(resource, "has_metadata", False) or not isinstance(resource.metadata, dict):
             return None
         chunk_index = resource.metadata.get("chunk_index")
-        if not isinstance(chunk_index, int) or not (0 <= chunk_index < chunk_count):
+        if (
+            isinstance(chunk_index, bool)
+            or not isinstance(chunk_index, int)
+            or not (0 <= chunk_index < chunk_count)
+        ):
             return None
         return chunk_index
 
@@ -425,29 +648,39 @@ class Bridge:
             link = _links.get(link_id)
         if link is None:
             raise KeyError(f"unknown link_id {link_id}")
+        if not os.path.isfile(file_path):
+            raise FileNotFoundError(f"file not found: {file_path}")
 
         resource_id = _new_id("res")
-        file_id = chunked_transfer.file_id_for(file_path)
-        file_size = os.path.getsize(file_path)
         chunk_size = config.CHUNK_SIZE
-        chunk_count = chunked_transfer.chunk_count_for(file_size, chunk_size)
 
-        link.request(
-            "file_offer",
-            data={
-                "file_id": file_id,
-                "file_name": os.path.basename(file_path),
-                "file_size": file_size,
-                "chunk_count": chunk_count,
-            },
-            response_callback=lambda receipt: self._on_offer_response(
-                resource_id, link, file_path, file_id, chunk_size, chunk_count, receipt
-            ),
-            failed_callback=lambda _receipt: _event(
-                "resource.concluded", resource_id=resource_id, status="failed", path=None
-            ),
-            timeout=config.FILE_OFFER_TIMEOUT,
-        )
+        def _prepare_and_offer():
+            try:
+                file_id = chunked_transfer.file_id_for(file_path)
+                file_size = os.path.getsize(file_path)
+                chunk_count = chunked_transfer.chunk_count_for(file_size, chunk_size)
+                link.request(
+                    "file_offer",
+                    data={
+                        "file_id": file_id,
+                        "file_name": os.path.basename(file_path),
+                        "file_size": file_size,
+                        "chunk_count": chunk_count,
+                    },
+                    response_callback=lambda receipt: self._on_offer_response(
+                        resource_id, link, file_path, file_id, chunk_size, chunk_count, receipt
+                    ),
+                    failed_callback=lambda _receipt: _event(
+                        "resource.concluded", resource_id=resource_id, status="failed", path=None
+                    ),
+                    timeout=config.FILE_OFFER_TIMEOUT,
+                )
+            except Exception as e:  # noqa: BLE001 - must still emit concluded on worker failure
+                RNS.log(f"[bridge] failed starting send {resource_id}: {e}", RNS.LOG_ERROR)
+                _event("resource.concluded", resource_id=resource_id, status="failed", path=None)
+
+        worker = threading.Thread(target=_prepare_and_offer, daemon=True)
+        worker.start()
         return {"resource_id": resource_id}
 
     def _on_offer_response(
@@ -483,7 +716,6 @@ class Bridge:
         if state is None:
             return
         chunk_index = state["to_send"][0]
-        data = chunked_transfer.chunk_bytes(state["file_path"], chunk_index, state["chunk_size"])
 
         def _progress(resource):
             with _state_lock:
@@ -523,9 +755,12 @@ class Bridge:
                 self._send_next_chunk(resource_id)
 
         try:
+            data = chunked_transfer.chunk_bytes(
+                state["file_path"], chunk_index, state["chunk_size"]
+            )
             RNS.Resource(
                 data, state["link"],
-                metadata={"chunk_index": chunk_index},
+                metadata={"chunk_index": chunk_index, "file_id": state["file_id"]},
                 callback=_concluded,
                 progress_callback=_progress,
             )
@@ -549,12 +784,16 @@ class Bridge:
         """
 
         def _respond(receipt):
+            with _state_lock:
+                _confirm_timers.pop(resource_id, None)
             if isinstance(receipt.response, dict) and receipt.response.get("complete"):
                 _event("resource.concluded", resource_id=resource_id, status="complete", path=None)
             else:
                 Bridge._retry_or_fail_confirmation(resource_id, link, file_id, chunk_count, attempt)
 
         def _failed(_receipt):
+            with _state_lock:
+                _confirm_timers.pop(resource_id, None)
             Bridge._retry_or_fail_confirmation(resource_id, link, file_id, chunk_count, attempt)
 
         link.request(
@@ -568,6 +807,8 @@ class Bridge:
     @staticmethod
     def _retry_or_fail_confirmation(resource_id, link, file_id, chunk_count, attempt):
         if attempt >= config.FILE_CHECK_ATTEMPTS:
+            with _state_lock:
+                _confirm_timers.pop(resource_id, None)
             _event("resource.concluded", resource_id=resource_id, status="failed", path=None)
             return
         timer = threading.Timer(
@@ -575,6 +816,8 @@ class Bridge:
             lambda: Bridge._confirm_delivery(resource_id, link, file_id, chunk_count, attempt + 1),
         )
         timer.daemon = True
+        with _state_lock:
+            _confirm_timers[resource_id] = timer
         timer.start()
 
     def cmd_resource_accept(self, resource_id):

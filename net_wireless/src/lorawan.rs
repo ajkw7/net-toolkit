@@ -424,6 +424,28 @@ fn check_mic_block_length(
     Ok(())
 }
 
+/// Enforces LoRaWAN 1.0.x §4.3.1.6 / §4.3.2 framing rules:
+/// - `FPort` is mandatory whenever `FRMPayload` is non-empty.
+/// - `FPort == 0` (MAC commands in `FRMPayload`) cannot be combined with
+///   non-empty `FOpts`.
+fn validate_fport_and_fopts(
+    fopts: &[u8],
+    fport: Option<u8>,
+    payload: &[u8],
+) -> Result<(), CodecError> {
+    if fport.is_none() && !payload.is_empty() {
+        return Err(CodecError::InvalidHeader(
+            "FPort is required when FRMPayload is non-empty".into(),
+        ));
+    }
+    if fport == Some(0) && !fopts.is_empty() {
+        return Err(CodecError::InvalidHeader(
+            "FPort 0 cannot be combined with non-empty FOpts".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Builds, ciphers, and MICs a data-message frame.
 pub fn build_data_message(
     nwk_skey: &Key128,
@@ -435,6 +457,7 @@ pub fn build_data_message(
             "FOpts longer than 15 bytes doesn't fit the FCtrl length nibble".into(),
         ));
     }
+    validate_fport_and_fopts(&msg.fopts, msg.fport, &msg.payload)?;
     // FOptsLen (FCtrl's low nibble) must match the actual FOpts carried,
     // or a parser deriving FOpts length from FCtrl (as parse_data_message
     // does) reads a different message than the one just MIC'd here.
@@ -495,6 +518,7 @@ pub fn parse_data_message(
     let (mhdr, confirmed, uplink, dev_addr, fctrl, fopts_len) =
         parse_data_message_header(data, fcnt_full)?;
     let body = split_data_message_body(data, fopts_len)?;
+    validate_fport_and_fopts(&body.fopts, body.fport, body.frm_payload)?;
 
     check_mic_block_length(
         body.fopts.len(),
@@ -850,6 +874,50 @@ mod tests {
         assert!(matches!(
             parse_data_message(&frame, &wrong_key, &APP_SKEY, 1),
             Err(CodecError::MicMismatch)
+        ));
+    }
+
+    #[test]
+    fn build_data_message_rejects_payload_without_fport() {
+        let msg = DataMessage {
+            confirmed: false,
+            uplink: true,
+            dev_addr: [1, 1, 1, 1],
+            fctrl: 0,
+            fcnt: 5,
+            fopts: vec![],
+            fport: None,
+            payload: b"oops".to_vec(),
+        };
+        assert!(matches!(
+            build_data_message(&NWK_SKEY, &APP_SKEY, &msg),
+            Err(CodecError::InvalidHeader(_))
+        ));
+    }
+
+    #[test]
+    fn fport_zero_with_non_empty_fopts_is_rejected_on_build_and_parse() {
+        let msg = DataMessage {
+            confirmed: false,
+            uplink: true,
+            dev_addr: [1, 1, 1, 1],
+            fctrl: 0,
+            fcnt: 5,
+            fopts: vec![0x02],
+            fport: Some(0),
+            payload: vec![0x01],
+        };
+        assert!(matches!(
+            build_data_message(&NWK_SKEY, &APP_SKEY, &msg),
+            Err(CodecError::InvalidHeader(_))
+        ));
+
+        // Raw frame with FOptsLen=1 and FPort=0.
+        let mut raw = vec![MHDR_UNCONFIRMED_UP, 1, 1, 1, 1, 0x01, 5, 0, 0x02, 0x00];
+        raw.extend_from_slice(&[0u8; 4]); // dummy MIC; rejected before MIC check
+        assert!(matches!(
+            parse_data_message(&raw, &NWK_SKEY, &APP_SKEY, 5),
+            Err(CodecError::InvalidHeader(_))
         ));
     }
 

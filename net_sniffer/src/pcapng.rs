@@ -13,15 +13,10 @@
 //!
 //! Scope, matching [`crate::pcap::PcapReader`]'s own stance: only
 //! little-endian pcapng is read (the byte-order magic also defines a
-//! *big*-endian variant, unhandled here), and only a single Section
-//! Header Block is tracked — a file with more than one (the spec's own
-//! mechanism for concatenating independent captures) re-numbers
-//! interface IDs from 0 in each new section, which this reader doesn't
-//! reset for, so a genuinely multi-section file could misattribute an
-//! Enhanced Packet Block to the wrong Interface Description Block.
-//! Single-section files — everything this crate's own [`PcapNgWriter`]
-//! produces, and the common case for `dumpcap`/`tcpdump -w` output —
-//! are unaffected.
+//! *big*-endian variant, unhandled here). Multi-section little-endian
+//! files reset interface IDs at each new Section Header Block as
+//! specified by pcapng, and each Interface Description Block's own
+//! `SnapLen` (clamped to `MAX_RECORD_LEN`, 16 MiB) is honored.
 
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -30,7 +25,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 
-use crate::pcap::{LINKTYPE_ETHERNET, PcapRecord, SNAPLEN, open_new, u32_le_at};
+use crate::pcap::{LINKTYPE_ETHERNET, MAX_RECORD_LEN, PcapRecord, SNAPLEN, open_new, u32_le_at};
 
 const SHB_TYPE: u32 = 0x0A0D_0D0A;
 const SHB_BYTE_ORDER_MAGIC: u32 = 0x1A2B_3C4D;
@@ -151,10 +146,9 @@ fn write_block<W: Write>(writer: &mut W, block_type: u32, body: &[u8]) -> Result
 /// Bounds a single block's declared length before allocating a buffer
 /// for its body, so a corrupt/malicious file claiming a multi-gigabyte
 /// block can't force an unbounded allocation before any content is
-/// validated. Generous enough for a full-snaplen Enhanced Packet Block
-/// with headroom to spare — legitimate Section/Interface Description
-/// Blocks are a few dozen bytes.
-const MAX_BLOCK_LEN: u32 = SNAPLEN + 4096;
+/// validated. Generous enough for a full-`MAX_RECORD_LEN` Enhanced
+/// Packet Block with headroom to spare.
+const MAX_BLOCK_LEN: u32 = MAX_RECORD_LEN + 4096;
 
 struct RawBlock {
     block_type: u32,
@@ -166,10 +160,21 @@ struct RawBlock {
 
 fn read_block<R: Read>(reader: &mut R) -> Result<Option<RawBlock>> {
     let mut header = [0u8; 8];
-    match reader.read_exact(&mut header) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e).context("reading pcapng block header"),
+    let mut filled = 0;
+    while filled < header.len() {
+        let slice = header.get_mut(filled..).unwrap_or_default();
+        match reader.read(slice) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e).context("reading pcapng block header"),
+        }
+    }
+    if filled == 0 {
+        return Ok(None);
+    }
+    if filled < header.len() {
+        bail!("truncated pcapng block header ({filled} of 8 bytes)");
     }
     let block_type = u32_le_at(&header, 0);
     let total_len = u32_le_at(&header, 4);
@@ -183,10 +188,18 @@ fn read_block<R: Read>(reader: &mut R) -> Result<Option<RawBlock>> {
     }
 
     let body_len = total_len - 12; // exclude type(4) + length(4) + trailer(4)
-    let mut body = vec![0u8; body_len as usize];
+    let mut body = Vec::with_capacity((body_len as usize).min(65_536));
     reader
-        .read_exact(&mut body)
+        .by_ref()
+        .take(u64::from(body_len))
+        .read_to_end(&mut body)
         .context("reading pcapng block body (truncated file?)")?;
+    if body.len() != body_len as usize {
+        bail!(
+            "truncated pcapng block body ({} of {body_len} bytes)",
+            body.len()
+        );
+    }
 
     let mut trailer = [0u8; 4];
     reader
@@ -200,16 +213,29 @@ fn read_block<R: Read>(reader: &mut R) -> Result<Option<RawBlock>> {
     Ok(Some(RawBlock { block_type, body }))
 }
 
+const MAX_INTERFACES_PER_SECTION: usize = 4096;
+const OPT_CODE_ENDOFOPT: u16 = 0;
+const OPT_CODE_IF_TSRESOL: u16 = 9;
+const OPT_CODE_IF_TSOFFSET: u16 = 14;
+
+#[derive(Debug, Clone, Copy)]
+struct InterfaceInfo {
+    linktype: u32,
+    max_captured_len: u32,
+    ts_resol: u8,
+    ts_offset: i64,
+}
+
 /// Reads a little-endian pcapng file's `LINKTYPE_ETHERNET` frames as a
 /// stream of [`PcapRecord`] — the same record type
 /// [`crate::pcap::PcapReader`] produces, so callers don't need a
 /// separate type per container format. See the module docs for scope.
 pub struct PcapNgReader<R> {
     reader: R,
-    /// Interface Description Blocks seen so far, in order — an Enhanced
-    /// Packet Block's `interface_id` indexes into this (see the module
-    /// docs' note on why this doesn't reset per-section).
-    interface_linktypes: Vec<u32>,
+    /// Interface Description Blocks seen in the current section, in order.
+    /// Reset at each Section Header Block because pcapng re-numbers
+    /// interface IDs from 0 per section.
+    interfaces: Vec<InterfaceInfo>,
 }
 
 impl PcapNgReader<BufReader<File>> {
@@ -251,7 +277,7 @@ impl<R: Read> PcapNgReader<R> {
 
         Ok(Self {
             reader,
-            interface_linktypes: Vec::new(),
+            interfaces: Vec::new(),
         })
     }
 
@@ -281,19 +307,38 @@ impl<R: Read> PcapNgReader<R> {
                             "not a little-endian pcapng section (byte-order magic {magic:#010x})"
                         );
                     }
+                    self.interfaces.clear();
                 }
                 IDB_TYPE => {
+                    if block.body.len() < 8 {
+                        bail!("Interface Description Block shorter than its 8-byte fixed fields");
+                    }
+                    if self.interfaces.len() >= MAX_INTERFACES_PER_SECTION {
+                        bail!(
+                            "too many Interface Description Blocks in section (max {MAX_INTERFACES_PER_SECTION})"
+                        );
+                    }
                     let linktype = block
                         .body
                         .get(0..2)
                         .map(u16_le_at)
                         .map(u32::from)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "Interface Description Block shorter than its LinkType field"
-                            )
-                        })?;
-                    self.interface_linktypes.push(linktype);
+                        .expect("block.body.len() >= 8 checked above");
+                    let raw_snaplen = u32_le_at(&block.body, 4);
+                    // Per pcapng spec, SnapLen == 0 means "no limit".
+                    let max_captured_len = if raw_snaplen == 0 {
+                        MAX_RECORD_LEN
+                    } else {
+                        raw_snaplen.clamp(SNAPLEN, MAX_RECORD_LEN)
+                    };
+                    let (ts_resol, ts_offset) =
+                        parse_idb_options(block.body.get(8..).unwrap_or(&[]));
+                    self.interfaces.push(InterfaceInfo {
+                        linktype,
+                        max_captured_len,
+                        ts_resol,
+                        ts_offset,
+                    });
                 }
                 EPB_TYPE => {
                     return self.parse_enhanced_packet_block(&block.body).map(Some);
@@ -313,15 +358,18 @@ impl<R: Read> PcapNgReader<R> {
         let captured_len = u32_le_at(fixed, 12);
         let original_len = u32_le_at(fixed, 16);
 
-        let linktype = self.interface_linktypes.get(interface_id as usize).copied();
+        let iface = self.interfaces.get(interface_id as usize).copied();
+        let linktype = iface.map(|i| i.linktype);
         if linktype != Some(LINKTYPE_ETHERNET) {
             bail!(
                 "Enhanced Packet Block references interface {interface_id} with linktype {linktype:?}; only LINKTYPE_ETHERNET is supported"
             );
         }
-        if captured_len > SNAPLEN {
+        let iface = iface.expect("linktype == Some(...) checked above");
+        if captured_len > iface.max_captured_len {
             bail!(
-                "Enhanced Packet Block captured length {captured_len} exceeds snaplen {SNAPLEN}; file may be corrupt"
+                "Enhanced Packet Block captured length {captured_len} exceeds limit {}; file may be corrupt",
+                iface.max_captured_len
             );
         }
 
@@ -332,14 +380,82 @@ impl<R: Read> PcapNgReader<R> {
             })?
             .to_vec();
 
-        let ts_micros = (u64::from(ts_high) << 32) | u64::from(ts_low);
+        let raw_ts = (u64::from(ts_high) << 32) | u64::from(ts_low);
+        let (ts_secs, ts_micros) = convert_epb_timestamp(raw_ts, iface.ts_resol, iface.ts_offset);
         Ok(PcapRecord {
-            ts_secs: (ts_micros / 1_000_000) as u32,
-            ts_micros: (ts_micros % 1_000_000) as u32,
+            ts_secs,
+            ts_micros,
             captured,
             original_len,
         })
     }
+}
+
+fn parse_idb_options(mut opts: &[u8]) -> (u8, i64) {
+    let mut ts_resol = 6u8;
+    let mut ts_offset = 0i64;
+    while opts.len() >= 4 {
+        let code = u16_le_at(opts.get(0..2).unwrap_or(&[]));
+        let len = usize::from(u16_le_at(opts.get(2..4).unwrap_or(&[])));
+        opts = opts.get(4..).unwrap_or(&[]);
+        if code == OPT_CODE_ENDOFOPT {
+            break;
+        }
+        let padded_len = (len + 3) & !3;
+        let Some(val) = opts.get(..len) else {
+            break;
+        };
+        match code {
+            OPT_CODE_IF_TSRESOL if len >= 1 => {
+                if let Some(&b) = val.first() {
+                    ts_resol = b;
+                }
+            }
+            OPT_CODE_IF_TSOFFSET if len >= 8 => {
+                if let Ok(arr) = <[u8; 8]>::try_from(val.get(..8).unwrap_or(&[])) {
+                    ts_offset = i64::from_le_bytes(arr);
+                }
+            }
+            _ => {}
+        }
+        opts = opts.get(padded_len..).unwrap_or(&[]);
+    }
+    (ts_resol, ts_offset)
+}
+
+fn convert_epb_timestamp(raw_ts: u64, ts_resol: u8, ts_offset: i64) -> (u32, u32) {
+    let ts = u128::from(raw_ts);
+    let (secs, micros) = if ts_resol & 0x80 != 0 {
+        let shift = u32::from(ts_resol & 0x7f);
+        if shift >= 64 {
+            (0u128, 0u128)
+        } else {
+            let denom = 1u128 << shift;
+            let s = ts / denom;
+            let rem = ts % denom;
+            let us = (rem * 1_000_000) / denom;
+            (s, us)
+        }
+    } else {
+        let exp = u32::from(ts_resol);
+        if exp > 18 {
+            (0u128, 0u128)
+        } else {
+            let denom = 10u128.pow(exp);
+            let s = ts / denom;
+            let rem = ts % denom;
+            let us = (rem * 1_000_000) / denom;
+            (s, us)
+        }
+    };
+    let adjusted_secs = if ts_offset >= 0 {
+        secs.saturating_add(ts_offset as u128)
+    } else {
+        secs.saturating_sub(ts_offset.unsigned_abs() as u128)
+    };
+    let secs_u32 = u32::try_from(adjusted_secs).unwrap_or(u32::MAX);
+    let micros_u32 = u32::try_from(micros).unwrap_or(0);
+    (secs_u32, micros_u32)
 }
 
 impl<R: Read> Iterator for PcapNgReader<R> {
@@ -564,5 +680,81 @@ mod tests {
         assert_eq!(block.block_type, EPB_TYPE);
         assert_eq!(block.body, vec![1, 2, 3, 4]);
         assert!(read_block(&mut cursor).unwrap().is_none());
+    }
+
+    #[test]
+    fn reader_errors_on_a_partial_block_header_instead_of_ending_quietly() {
+        let mut bytes = Vec::new();
+        write_block(&mut bytes, SHB_TYPE, &section_header_block_body()).unwrap();
+        write_block(&mut bytes, IDB_TYPE, &interface_description_block_body()).unwrap();
+        bytes.extend_from_slice(&[1, 2, 3, 4, 5]); // 5 of 8 block-header bytes
+
+        let mut reader = PcapNgReader::from_reader(bytes.as_slice()).unwrap();
+        assert!(reader.next_record().is_err());
+    }
+
+    #[test]
+    fn reader_resets_interface_table_at_a_new_section_header_block() {
+        let mut bytes = Vec::new();
+        // Section 1: non-Ethernet interface 0 (linktype 101 = Raw IP)
+        write_block(&mut bytes, SHB_TYPE, &section_header_block_body()).unwrap();
+        let mut non_eth_idb = Vec::new();
+        non_eth_idb.extend_from_slice(&101u16.to_le_bytes());
+        non_eth_idb.extend_from_slice(&0u16.to_le_bytes());
+        non_eth_idb.extend_from_slice(&SNAPLEN.to_le_bytes());
+        non_eth_idb.extend_from_slice(&OPT_ENDOFOPT);
+        write_block(&mut bytes, IDB_TYPE, &non_eth_idb).unwrap();
+
+        // Section 2: new SHB resets interface IDs, followed by Ethernet IDB 0 and an EPB on 0.
+        write_block(&mut bytes, SHB_TYPE, &section_header_block_body()).unwrap();
+        write_block(&mut bytes, IDB_TYPE, &interface_description_block_body()).unwrap();
+        write_block(
+            &mut bytes,
+            EPB_TYPE,
+            &enhanced_packet_block_body(&[0xaa, 0xbb]),
+        )
+        .unwrap();
+
+        let mut reader = PcapNgReader::from_reader(bytes.as_slice()).unwrap();
+        let rec = reader.next_record().unwrap().unwrap();
+        assert_eq!(rec.captured, vec![0xaa, 0xbb]);
+        assert!(reader.next_record().unwrap().is_none());
+    }
+
+    #[test]
+    fn reader_honors_idb_tsresol_and_tsoffset() {
+        let mut bytes = Vec::new();
+        write_block(&mut bytes, SHB_TYPE, &section_header_block_body()).unwrap();
+
+        let mut idb = Vec::new();
+        idb.extend_from_slice(&1u16.to_le_bytes()); // LINKTYPE_ETHERNET
+        idb.extend_from_slice(&0u16.to_le_bytes());
+        idb.extend_from_slice(&SNAPLEN.to_le_bytes());
+        // if_tsresol = 9 (nanoseconds), padded to 4 bytes
+        idb.extend_from_slice(&OPT_CODE_IF_TSRESOL.to_le_bytes());
+        idb.extend_from_slice(&1u16.to_le_bytes());
+        idb.extend_from_slice(&[9, 0, 0, 0]);
+        // if_tsoffset = +100 seconds
+        idb.extend_from_slice(&OPT_CODE_IF_TSOFFSET.to_le_bytes());
+        idb.extend_from_slice(&8u16.to_le_bytes());
+        idb.extend_from_slice(&100i64.to_le_bytes());
+        idb.extend_from_slice(&OPT_ENDOFOPT);
+        write_block(&mut bytes, IDB_TYPE, &idb).unwrap();
+
+        // Timestamp = 1_500_000_000 ns (1.5s) -> with offset +100s => 101s, 500_000us.
+        let ts: u64 = 1_500_000_000;
+        let mut epb = Vec::new();
+        epb.extend_from_slice(&0u32.to_le_bytes());
+        epb.extend_from_slice(&((ts >> 32) as u32).to_le_bytes());
+        epb.extend_from_slice(&(ts as u32).to_le_bytes());
+        epb.extend_from_slice(&2u32.to_le_bytes());
+        epb.extend_from_slice(&2u32.to_le_bytes());
+        epb.extend_from_slice(&[0xaa, 0xbb, 0, 0]);
+        write_block(&mut bytes, EPB_TYPE, &epb).unwrap();
+
+        let mut reader = PcapNgReader::from_reader(bytes.as_slice()).unwrap();
+        let rec = reader.next_record().unwrap().unwrap();
+        assert_eq!(rec.ts_secs, 101);
+        assert_eq!(rec.ts_micros, 500_000);
     }
 }

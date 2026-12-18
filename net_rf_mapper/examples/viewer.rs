@@ -44,7 +44,17 @@ fn main() -> anyhow::Result<()> {
         None => Box::new(NullSensor),
     };
 
-    let (map, window_title) = load_map(sensor.as_mut(), &args.samples)?;
+    let samples_path = if args.samples.exists() {
+        args.samples.clone()
+    } else {
+        let fallback = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/samples.csv");
+        if args.samples == Path::new("data/samples.csv") && fallback.exists() {
+            fallback
+        } else {
+            args.samples.clone()
+        }
+    };
+    let (map, window_title) = load_map(sensor.as_mut(), &samples_path)?;
 
     println!("starting renderer with {} voxels", map.len());
 

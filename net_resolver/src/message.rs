@@ -5,7 +5,7 @@
 //! query needs.
 
 use crate::error::ResolverError;
-use dns_parser::{Builder, Packet, QueryClass, QueryType, RData, ResponseCode};
+use dns_parser::{Class, Packet, QueryClass, QueryType, RData, ResponseCode};
 use std::net::Ipv4Addr;
 
 /// Builds a standard recursive `A` query for `name`, tagged with `id`
@@ -16,51 +16,50 @@ use std::net::Ipv4Addr;
 /// Returns [`ResolverError::InvalidName`] if `name` isn't a valid DNS
 /// name (RFC 1035 label rules).
 pub fn build_query(name: &str, id: u16) -> Result<Vec<u8>, ResolverError> {
-    // RFC 1035 §3.1/§4.1.4: the wire-format name (length-prefixed
-    // labels, no dots, plus a terminating zero-length octet) must not
-    // exceed 255 octets. Converting a dotted `name` to that format
-    // replaces each of its `n - 1` dots with a length-prefix byte for
-    // each of its `n` labels and appends one more zero byte, so the
-    // wire form is always exactly `name.len() + 2` bytes — the cap
-    // here on `name.len()` itself must be 253, not 255, or a name at
-    // 254/255 raw characters would silently build a 256/257-octet wire
-    // name in violation of the RFC.
+    // RFC 1035 §3.1/§2.3.4: wire-format name is at most 255 octets
+    // (`name.len() + 2 <= 255` -> `name.len() <= 253`) and each label is
+    // 1..=63 octets. Hand-encoding avoids `dns_parser::Builder`'s
+    // `part.len() < 63` panic on legal 63-byte labels.
     const MAX_NAME_LEN: usize = 253;
-    // RFC 1035 §2.3.4 caps a label at 63 octets, but the `dns_parser`
-    // 0.8.0 `Builder` this function hands `name` to (`write_name`,
-    // vendored, not something this crate can patch) asserts
-    // `part.len() < 63` — i.e. it panics on a label of exactly 63
-    // bytes, one short of what the RFC actually allows. This check
-    // must match what the builder can safely accept (at most 62), not
-    // the RFC's own nominal limit, or a 63-byte label — perfectly
-    // legal DNS input — would sail past this validation and panic the
-    // process instead of returning an `Err`.
-    const MAX_LABEL_LEN: usize = 62;
+    const MAX_LABEL_LEN: usize = 63;
+    let name = name.strip_suffix('.').unwrap_or(name);
     if name.is_empty()
         || name.len() > MAX_NAME_LEN
-        || name.split('.').any(|label| label.len() > MAX_LABEL_LEN)
+        || name
+            .split('.')
+            .any(|label| label.is_empty() || label.len() > MAX_LABEL_LEN)
     {
         return Err(ResolverError::InvalidName(name.to_string()));
     }
-    let mut builder = Builder::new_query(id, true);
-    builder.add_question(name, false, QueryType::A, QueryClass::IN);
-    // `Builder::build` only errs (`Err`) when the message is truncated
-    // past 512 bytes — unreachable for a single-question A query, whose
-    // whole message is at most ~280 bytes even at the 255-byte name cap
-    // this function itself enforces above.
-    Ok(builder.build().unwrap_or_else(|truncated| truncated))
+
+    let mut buf = Vec::with_capacity(12 + name.len() + 2 + 4);
+    buf.extend_from_slice(&id.to_be_bytes());
+    buf.extend_from_slice(&0x0100u16.to_be_bytes()); // RD=1, standard query
+    buf.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+    buf.extend_from_slice(&[0u8; 6]); // ANCOUNT, NSCOUNT, ARCOUNT
+    for label in name.split('.') {
+        buf.push(label.len() as u8);
+        buf.extend_from_slice(label.as_bytes());
+    }
+    buf.push(0); // root label
+    buf.extend_from_slice(&(QueryType::A as u16).to_be_bytes());
+    buf.extend_from_slice(&(QueryClass::IN as u16).to_be_bytes());
+    Ok(buf)
 }
 
-/// Parses a response to a query built with [`build_query`] and `id`,
-/// rejecting anything that isn't a matching, successful answer: wrong
-/// transaction ID, the QR bit not set (i.e. a query echoed back), or a
-/// non-`NOERROR` RCODE (e.g. `NXDOMAIN`, `SERVFAIL`) — which would
-/// otherwise be indistinguishable from "no A records".
+/// Parses a response to a query built with [`build_query`] for
+/// `expected_name` and `id`, rejecting anything that isn't a matching,
+/// successful answer: wrong transaction ID, QR bit not set, TC=1,
+/// non-`NOERROR` RCODE, mismatched Question section, or CNAME loops.
 ///
 /// # Errors
 /// Returns [`ResolverError::DnsMessage`] on any of the above, or if
 /// `raw` isn't a well-formed DNS message.
-pub fn parse_response(raw: &[u8], id: u16) -> Result<Vec<Ipv4Addr>, ResolverError> {
+pub fn parse_response(
+    raw: &[u8],
+    id: u16,
+    expected_name: &str,
+) -> Result<Vec<Ipv4Addr>, ResolverError> {
     let packet = Packet::parse(raw).map_err(|e| ResolverError::DnsMessage(e.to_string()))?;
     if packet.header.id != id {
         return Err(ResolverError::DnsMessage(format!(
@@ -73,25 +72,98 @@ pub fn parse_response(raw: &[u8], id: u16) -> Result<Vec<Ipv4Addr>, ResolverErro
             "message is a query, not a response".to_string(),
         ));
     }
+    if packet.header.truncated {
+        return Err(ResolverError::DnsMessage(
+            "response is truncated (TC=1)".to_string(),
+        ));
+    }
     if packet.header.response_code != ResponseCode::NoError {
         return Err(ResolverError::DnsMessage(format!(
             "server returned {}",
             packet.header.response_code
         )));
     }
-    parse_a_records(raw)
+
+    let expected_norm = expected_name.trim_end_matches('.').to_ascii_lowercase();
+    if packet.questions.len() != 1 {
+        return Err(ResolverError::DnsMessage(format!(
+            "expected 1 question in response, got {}",
+            packet.questions.len()
+        )));
+    }
+    let Some(q) = packet.questions.first() else {
+        return Err(ResolverError::DnsMessage(
+            "missing question in response".to_string(),
+        ));
+    };
+    let qname_norm = q
+        .qname
+        .to_string()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if qname_norm != expected_norm || q.qtype != QueryType::A || q.qclass != QueryClass::IN {
+        return Err(ResolverError::DnsMessage(
+            "response question does not match query".to_string(),
+        ));
+    }
+
+    extract_a_records(&packet, &expected_norm)
 }
 
-/// Extracts every `A` record's address from a parsed DNS response.
-///
-/// # Errors
-/// Returns [`ResolverError::DnsMessage`] if `raw` doesn't parse as a
-/// well-formed DNS message (RFC 1035).
-pub fn parse_a_records(raw: &[u8]) -> Result<Vec<Ipv4Addr>, ResolverError> {
-    let packet = Packet::parse(raw).map_err(|e| ResolverError::DnsMessage(e.to_string()))?;
+fn extract_a_records(packet: &Packet, expected_norm: &str) -> Result<Vec<Ipv4Addr>, ResolverError> {
+    let mut current = expected_norm.to_string();
+    let mut visited = vec![current.clone()];
+    let mut resolved = false;
+
+    for _ in 0..8 {
+        let next = packet.answers.iter().find_map(|ans| {
+            if ans.cls == Class::IN
+                && ans
+                    .name
+                    .to_string()
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case(&current)
+                && let RData::CNAME(cname) = &ans.data
+            {
+                Some(
+                    cname
+                        .0
+                        .to_string()
+                        .trim_end_matches('.')
+                        .to_ascii_lowercase(),
+                )
+            } else {
+                None
+            }
+        });
+        let Some(n) = next else {
+            resolved = true;
+            break;
+        };
+        if visited.iter().any(|v| v == &n) {
+            return Err(ResolverError::DnsMessage("CNAME loop detected".to_string()));
+        }
+        visited.push(n.clone());
+        current = n;
+    }
+
+    if !resolved {
+        return Err(ResolverError::DnsMessage(
+            "CNAME chain exceeded hop limit".to_string(),
+        ));
+    }
+
     Ok(packet
         .answers
         .iter()
+        .filter(|ans| {
+            ans.cls == Class::IN
+                && ans
+                    .name
+                    .to_string()
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case(&current)
+        })
         .filter_map(|answer| match answer.data {
             RData::A(addr) => Some(addr.0),
             _ => None,
@@ -124,21 +196,12 @@ mod tests {
         ));
     }
 
-    /// Regression test: `dns_parser` 0.8.0's `Builder::write_name`
-    /// (vendored, called by [`build_query`]) asserts `part.len() < 63`
-    /// — it panics on a label of exactly 63 bytes, even though RFC 1035
-    /// §2.3.4 allows labels up to 63 bytes. A validation bound of
-    /// `label.len() > 63` (rejecting only labels *over* 63) would let
-    /// this perfectly RFC-legal name straight through into that panic
-    /// instead of a graceful `Err`.
     #[test]
-    fn build_query_rejects_a_63_byte_label_that_would_panic_the_underlying_builder() {
+    fn build_query_accepts_a_63_byte_label_per_rfc1035() {
         let label = "a".repeat(63);
         let name = format!("{label}.com");
-        assert!(matches!(
-            build_query(&name, 1),
-            Err(ResolverError::InvalidName(_))
-        ));
+        let q = build_query(&name, 1).unwrap();
+        assert!(Packet::parse(&q).is_ok());
     }
 
     #[test]
@@ -224,7 +287,7 @@ mod tests {
             93, 184, 216, 34,
         ]);
 
-        let addrs = parse_a_records(&response).unwrap();
+        let addrs = parse_response(&response, 1573, "example.com").unwrap();
         assert_eq!(addrs, vec![Ipv4Addr::new(93, 184, 216, 34)]);
     }
 
@@ -242,29 +305,89 @@ mod tests {
     #[test]
     fn parse_response_accepts_a_matching_noerror_response() {
         let r = synthetic_response(7, 0);
-        assert!(parse_response(&r, 7).unwrap().is_empty());
+        assert!(parse_response(&r, 7, "example.com").unwrap().is_empty());
     }
 
     #[test]
     fn parse_response_rejects_a_mismatched_id() {
         let r = synthetic_response(7, 0);
-        assert!(parse_response(&r, 8).is_err());
+        assert!(parse_response(&r, 8, "example.com").is_err());
     }
 
     #[test]
     fn parse_response_rejects_an_echoed_query() {
         let q = build_query("example.com", 7).unwrap();
-        assert!(parse_response(&q, 7).is_err());
+        assert!(parse_response(&q, 7, "example.com").is_err());
     }
 
     #[test]
     fn parse_response_rejects_nxdomain() {
         let r = synthetic_response(7, 3);
-        assert!(parse_response(&r, 7).is_err());
+        assert!(parse_response(&r, 7, "example.com").is_err());
     }
 
     #[test]
-    fn parse_a_records_rejects_garbage() {
-        assert!(parse_a_records(b"not a dns message").is_err());
+    fn parse_response_rejects_garbage() {
+        assert!(parse_response(b"not a dns message", 0, "example.com").is_err());
+    }
+
+    #[test]
+    fn build_query_handles_trailing_dot_and_rejects_empty_labels() {
+        let with_dot = build_query("example.com.", 1573).unwrap();
+        let without_dot = build_query("example.com", 1573).unwrap();
+        assert_eq!(with_dot, without_dot);
+        assert!(Packet::parse(&with_dot).is_ok());
+
+        for bad in [".", ".example.com", "a..b", "example.com.."] {
+            assert!(matches!(
+                build_query(bad, 1),
+                Err(ResolverError::InvalidName(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn parse_response_rejects_truncated_response() {
+        let mut r = synthetic_response(7, 0);
+        if let Some(b) = r.get_mut(2) {
+            *b |= 0x02; // TC bit
+        }
+        assert!(parse_response(&r, 7, "example.com").is_err());
+    }
+
+    #[test]
+    fn parse_response_rejects_empty_or_mismatched_question() {
+        let r = synthetic_response(7, 0);
+        assert!(parse_response(&r, 7, "other.com").is_err());
+
+        // Header with QDCOUNT=0.
+        let mut no_q = vec![0u8; 12];
+        if let Some(pair) = no_q.get_mut(0..2) {
+            pair.copy_from_slice(&7u16.to_be_bytes());
+        }
+        if let Some(b) = no_q.get_mut(2) {
+            *b = 0x80;
+        }
+        assert!(parse_response(&no_q, 7, "example.com").is_err());
+    }
+
+    #[test]
+    fn parse_response_rejects_two_hop_cname_cycle() {
+        let mut r = synthetic_response(7, 0);
+        // ANCOUNT = 2
+        if let Some(pair) = r.get_mut(6..8) {
+            pair.copy_from_slice(&2u16.to_be_bytes());
+        }
+        // Answer 1: example.com -> CNAME b.com
+        r.extend_from_slice(&[
+            0xc0, 0x0c, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x07, 1, b'b', 3,
+            b'c', b'o', b'm', 0,
+        ]);
+        // Answer 2: b.com -> CNAME example.com
+        r.extend_from_slice(&[
+            1, b'b', 3, b'c', b'o', b'm', 0, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00,
+            0x02, 0xc0, 0x0c,
+        ]);
+        assert!(parse_response(&r, 7, "example.com").is_err());
     }
 }

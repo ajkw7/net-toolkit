@@ -168,11 +168,6 @@ fn read_frame_attempt<T: Read>(
     let mut idle_bytes: u32 = 0;
     loop {
         let byte = read_byte(io)?;
-        if escaped {
-            push_frame_byte(&mut frame, byte)?;
-            escaped = false;
-            continue;
-        }
         match byte {
             FLAG => {
                 if frame.is_empty() {
@@ -189,6 +184,10 @@ fn read_frame_attempt<T: Read>(
             XON => {
                 *flow_paused = false;
                 bump_idle_bytes(&mut idle_bytes)?;
+            }
+            _ if escaped => {
+                push_frame_byte(&mut frame, byte)?;
+                escaped = false;
             }
             ESCAPE => {
                 frame.push(byte);
@@ -330,7 +329,14 @@ impl Frame {
                 ack_num: c & 0x7,
                 payload: randomize(&data), // derandomize: same self-inverse XOR stream
             }),
-            0xC0 => Ok(Frame::Rst),
+            0xC0 => {
+                if !data.is_empty() {
+                    return Err(SerialDriverError::Malformed(
+                        "unexpected payload on ASH RST frame".into(),
+                    ));
+                }
+                Ok(Frame::Rst)
+            }
             0xC1 => {
                 let &[version, reset_code] = data.as_slice() else {
                     return Err(SerialDriverError::Malformed(
@@ -353,8 +359,22 @@ impl Frame {
                     error_code,
                 })
             }
-            c if c & 0xF8 == 0x80 => Ok(Frame::Ack { ack_num: c & 0x7 }),
-            c if c & 0xF8 == 0xA0 => Ok(Frame::Nak { ack_num: c & 0x7 }),
+            c if c & 0xF0 == 0x80 => {
+                if !data.is_empty() {
+                    return Err(SerialDriverError::Malformed(
+                        "unexpected payload on ASH ACK frame".into(),
+                    ));
+                }
+                Ok(Frame::Ack { ack_num: c & 0x7 })
+            }
+            c if c & 0xF0 == 0xA0 => {
+                if !data.is_empty() {
+                    return Err(SerialDriverError::Malformed(
+                        "unexpected payload on ASH NAK frame".into(),
+                    ));
+                }
+                Ok(Frame::Nak { ack_num: c & 0x7 })
+            }
             other => Err(SerialDriverError::Malformed(format!(
                 "unknown ASH control byte {other:#04x}"
             ))),
@@ -424,7 +444,7 @@ const DEFAULT_WINDOW_SIZE: u8 = 1;
 /// unambiguous: `send_batch`'s FIFO never holds more than `window_size`
 /// entries at once, so at most 8 (all-distinct) `frmNum` values are ever
 /// outstanding together.
-const MAX_WINDOW_SIZE: u8 = 8;
+const MAX_WINDOW_SIZE: u8 = 7;
 
 /// Bounds how many read attempts [`AshHost::wait_while_flow_paused`]
 /// makes waiting for an `XON` to clear a prior `XOFF`, so a peer that
@@ -508,15 +528,16 @@ impl<T: Read + Write> AshHost<T> {
         Err(SerialDriverError::Timeout)
     }
 
-    /// Reads the next frame, preferring one already stashed in
-    /// `pending_frames` (in the order it was stashed) over reading a
-    /// fresh one off the wire.
+    fn read_wire_frame(&mut self) -> Result<Frame, SerialDriverError> {
+        let raw = read_frame(&mut self.io, &mut self.flow_paused)?;
+        Frame::decode(&raw)
+    }
+
     fn read_one_frame(&mut self) -> Result<Frame, SerialDriverError> {
         if let Some(frame) = self.pending_frames.pop_front() {
             return Ok(frame);
         }
-        let raw = read_frame(&mut self.io, &mut self.flow_paused)?;
-        Frame::decode(&raw)
+        self.read_wire_frame()
     }
 
     /// Writes `frame` as-is, no flow-control check — used for `ACK`/`NAK`
@@ -552,8 +573,11 @@ impl<T: Read + Write> AshHost<T> {
             if !self.flow_paused {
                 return Ok(());
             }
-            match self.read_one_frame() {
-                Ok(frame) => self.pending_frames.push_back(frame),
+            match read_frame(&mut self.io, &mut self.flow_paused) {
+                Ok(raw) => {
+                    let frame = Frame::decode(&raw)?;
+                    self.pending_frames.push_back(frame);
+                }
                 Err(SerialDriverError::Timeout) => {} // still paused (or not); keep checking
                 Err(e) => return Err(e),
             }
@@ -580,21 +604,55 @@ impl<T: Read + Write> AshHost<T> {
                 payload: payload.to_vec(),
             })?;
 
-            match self.read_one_frame() {
-                Ok(Frame::Ack { ack_num }) if ack_num == acknowledges_us => {
-                    self.next_frm_num = acknowledges_us;
-                    return Ok(());
+            let mut initial_pending = std::mem::take(&mut self.pending_frames);
+            let mut stray = 0u32;
+            loop {
+                let next_frame = if let Some(frame) = initial_pending.pop_front() {
+                    Ok(frame)
+                } else {
+                    self.read_wire_frame()
+                };
+                match next_frame {
+                    Ok(Frame::Ack { ack_num }) if ack_num == acknowledges_us => {
+                        self.pending_frames.extend(initial_pending);
+                        self.next_frm_num = acknowledges_us;
+                        return Ok(());
+                    }
+                    Ok(data @ Frame::Data { ack_num, .. }) if ack_num == acknowledges_us => {
+                        self.pending_frames.push_back(data);
+                        self.pending_frames.extend(initial_pending);
+                        self.next_frm_num = acknowledges_us;
+                        return Ok(());
+                    }
+                    Ok(data @ Frame::Data { .. }) => {
+                        self.pending_frames.push_back(data);
+                        stray += 1;
+                        if stray > MAX_STRAY_FRAMES {
+                            self.pending_frames.extend(initial_pending);
+                            return Err(SerialDriverError::Malformed(
+                                "too many unsolicited ASH DATA frames while awaiting ACK".into(),
+                            ));
+                        }
+                    }
+                    Ok(Frame::Error {
+                        version,
+                        error_code,
+                    }) => {
+                        self.pending_frames.extend(initial_pending);
+                        return Err(SerialDriverError::CommandFailed(format!(
+                            "ASH NCP error v{version} code {error_code:#04x}"
+                        )));
+                    }
+                    Ok(_) | Err(SerialDriverError::Timeout) => {
+                        self.pending_frames.extend(initial_pending);
+                        retransmit = true;
+                        break;
+                    }
+                    Err(e) => {
+                        self.pending_frames.extend(initial_pending);
+                        return Err(e);
+                    }
                 }
-                Ok(data @ Frame::Data { ack_num, .. }) if ack_num == acknowledges_us => {
-                    self.next_frm_num = acknowledges_us;
-                    self.pending_frames.push_back(data);
-                    return Ok(());
-                }
-                Ok(_) | Err(SerialDriverError::Timeout) => {
-                    // NAK, wrong ack_num, or timeout: resend rather than fail.
-                    retransmit = true;
-                }
-                Err(e) => return Err(e),
             }
         }
         Err(SerialDriverError::Timeout)
@@ -602,17 +660,7 @@ impl<T: Read + Write> AshHost<T> {
 
     /// Reliably sends every payload in `payloads`, pipelining up to
     /// `window_size` (see [`AshHost::connect_with_window`]) `DATA` frames
-    /// in flight at once instead of waiting for each one's own `ACK`
-    /// before sending the next — ASH's actual sliding window. A `DATA`
-    /// or `ACK` frame's `ack_num` cumulatively acknowledges every
-    /// outstanding frame numbered before it, same as ASH always defines
-    /// `ack_num`, so one `ACK` can release several pipelined frames at
-    /// once. A `NAK` or a read timeout triggers Go-Back-N: every frame
-    /// still outstanding at that point (not just the one that failed) is
-    /// resent with the retransmit flag set — matches the `zigpy/bellows`
-    /// reference implementation's `_handle_ack`/`nak_frame_received`
-    /// behavior, not just this module's own encode/decode. Bounded at
-    /// `MAX_RETRANSMITS` resend rounds before giving up.
+    /// in flight at once.
     pub fn send_batch(&mut self, payloads: &[&[u8]]) -> Result<(), SerialDriverError> {
         let mut to_send: VecDeque<Vec<u8>> = payloads.iter().map(|p| p.to_vec()).collect();
         let mut window: VecDeque<(u8, Vec<u8>)> = VecDeque::new();
@@ -626,12 +674,15 @@ impl<T: Read + Write> AshHost<T> {
                 };
                 let frm_num = self.next_frm_num;
                 self.next_frm_num = (frm_num + 1) % 8;
-                self.write_data_frame(&Frame::Data {
+                if let Err(e) = self.write_data_frame(&Frame::Data {
                     frm_num,
                     ack_num: self.expected_frm_num,
                     retransmit: false,
                     payload: payload.clone(),
-                })?;
+                }) {
+                    self.next_frm_num = window.front().map_or(frm_num, |&(f, _)| f);
+                    return Err(e);
+                }
                 window.push_back((frm_num, payload));
             }
 
@@ -640,7 +691,7 @@ impl<T: Read + Write> AshHost<T> {
             }
 
             let window_len_before_read = window.len();
-            match self.read_one_frame() {
+            match self.read_wire_frame() {
                 Ok(Frame::Ack { ack_num }) => apply_cumulative_ack(&mut window, ack_num),
                 Ok(data @ Frame::Data { ack_num, .. }) => {
                     apply_cumulative_ack(&mut window, ack_num);
@@ -650,32 +701,61 @@ impl<T: Read + Write> AshHost<T> {
                     apply_cumulative_ack(&mut window, ack_num);
                     rounds += 1;
                     if rounds > MAX_RETRANSMITS {
+                        if let Some(&(f, _)) = window.front() {
+                            self.next_frm_num = f;
+                        }
                         return Err(SerialDriverError::Timeout);
                     }
-                    self.resend_window(&mut window)?;
+                    if let Err(e) = self.resend_window(&mut window) {
+                        if let Some(&(f, _)) = window.front() {
+                            self.next_frm_num = f;
+                        }
+                        return Err(e);
+                    }
                 }
-                Ok(_) => {} // an RST/RSTACK/ERROR here isn't this call's concern
+                Ok(Frame::Error {
+                    version,
+                    error_code,
+                }) => {
+                    if let Some(&(f, _)) = window.front() {
+                        self.next_frm_num = f;
+                    }
+                    return Err(SerialDriverError::CommandFailed(format!(
+                        "ASH NCP error v{version} code {error_code:#04x}"
+                    )));
+                }
+                Ok(_) => {}
                 Err(SerialDriverError::Timeout) => {
                     rounds += 1;
                     if rounds > MAX_RETRANSMITS {
+                        if let Some(&(f, _)) = window.front() {
+                            self.next_frm_num = f;
+                        }
                         return Err(SerialDriverError::Timeout);
                     }
-                    self.resend_window(&mut window)?;
+                    if let Err(e) = self.resend_window(&mut window) {
+                        if let Some(&(f, _)) = window.front() {
+                            self.next_frm_num = f;
+                        }
+                        return Err(e);
+                    }
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if let Some(&(f, _)) = window.front() {
+                        self.next_frm_num = f;
+                    }
+                    return Err(e);
+                }
             }
 
-            // A frame that didn't shrink the window (an RST/RSTACK/ERROR,
-            // or an ACK/DATA whose ack_num just re-acknowledges the same
-            // front entry) made no real progress; an endless stream of
-            // those must not spin this loop forever. Real progress resets
-            // the count, so this only bounds *consecutive* no-progress
-            // reads, not the total payloads one call can carry.
             if window.len() < window_len_before_read {
                 stray_frames = 0;
             } else {
                 stray_frames += 1;
                 if stray_frames > MAX_STRAY_FRAMES {
+                    if let Some(&(f, _)) = window.front() {
+                        self.next_frm_num = f;
+                    }
                     return Err(SerialDriverError::Malformed(
                         "too many ASH frames without acknowledgment progress in send_batch".into(),
                     ));
@@ -746,10 +826,14 @@ impl<T: Read + Write> AshHost<T> {
 /// everything currently outstanding has been acknowledged, so the whole
 /// window is drained.
 fn apply_cumulative_ack(window: &mut VecDeque<(u8, Vec<u8>)>, ack_num: u8) {
-    while let Some(&(frm_num, _)) = window.front() {
-        if frm_num == ack_num {
-            break;
-        }
+    let Some(&(oldest, _)) = window.front() else {
+        return;
+    };
+    let advance = usize::from(ack_num.wrapping_sub(oldest) & 0x7);
+    if advance == 0 || advance > window.len() {
+        return;
+    }
+    for _ in 0..advance {
         window.pop_front();
     }
 }
@@ -1324,5 +1408,65 @@ mod tests {
         // next receive_data call.
         let payload = host.receive_data().unwrap();
         assert_eq!(payload, vec![0x77]);
+    }
+
+    #[test]
+    fn apply_cumulative_ack_ignores_stale_ack_num() {
+        let mut window = VecDeque::from([(2u8, vec![1]), (3u8, vec![2])]);
+        apply_cumulative_ack(&mut window, 1); // stale ack_num (advance = 7 > len 2)
+        assert_eq!(window.len(), 2);
+        apply_cumulative_ack(&mut window, 4); // valid ack_num covering both
+        assert!(window.is_empty());
+    }
+
+    #[test]
+    fn frame_decode_accepts_nrdy_ack_and_nak() {
+        // 0x80 | 0x08 (nRdy) | 3
+        let mut body = vec![0x8B];
+        let crc = crc16_ccitt(&body);
+        body.extend_from_slice(&crc.to_be_bytes());
+        let mut stuffed = stuff(&body);
+        stuffed.push(FLAG);
+        let raw_ack = read_frame(&mut std::io::Cursor::new(&stuffed), &mut false).unwrap();
+        assert_eq!(Frame::decode(&raw_ack).unwrap(), Frame::Ack { ack_num: 3 });
+
+        let mut nak_body = vec![0xAD]; // 0xA0 | 0x08 (nRdy) | 5
+        let nak_crc = crc16_ccitt(&nak_body);
+        nak_body.extend_from_slice(&nak_crc.to_be_bytes());
+        let mut nak_stuffed = stuff(&nak_body);
+        nak_stuffed.push(FLAG);
+        let raw_nak = read_frame(&mut std::io::Cursor::new(&nak_stuffed), &mut false).unwrap();
+        assert_eq!(Frame::decode(&raw_nak).unwrap(), Frame::Nak { ack_num: 5 });
+    }
+
+    #[test]
+    fn send_data_stashes_unexpected_data_frame_with_stale_ack() {
+        let mut inbound = rstack_bytes();
+        // Peer sends DATA with ack_num=0 (does not ack frm_num=0), then ACK(1).
+        inbound.extend(
+            Frame::Data {
+                frm_num: 0,
+                ack_num: 0,
+                retransmit: false,
+                payload: vec![0x55],
+            }
+            .encode(),
+        );
+        inbound.extend(Frame::Ack { ack_num: 1 }.encode());
+
+        let mut transport = MockTransport::new(&inbound);
+        let mut host = AshHost::connect(&mut transport).unwrap();
+        host.send_data(&[9]).unwrap();
+        assert_eq!(host.receive_data().unwrap(), vec![0x55]);
+    }
+
+    #[test]
+    fn read_frame_handles_cancel_or_flag_immediately_after_escape() {
+        // ESCAPE followed by CANCEL must restart, then read the valid frame after it.
+        let mut wire = vec![ESCAPE, CANCEL];
+        wire.extend(Frame::Ack { ack_num: 2 }.encode());
+        let mut flow_paused = false;
+        let raw = read_frame(&mut std::io::Cursor::new(&wire), &mut flow_paused).unwrap();
+        assert_eq!(Frame::decode(&raw).unwrap(), Frame::Ack { ack_num: 2 });
     }
 }

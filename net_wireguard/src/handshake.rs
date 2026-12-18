@@ -16,8 +16,9 @@ use crate::crypto;
 use crate::error::WireGuardError;
 use crate::keys::KeyPair;
 use crate::message::{self, HandshakeInit, HandshakeResponse};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// A completed handshake's two transport keys — zeroized on drop, since
 /// this is the actual key material that protects all traffic for the
@@ -36,22 +37,42 @@ pub struct TransportKeys {
 /// (whitepaper §5.4.2), not for cross-peer clock sync, so this doesn't
 /// track leap seconds beyond TAI64's own fixed 1970-epoch offset of 10
 /// (the same simplification real WireGuard implementations make).
+static LAST_TAI64N: Mutex<(u64, u32)> = Mutex::new((0, 0));
+
 fn tai64n_now() -> [u8; 12] {
     const TAI64_UNIX_EPOCH_OFFSET: u64 = (1u64 << 62) + 10;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
+    let mut secs = now.as_secs().saturating_add(TAI64_UNIX_EPOCH_OFFSET);
+    let mut nanos = now.subsec_nanos();
+
+    if let Ok(mut last) = LAST_TAI64N.lock() {
+        if (secs, nanos) <= *last {
+            if last.1 < 999_999_999 {
+                secs = last.0;
+                nanos = last.1 + 1;
+            } else {
+                secs = last.0.saturating_add(1);
+                nanos = 0;
+            }
+        }
+        *last = (secs, nanos);
+    }
+
     let mut buf = [0u8; 12];
-    buf[..8].copy_from_slice(&(now.as_secs() + TAI64_UNIX_EPOCH_OFFSET).to_be_bytes());
-    buf[8..].copy_from_slice(&now.subsec_nanos().to_be_bytes());
+    buf[..8].copy_from_slice(&secs.to_be_bytes());
+    buf[8..].copy_from_slice(&nanos.to_be_bytes());
     buf
 }
 
 /// An in-progress handshake from the initiator's side — created by
 /// [`Initiator::start`], consumed by [`Initiator::consume_response`].
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct Initiator {
     chaining_key: [u8; 32],
     hash: [u8; 32],
+    #[zeroize(skip)]
     local_ephemeral: KeyPair,
 }
 
@@ -60,28 +81,32 @@ impl Initiator {
     /// both the in-progress state (to later feed the response into) and
     /// the message bytes to send — `mac1` already computed; `mac2` set
     /// from `cookie` if one is held, all-zero otherwise (whitepaper §5.4.4).
-    #[must_use]
+    ///
+    /// # Errors
+    /// Returns [`WireGuardError::MalformedMessage`] if `peer_static_public`
+    /// is a low-order X25519 point.
     pub fn start(
         local_static: &KeyPair,
         peer_static_public: &[u8; 32],
         psk: &[u8; 32],
         sender_index: u32,
         cookie: Option<&[u8; 16]>,
-    ) -> (Self, [u8; crate::constants::HANDSHAKE_INIT_LEN]) {
+    ) -> Result<(Self, [u8; crate::constants::HANDSHAKE_INIT_LEN]), WireGuardError> {
         let local_ephemeral = KeyPair::generate();
 
         let chaining_key = INITIAL_CHAIN_KEY;
         let hash = crypto::hash2(&INITIAL_CHAIN_HASH, peer_static_public);
 
-        let chaining_key = crypto::kdf1(&chaining_key, &local_ephemeral.public());
+        let chaining_key = Zeroizing::new(crypto::kdf1(&chaining_key, &local_ephemeral.public()));
         let hash = crypto::hash2(&hash, &local_ephemeral.public());
 
-        let (chaining_key, key) =
-            crypto::kdf2(&chaining_key, &local_ephemeral.dh(peer_static_public));
+        let (ck1, k1) = crypto::kdf2(&*chaining_key, &*local_ephemeral.dh(peer_static_public)?);
+        let (chaining_key, key) = (Zeroizing::new(ck1), Zeroizing::new(k1));
         let encrypted_static = crypto::aead_encrypt(&key, 0, &local_static.public(), &hash);
         let hash = crypto::hash2(&hash, &encrypted_static);
 
-        let (chaining_key, key) = crypto::kdf2(&chaining_key, &local_static.dh(peer_static_public));
+        let (ck2, k2) = crypto::kdf2(&*chaining_key, &*local_static.dh(peer_static_public)?);
+        let (chaining_key, key) = (Zeroizing::new(ck2), Zeroizing::new(k2));
         let encrypted_timestamp = crypto::aead_encrypt(&key, 0, &tai64n_now(), &hash);
         let hash = crypto::hash2(&hash, &encrypted_timestamp);
 
@@ -103,14 +128,14 @@ impl Initiator {
         );
 
         let _ = psk; // mixed in on the response side (whitepaper §5.4.3) — see `build_response`.
-        (
+        Ok((
             Self {
-                chaining_key,
+                chaining_key: *chaining_key,
                 hash,
                 local_ephemeral,
             },
             buf,
-        )
+        ))
     }
 
     /// Processes the peer's Handshake Response, completing the
@@ -119,24 +144,32 @@ impl Initiator {
     /// # Errors
     /// Returns [`WireGuardError::AeadAuthFailed`] if the response
     /// wasn't produced by a peer holding the corresponding private
-    /// keys/PSK (wrong peer, wrong PSK, or a corrupted/tampered message).
+    /// keys/PSK (wrong peer, wrong PSK, or a corrupted/tampered message),
+    /// or [`WireGuardError::MalformedMessage`] if the peer's ephemeral
+    /// public key is a low-order X25519 point.
     pub fn consume_response(
-        self,
+        &self,
         local_static: &KeyPair,
         response: &HandshakeResponse,
         psk: &[u8; 32],
     ) -> Result<TransportKeys, WireGuardError> {
         let hash = crypto::hash2(&self.hash, &response.ephemeral);
-        let chaining_key = crypto::kdf1(&self.chaining_key, &response.ephemeral);
-        let chaining_key =
-            crypto::kdf1(&chaining_key, &self.local_ephemeral.dh(&response.ephemeral));
-        let chaining_key = crypto::kdf1(&chaining_key, &local_static.dh(&response.ephemeral));
+        let chaining_key = Zeroizing::new(crypto::kdf1(&self.chaining_key, &response.ephemeral));
+        let chaining_key = Zeroizing::new(crypto::kdf1(
+            &*chaining_key,
+            &*self.local_ephemeral.dh(&response.ephemeral)?,
+        ));
+        let chaining_key = Zeroizing::new(crypto::kdf1(
+            &*chaining_key,
+            &*local_static.dh(&response.ephemeral)?,
+        ));
 
-        let (chaining_key, tau, key) = crypto::kdf3(&chaining_key, psk);
-        let hash = crypto::hash2(&hash, &tau);
+        let (ck, tau, k) = crypto::kdf3(&*chaining_key, psk);
+        let (chaining_key, tau, key) = (Zeroizing::new(ck), Zeroizing::new(tau), Zeroizing::new(k));
+        let hash = crypto::hash2(&hash, &*tau);
         crypto::aead_decrypt(&key, 0, &response.encrypted_nothing, &hash)?;
 
-        let (key_a, key_b) = crypto::kdf2(&chaining_key, &[]);
+        let (key_a, key_b) = crypto::kdf2(&*chaining_key, &[]);
         // Initiator role: send with the first derived key, receive with the second.
         Ok(TransportKeys {
             send_key: key_a,
@@ -148,6 +181,7 @@ impl Initiator {
 /// The state recovered from a Handshake Initiation, before the
 /// responder decides how to answer it — see the module docs for why
 /// this is split from [`build_response`].
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct DecryptedInitiation {
     chaining_key: [u8; 32],
     hash: [u8; 32],
@@ -184,10 +218,11 @@ pub fn decrypt_initiation(
     let chaining_key = INITIAL_CHAIN_KEY;
     let hash = crypto::hash2(&INITIAL_CHAIN_HASH, &local_static.public());
 
-    let chaining_key = crypto::kdf1(&chaining_key, &init.ephemeral);
+    let chaining_key = Zeroizing::new(crypto::kdf1(&chaining_key, &init.ephemeral));
     let hash = crypto::hash2(&hash, &init.ephemeral);
 
-    let (chaining_key, key) = crypto::kdf2(&chaining_key, &local_static.dh(&init.ephemeral));
+    let (ck1, k1) = crypto::kdf2(&*chaining_key, &*local_static.dh(&init.ephemeral)?);
+    let (chaining_key, key) = (Zeroizing::new(ck1), Zeroizing::new(k1));
     let peer_static_public: [u8; 32] =
         crypto::aead_decrypt(&key, 0, &init.encrypted_static, &hash)?
             .try_into()
@@ -196,14 +231,15 @@ pub fn decrypt_initiation(
             })?;
     let hash = crypto::hash2(&hash, &init.encrypted_static);
 
-    let (chaining_key, key) = crypto::kdf2(&chaining_key, &local_static.dh(&peer_static_public));
+    let (ck2, k2) = crypto::kdf2(&*chaining_key, &*local_static.dh(&peer_static_public)?);
+    let (chaining_key, key) = (Zeroizing::new(ck2), Zeroizing::new(k2));
     let timestamp: [u8; 12] = crypto::aead_decrypt(&key, 0, &init.encrypted_timestamp, &hash)?
         .try_into()
         .map_err(|_| WireGuardError::MalformedMessage("decrypted timestamp was not 12 bytes"))?;
     let hash = crypto::hash2(&hash, &init.encrypted_timestamp);
 
     Ok(DecryptedInitiation {
-        chaining_key,
+        chaining_key: *chaining_key,
         hash,
         peer_ephemeral: init.ephemeral,
         peer_static_public,
@@ -214,31 +250,41 @@ pub fn decrypt_initiation(
 
 /// Builds this side's Handshake Response, completing the handshake and
 /// deriving the responder's transport keys.
-#[must_use]
+///
+/// # Errors
+/// Returns [`WireGuardError::MalformedMessage`] if the peer's static or
+/// ephemeral public key is a low-order X25519 point.
 pub fn build_response(
     decrypted: &DecryptedInitiation,
     psk: &[u8; 32],
     sender_index: u32,
     cookie: Option<&[u8; 16]>,
-) -> (
-    [u8; crate::constants::HANDSHAKE_RESPONSE_LEN],
-    TransportKeys,
-) {
+) -> Result<
+    (
+        [u8; crate::constants::HANDSHAKE_RESPONSE_LEN],
+        TransportKeys,
+    ),
+    WireGuardError,
+> {
     let local_ephemeral = KeyPair::generate();
 
     let hash = crypto::hash2(&decrypted.hash, &local_ephemeral.public());
-    let chaining_key = crypto::kdf1(&decrypted.chaining_key, &local_ephemeral.public());
-    let chaining_key = crypto::kdf1(
-        &chaining_key,
-        &local_ephemeral.dh(&decrypted.peer_ephemeral),
-    );
-    let chaining_key = crypto::kdf1(
-        &chaining_key,
-        &local_ephemeral.dh(&decrypted.peer_static_public),
-    );
+    let chaining_key = Zeroizing::new(crypto::kdf1(
+        &decrypted.chaining_key,
+        &local_ephemeral.public(),
+    ));
+    let chaining_key = Zeroizing::new(crypto::kdf1(
+        &*chaining_key,
+        &*local_ephemeral.dh(&decrypted.peer_ephemeral)?,
+    ));
+    let chaining_key = Zeroizing::new(crypto::kdf1(
+        &*chaining_key,
+        &*local_ephemeral.dh(&decrypted.peer_static_public)?,
+    ));
 
-    let (chaining_key, tau, key) = crypto::kdf3(&chaining_key, psk);
-    let hash = crypto::hash2(&hash, &tau);
+    let (ck, tau, k) = crypto::kdf3(&*chaining_key, psk);
+    let (chaining_key, tau, key) = (Zeroizing::new(ck), Zeroizing::new(tau), Zeroizing::new(k));
+    let hash = crypto::hash2(&hash, &*tau);
     let encrypted_nothing = crypto::aead_encrypt(&key, 0, &[], &hash);
 
     let mut buf = message::build_handshake_response(
@@ -256,13 +302,13 @@ pub fn build_response(
         cookie,
     );
 
-    let (key_a, key_b) = crypto::kdf2(&chaining_key, &[]);
+    let (key_a, key_b) = crypto::kdf2(&*chaining_key, &[]);
     // Responder role: receive with the first derived key, send with the second.
     let keys = TransportKeys {
         send_key: key_b,
         recv_key: key_a,
     };
-    (buf, keys)
+    Ok((buf, keys))
 }
 
 /// Computes and writes `mac1` (always) and `mac2` (if `cookie` is
@@ -304,13 +350,13 @@ mod tests {
         let psk = [0u8; 32];
 
         let (initiator, init_bytes) =
-            Initiator::start(&initiator_static, &responder_static.public(), &psk, 1, None);
+            Initiator::start(&initiator_static, &responder_static.public(), &psk, 1, None).unwrap();
 
         let init = parse_handshake_init(&init_bytes).unwrap();
         let decrypted = decrypt_initiation(&responder_static, &init).unwrap();
         assert_eq!(decrypted.peer_static_public, initiator_static.public());
 
-        let (response_bytes, responder_keys) = build_response(&decrypted, &psk, 2, None);
+        let (response_bytes, responder_keys) = build_response(&decrypted, &psk, 2, None).unwrap();
 
         let response = parse_handshake_response(&response_bytes).unwrap();
         let initiator_keys = initiator
@@ -333,10 +379,11 @@ mod tests {
             &[1u8; 32],
             1,
             None,
-        );
+        )
+        .unwrap();
         let init = parse_handshake_init(&init_bytes).unwrap();
         let decrypted = decrypt_initiation(&responder_static, &init).unwrap();
-        let (response_bytes, _) = build_response(&decrypted, &[2u8; 32], 2, None);
+        let (response_bytes, _) = build_response(&decrypted, &[2u8; 32], 2, None).unwrap();
         let response = parse_handshake_response(&response_bytes).unwrap();
 
         assert!(matches!(
@@ -357,7 +404,8 @@ mod tests {
             &[0u8; 32],
             1,
             None,
-        );
+        )
+        .unwrap();
         let init = parse_handshake_init(&init_bytes).unwrap();
 
         assert!(decrypt_initiation(&wrong_responder, &init).is_err());
@@ -374,10 +422,44 @@ mod tests {
             &[0u8; 32],
             1,
             None,
-        );
+        )
+        .unwrap();
 
         let key = crate::mac::mac1_key(&responder_static.public());
         let init = parse_handshake_init(&init_bytes).unwrap();
         assert!(crate::mac::verify_mac1(&key, &init_bytes[..116], &init.mac1).is_ok());
+    }
+
+    #[test]
+    fn rejects_low_order_public_keys_in_handshake() {
+        let local = KeyPair::generate();
+        assert!(Initiator::start(&local, &[0u8; 32], &[0u8; 32], 1, None).is_err());
+
+        let remote = KeyPair::generate();
+        let (initiator, init_bytes) =
+            Initiator::start(&local, &remote.public(), &[0u8; 32], 1, None).unwrap();
+        let mut init = parse_handshake_init(&init_bytes).unwrap();
+        init.ephemeral = [0u8; 32];
+        assert!(decrypt_initiation(&remote, &init).is_err());
+
+        let valid_init = parse_handshake_init(&init_bytes).unwrap();
+        let mut decrypted = decrypt_initiation(&remote, &valid_init).unwrap();
+        decrypted.peer_ephemeral = [0u8; 32];
+        assert!(build_response(&decrypted, &[0u8; 32], 2, None).is_err());
+
+        let (resp_bytes, _) = build_response(
+            &decrypt_initiation(&remote, &valid_init).unwrap(),
+            &[0u8; 32],
+            2,
+            None,
+        )
+        .unwrap();
+        let mut resp = parse_handshake_response(&resp_bytes).unwrap();
+        resp.ephemeral = [0u8; 32];
+        assert!(
+            initiator
+                .consume_response(&local, &resp, &[0u8; 32])
+                .is_err()
+        );
     }
 }

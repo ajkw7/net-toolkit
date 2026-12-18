@@ -1,15 +1,14 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use net_resolver::message::parse_a_records;
+use net_resolver::message::parse_response;
 
-// The DNS message body a DoH/DoT server hands back — real bytes from a
-// server this crate doesn't control, per `http.rs`'s own doc comment.
-// `dns_parser` does the underlying wire-format decode, but this
-// function's own record-walking/filtering logic is this crate's, and is
-// what a prior review found off-by-one bugs in (see `message.rs`'s
-// `build_query` regression tests for the sibling bug this target's
-// counterpart, `build_query`, now guards).
 fuzz_target!(|data: &[u8]| {
-    let _ = parse_a_records(data);
+    if data.len() < 2 {
+        let _ = parse_response(data, 0, "example.com");
+        return;
+    }
+    let id = u16::from_be_bytes([data[0], data[1]]);
+    let _ = parse_response(&data[2..], id, "example.com");
+    let _ = parse_response(data, 0, "example.com");
 });

@@ -3,11 +3,41 @@ use std::net::IpAddr;
 use std::sync::OnceLock;
 
 static LOGIN_RE: OnceLock<Result<Regex, regex::Error>> = OnceLock::new();
+static LOGIN_COLON_RE: OnceLock<Result<Regex, regex::Error>> = OnceLock::new();
+static SSHD_PREFIX_RE: OnceLock<Result<Regex, regex::Error>> = OnceLock::new();
 
 /// A parsed failed SSH login attempt.
 pub struct FailedLogin {
     /// Source IP address of the failed attempt.
     pub ip: IpAddr,
+}
+
+fn sshd_prefix_regex() -> Option<&'static Regex> {
+    match SSHD_PREFIX_RE
+        .get_or_init(|| Regex::new(r"^(?:[^:\n]|:\S)*\bsshd(?:-(?:session|auth))?(?:\[\d+\])?: "))
+    {
+        Ok(regex) => Some(regex),
+        Err(err) => {
+            eprintln!("failed to compile sshd prefix regex: {err}");
+            None
+        }
+    }
+}
+
+/// Strips a leading syslog/journald prefix up to the first `sshd` tag so
+/// `LOGIN_RE` can anchor at `^Failed ` without letting an attacker-controlled
+/// username containing `sshd: Failed ...` spoof the prefix.
+fn strip_sshd_prefix(line: &str) -> &str {
+    if line.starts_with("Failed ") {
+        return line;
+    }
+    let Some(re) = sshd_prefix_regex() else {
+        return line;
+    };
+    match re.find(line) {
+        Some(m) => line.get(m.end()..).unwrap_or(line),
+        None => line,
+    }
 }
 
 fn login_regex() -> Option<&'static Regex> {
@@ -28,19 +58,23 @@ fn login_regex() -> Option<&'static Regex> {
     // The username (logged verbatim for "invalid user" attempts) is
     // attacker-controlled and can itself contain " from <ip>" — e.g.
     // "x from 1.2.3.4" would hijack a lazy match and misattribute the
-    // attempt to a forged IP. The greedy `.*` anchored on sshd's fixed
-    // " port <n> ssh2" suffix forces the match to the rightmost, real
-    // "from <ip>" regardless of username content.
-    match LOGIN_RE
-        .get_or_init(|| Regex::new(r"Failed \S+(?: for .*)? from ([0-9a-fA-F:.]+) port \d+ ssh2"))
-    {
+    // attempt to a forged IP. Both anchoring at `^Failed ` (after
+    // stripping the syslog header up to the first `sshd:` tag) and using
+    // greedy `.*` up to sshd's fixed `port <n> ssh2(?::|\s|$)` suffix
+    // ensure an attacker cannot inject a forged "Failed ... ssh2" inside
+    // an `Invalid user` or `Connection closed` line.
+    match LOGIN_RE.get_or_init(|| {
+        Regex::new(r"^Failed \S+ for .* from ([0-9a-fA-F:.]+) port \d+ ssh2(?::|\s|$)")
+    }) {
         Ok(regex) => {
-            // Guards the anti-spoofing invariant above: the pattern must
-            // stay anchored on the fixed suffix, or a future edit could
-            // reopen the username-spoofing hole.
+            // Guards the anti-spoofing invariants above: the pattern must
+            // stay anchored at both the `^Failed ` start and the fixed
+            // `port \d+ ssh2` suffix, or a future edit could reopen the
+            // username-spoofing hole.
             debug_assert!(
-                regex.as_str().ends_with(r"port \d+ ssh2"),
-                "login regex must stay anchored on the literal port/ssh2 suffix"
+                regex.as_str().starts_with(r"^Failed ")
+                    && regex.as_str().contains(r"port \d+ ssh2"),
+                "login regex must stay anchored at ^Failed and on the literal port/ssh2 suffix"
             );
             Some(regex)
         }
@@ -53,7 +87,16 @@ fn login_regex() -> Option<&'static Regex> {
 
 /// Parses one sshd log line, returning the failed login's source IP if it matches.
 pub fn parse(line: &str) -> Option<FailedLogin> {
-    let caps = login_regex()?.captures(line)?;
+    let payload = strip_sshd_prefix(line);
+    // Prefer a match ending with `ssh2:` (before key/cert metadata) so trailing
+    // certificate IDs after `ssh2:` cannot spoof `from <ip> port <n> ssh2`.
+    let colon_re = LOGIN_COLON_RE
+        .get_or_init(|| Regex::new(r"^Failed \S+ for .* from ([0-9a-fA-F:.]+) port \d+ ssh2:"))
+        .as_ref()
+        .ok();
+    let caps = colon_re
+        .and_then(|re| re.captures(payload))
+        .or_else(|| login_regex()?.captures(payload))?;
 
     let ip: IpAddr = caps.get(1)?.as_str().parse().ok()?;
     // `::ffff:a.b.c.d` is the same host as `a.b.c.d`: without this it
@@ -135,5 +178,50 @@ mod tests {
                      from 6.6.6.6 port 22 ssh2";
         let login = parse(line).unwrap();
         assert_eq!(login.ip, "6.6.6.6".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn parses_syslog_prefixed_failed_login_lines() {
+        let classic =
+            parse("Dec 13 00:10:00 host sshd[1234]: Failed password for root from 203.0.113.5 port 22 ssh2")
+                .unwrap();
+        assert_eq!(classic.ip, "203.0.113.5".parse::<IpAddr>().unwrap());
+
+        let split_proc = parse(
+            "2026-12-13T00:10:00Z host sshd-session[999]: Failed publickey for admin from 198.51.100.7 port 50000 ssh2",
+        )
+        .unwrap();
+        assert_eq!(split_proc.ip, "198.51.100.7".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn rejects_username_injection_in_invalid_user_and_connection_closed_lines() {
+        assert!(parse(
+            "Dec 13 00:10:00 host sshd[1234]: Invalid user Failed password for root from 8.8.8.8 port 22 ssh2 from 1.2.3.4 port 54321"
+        )
+        .is_none());
+        assert!(parse(
+            "Dec 13 00:10:00 host sshd[1234]: Invalid user sshd: Failed password for root from 8.8.8.8 port 22 ssh2 from 1.2.3.4 port 54321"
+        )
+        .is_none());
+        assert!(parse(
+            "Dec 13 00:10:00 host sshd[1234]: Connection closed by invalid user Failed x from 8.8.8.8 port 22 ssh2 1.2.3.4 port 54321 [preauth]"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn parses_openssh_10_sshd_auth_and_blocks_trailing_ssh2_cert_spoof() {
+        let v10 = parse(
+            "2026-12-13T00:10:00Z host sshd-auth[4321]: Failed password for root from 203.0.113.9 port 44444 ssh2",
+        )
+        .unwrap();
+        assert_eq!(v10.ip, "203.0.113.9".parse::<IpAddr>().unwrap());
+
+        let spoofed_cert = parse(
+            "Dec 13 00:10:00 host sshd[1234]: Failed publickey for alice from 203.0.113.5 port 5555 ssh2: RSA-CERT ID x from 1.2.3.4 port 22 ssh2",
+        )
+        .unwrap();
+        assert_eq!(spoofed_cert.ip, "203.0.113.5".parse::<IpAddr>().unwrap());
     }
 }

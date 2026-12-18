@@ -28,7 +28,7 @@ pub enum Command {
         interface: Option<String>,
         /// How long to listen for replies after the last request, in
         /// milliseconds.
-        #[arg(long, default_value_t = 2000)]
+        #[arg(long, default_value_t = 2000, value_parser = clap::value_parser!(u64).range(1..))]
         timeout_ms: u64,
     },
     /// ICMP ping sweep: who answers Echo Request.
@@ -37,7 +37,7 @@ pub enum Command {
         cidr: Ipv4Network,
         /// How long to listen for replies after the last probe, in
         /// milliseconds.
-        #[arg(long, default_value_t = 2000)]
+        #[arg(long, default_value_t = 2000, value_parser = clap::value_parser!(u64).range(1..))]
         timeout_ms: u64,
     },
     /// TCP connect-scan: which ports on one host accept a connection.
@@ -47,7 +47,7 @@ pub enum Command {
         /// Ports to try.
         ports: Vec<u16>,
         /// Per-port connection timeout, in milliseconds.
-        #[arg(long, default_value_t = 500)]
+        #[arg(long, default_value_t = 500, value_parser = clap::value_parser!(u64).range(1..))]
         timeout_ms: u64,
     },
 }

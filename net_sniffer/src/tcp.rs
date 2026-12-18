@@ -50,10 +50,14 @@ pub fn handle_tcp(
     }
 
     if dispatch_specific_protocol(src, dst, sport, dport, payload, args, stats) {
+        stats.tcp();
         flows.update(
             FlowKey::new(Protocol::Tcp, src, Some(sport), dst, Some(dport)),
             payload.len(),
         );
+        if args.hex && !payload.is_empty() {
+            util::hex_dump(payload, args.hex_limit);
+        }
 
         return;
     }
@@ -63,6 +67,10 @@ pub fn handle_tcp(
     }
 
     stats.tcp();
+    flows.update(
+        FlowKey::new(Protocol::Tcp, src, Some(sport), dst, Some(dport)),
+        payload.len(),
+    );
 
     // Ignore pure ACK packets unless verbose
     if !args.verbose && payload.is_empty() && tcp.ack() && !tcp.syn() && !tcp.fin() && !tcp.rst() {
@@ -99,11 +107,6 @@ pub fn handle_tcp(
     if args.hex && !payload.is_empty() {
         util::hex_dump(payload, args.hex_limit);
     }
-
-    flows.update(
-        FlowKey::new(Protocol::Tcp, src, Some(sport), dst, Some(dport)),
-        payload.len(),
-    );
 }
 
 /// Tries each protocol-specific TCP dissector in turn (HTTP, then TLS, on
@@ -125,11 +128,7 @@ fn dispatch_specific_protocol(
     }
 
     let is_tls = sport == 443 || dport == 443;
-    if is_tls && tls::handle_tls(src, dst, sport, dport, payload, args, stats) {
-        return true;
-    }
-
-    false
+    is_tls && tls::handle_tls(src, dst, sport, dport, payload, args, stats)
 }
 
 fn tcp_flags_byte(tcp: &TcpHeaderSlice) -> u8 {

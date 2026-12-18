@@ -15,7 +15,7 @@ for result in results {
 }
 ```
 
-## Scan Modes and Privileges
+## Scan Modes and Limits
 
 - **`tcp`**: OS `connect()` scan; unprivileged on all platforms (completes full handshake; no raw SYN stealth scan).
 - **`icmp`**: raw ICMP socket; requires root/`CAP_NET_RAW` (Unix) or Administrator (Windows).
@@ -29,4 +29,4 @@ cargo test -p net_scanner
 cargo build -p net_scanner --features npcap   # type-checks ARP path (linking needs Npcap SDK)
 ```
 
-`tcp` tests run against a real loopback listener; `arp`/`icmp` test RFC 826/792 packet round-trips and malformed inputs offline.
+`tcp` tests run against a real loopback listener; `arp`/`icmp` test RFC 826/792 packet round-trips and malformed inputs offline. See [fuzz/README.md](fuzz/README.md) for `cargo-fuzz` targets.

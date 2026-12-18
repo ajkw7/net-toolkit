@@ -57,7 +57,7 @@ pub fn handle_mdns(
         return false;
     }
 
-    let Some(packet) = parse_with_questions(payload) else {
+    let Some(packet) = parse_mdns(payload) else {
         return false;
     };
 
@@ -65,6 +65,24 @@ pub fn handle_mdns(
     print_packet(&packet, src, dst, colors::dns("[mDNS]"), true);
 
     true
+}
+
+/// Parses `payload` as mDNS (RFC 6762): unlike plain DNS, responses and
+/// announcements routinely carry `QDCOUNT == 0` with records in the
+/// Answer/Authority/Additional sections, so only completely empty
+/// messages are rejected.
+fn parse_mdns(payload: &[u8]) -> Option<Packet<'_>> {
+    let packet = Packet::parse(payload).ok()?;
+
+    if packet.questions.is_empty()
+        && packet.answers.is_empty()
+        && packet.nameservers.is_empty()
+        && packet.additional.is_empty()
+    {
+        return None;
+    }
+
+    Some(packet)
 }
 
 /// Parses `payload` as DNS, rejecting messages with no questions —
@@ -239,6 +257,30 @@ mod tests {
             src,
             dst,
             query,
+            &test_args(vec![ProtocolFilter::Mdns]),
+            &stats,
+        );
+
+        assert!(recognized);
+    }
+
+    #[test]
+    fn handle_mdns_recognizes_a_questionless_rfc6762_response() {
+        // RFC 6762 §6: standard mDNS responses omit the Question section
+        // (QDCOUNT == 0) and carry answers directly.
+        let response: &[u8] = b"\x00\x00\x84\x00\x00\x00\x00\x01\x00\x00\x00\x00\
+                                \x04host\x05local\x00\x00\x01\x80\x01\x00\x00\x00\x78\
+                                \x00\x04\x0a\x00\x00\x05";
+        let packet = Packet::parse(response).unwrap();
+        assert!(packet.questions.is_empty());
+        assert_eq!(packet.answers.len(), 1);
+
+        let (src, dst) = addrs();
+        let stats = Arc::new(Stats::new());
+        let recognized = handle_mdns(
+            src,
+            dst,
+            response,
             &test_args(vec![ProtocolFilter::Mdns]),
             &stats,
         );

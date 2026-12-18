@@ -28,10 +28,21 @@ fn create_instance_buffer(device: &wgpu::Device, instances: &[Instance]) -> (wgp
         position: [0.0; 3],
         strength: 0.0,
     };
-    let contents: &[Instance] = if instances.is_empty() {
-        std::slice::from_ref(&dummy)
+    let max_instances =
+        (device.limits().max_buffer_size as usize) / std::mem::size_of::<Instance>();
+    let clamped = if instances.len() > max_instances {
+        log::warn!(
+            "clamping {} voxel instances to device max_buffer_size capacity ({max_instances})",
+            instances.len()
+        );
+        instances.get(..max_instances).unwrap_or(&[])
     } else {
         instances
+    };
+    let contents: &[Instance] = if clamped.is_empty() {
+        std::slice::from_ref(&dummy)
+    } else {
+        clamped
     };
 
     let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -131,6 +142,14 @@ async fn create_gpu(
     Ok((surface, adapter, device, queue))
 }
 
+fn select_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
+    formats
+        .iter()
+        .copied()
+        .find(|f| f.is_srgb())
+        .or_else(|| formats.first().copied())
+}
+
 fn configure_surface(
     surface: &wgpu::Surface<'_>,
     adapter: &wgpu::Adapter,
@@ -139,9 +158,8 @@ fn configure_surface(
 ) -> Result<wgpu::SurfaceConfiguration, RendererError> {
     let caps = surface.get_capabilities(adapter);
 
-    let format = *gpu_step(
-        caps.formats
-            .first()
+    let format = gpu_step(
+        select_surface_format(&caps.formats)
             .context("surface reported no supported texture formats"),
         RendererError::SurfaceCapabilitiesUnavailable,
     )?;
@@ -357,7 +375,25 @@ impl State {
         let instances = build_instances(map);
         let (instance_buffer, instance_capacity) = create_instance_buffer(&device, &instances);
 
-        let sample_count = render_config.antialiasing.sample_count();
+        let requested_samples = render_config.antialiasing.sample_count();
+        let sample_count = if requested_samples > 1 {
+            let features = adapter.get_texture_format_features(config.format);
+            if features
+                .flags
+                .contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4)
+            {
+                requested_samples
+            } else {
+                log::warn!(
+                    "adapter does not support {}x MSAA for {:?}; falling back to 1x",
+                    requested_samples,
+                    config.format
+                );
+                1
+            }
+        } else {
+            1
+        };
 
         let pipeline = pipeline::create(
             &device,
@@ -450,17 +486,28 @@ impl State {
     /// voxel count grows past capacity.
     pub fn update_voxels(&mut self, map: &VoxelMap) {
         let instances = build_instances(map);
-
-        if instances.len() <= self.instance_capacity {
-            self.queue
-                .write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&instances));
+        let max_instances =
+            (self.device.limits().max_buffer_size as usize) / std::mem::size_of::<Instance>();
+        let clamped = if instances.len() > max_instances {
+            log::warn!(
+                "clamping {} voxel instances to device max_buffer_size capacity ({max_instances})",
+                instances.len()
+            );
+            instances.get(..max_instances).unwrap_or(&[])
         } else {
-            let (buffer, capacity) = create_instance_buffer(&self.device, &instances);
+            &instances
+        };
+
+        if clamped.len() <= self.instance_capacity {
+            self.queue
+                .write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(clamped));
+        } else {
+            let (buffer, capacity) = create_instance_buffer(&self.device, clamped);
             self.instance_buffer = buffer;
             self.instance_capacity = capacity;
         }
 
-        self.instance_count = instances.len() as u32;
+        self.instance_count = clamped.len() as u32;
     }
 
     /// Re-uploads the camera's view-projection matrix to the GPU.
@@ -533,7 +580,10 @@ impl State {
         match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => Ok(Some(frame)),
 
-            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Ok(Some(frame)),
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                self.surface.configure(&self.device, &self.config);
+                Ok(Some(frame))
+            }
 
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface.configure(&self.device, &self.config);
@@ -638,9 +688,17 @@ impl State {
 
         self.render_voxels(color_view, resolve_target, &mut encoder);
 
-        self.render_egui(&surface_view, &mut encoder);
+        let (user_cmd_bufs, free_textures) = self.render_egui(&surface_view, &mut encoder);
 
-        self.queue.submit(Some(encoder.finish()));
+        self.queue.submit(
+            user_cmd_bufs
+                .into_iter()
+                .chain(std::iter::once(encoder.finish())),
+        );
+
+        for id in &free_textures {
+            self.egui_renderer.free_texture(id);
+        }
 
         // Presenting is `Queue::present` in this wgpu version, not a
         // method on `SurfaceTexture`. Just dropping `frame` (as this
@@ -658,7 +716,11 @@ impl State {
     /// it into `view` over whatever's already there — a separate pass
     /// with `LoadOp::Load`, after the 3D scene, so the overlay stays on
     /// top regardless of voxel depth.
-    fn render_egui(&mut self, view: &wgpu::TextureView, encoder: &mut wgpu::CommandEncoder) {
+    fn render_egui(
+        &mut self,
+        view: &wgpu::TextureView,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> (Vec<wgpu::CommandBuffer>, Vec<egui::TextureId>) {
         let raw_input = self.egui_winit.take_egui_input(&self.window);
         self.egui_ctx.begin_pass(raw_input);
         legend::draw(&self.egui_ctx);
@@ -726,16 +788,15 @@ impl State {
                 .render(&mut pass, &paint_jobs, &screen_descriptor);
         }
 
-        for id in &full_output.textures_delta.free {
-            self.egui_renderer.free_texture(id);
-        }
+        let free_textures: Vec<egui::TextureId> =
+            std::mem::take(&mut full_output.textures_delta.free)
+                .into_iter()
+                .collect();
         // `TexturesDelta::drop` asserts it was fully handled; the loops
         // above only borrowed it, so it needs telling explicitly.
         full_output.textures_delta.clear();
 
-        if !user_cmd_bufs.is_empty() {
-            self.queue.submit(user_cmd_bufs);
-        }
+        (user_cmd_bufs, free_textures)
     }
 }
 
@@ -805,5 +866,21 @@ mod tests {
 
         assert!(matches!(adapter_err, RendererError::AdapterNotFound(_)));
         assert!(matches!(device_err, RendererError::DeviceRequestFailed(_)));
+    }
+
+    #[test]
+    fn select_surface_format_prefers_srgb_over_linear() {
+        let formats = [
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        ];
+        assert_eq!(
+            select_surface_format(&formats),
+            Some(wgpu::TextureFormat::Bgra8UnormSrgb)
+        );
+        assert_eq!(
+            select_surface_format(&[wgpu::TextureFormat::Rgba8Unorm]),
+            Some(wgpu::TextureFormat::Rgba8Unorm)
+        );
     }
 }

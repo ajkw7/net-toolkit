@@ -2,7 +2,7 @@
 name = "net_traceroute"
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 description = "IPv4 ICMP traceroute: sends real Echo Requests with increasing TTL and reports each hop's Time Exceeded/Echo Reply."

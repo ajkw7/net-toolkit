@@ -8,6 +8,7 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
+dns-parser = "0.8"
 libfuzzer-sys = "0.4"
 
 [dependencies.net_resolver]

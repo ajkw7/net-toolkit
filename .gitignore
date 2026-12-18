@@ -14,6 +14,8 @@ build/
 dist/
 .venv/
 venv/
+.coverage
+htmlcov/
 
 # Editors / OS
 .vscode/
@@ -21,7 +23,9 @@ venv/
 *.swp
 .DS_Store
 Thumbs.db
+Desktop.ini
 
 # Local overrides / secrets
 .env
+.env.local
 *.local.toml

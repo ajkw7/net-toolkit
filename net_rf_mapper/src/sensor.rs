@@ -77,9 +77,27 @@ impl FileTailSensor {
 
 impl Sensor for FileTailSensor {
     fn scan(&mut self) -> Result<VoxelMap, SensorError> {
-        let metadata = std::fs::metadata(&self.path).map_err(|_| SensorError::Unavailable)?;
+        let file = match std::fs::File::open(&self.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.cached = None;
+                self.last_modified = None;
+                self.last_len = 0;
+                return Err(SensorError::Unavailable);
+            }
+            Err(e) => return Err(SensorError::ReadFailed(e.to_string())),
+        };
+        let Ok(metadata) = file.metadata() else {
+            self.cached = None;
+            self.last_modified = None;
+            self.last_len = 0;
+            return Err(SensorError::Unavailable);
+        };
 
         if !metadata.is_file() || metadata.len() == 0 {
+            self.cached = None;
+            self.last_modified = None;
+            self.last_len = 0;
             return Err(SensorError::Unavailable);
         }
 
@@ -97,13 +115,16 @@ impl Sensor for FileTailSensor {
             return Ok(cached.clone());
         }
 
-        let map = match VoxelMap::load_from_csv_with_header(&self.path, self.header) {
+        let map = match VoxelMap::load_from_csv_file(file, len, self.header) {
             Ok(map) => map,
             Err(err) => {
                 // Torn read (mid-write append): fall back to the last
                 // good reading; next poll catches up.
                 return match &self.cached {
-                    Some(cached) => Ok(cached.clone()),
+                    Some(cached) => {
+                        log::warn!("falling back to cached RF map after CSV error: {err}");
+                        Ok(cached.clone())
+                    }
                     None => Err(SensorError::ReadFailed(err.to_string())),
                 };
             }
@@ -176,16 +197,24 @@ fn current_wifi_dbm() -> Result<f32, SensorError> {
 
 #[cfg(target_os = "linux")]
 fn current_wifi_dbm() -> Result<f32, SensorError> {
-    let ifname = first_wifi_interface().ok_or(SensorError::Unavailable)?;
-    let output = std::process::Command::new("iw")
-        .args(["dev", &ifname, "link"])
-        .output()
-        .map_err(|e| SensorError::ReadFailed(e.to_string()))?;
-    if !output.status.success() {
+    let interfaces = all_wifi_interfaces();
+    if interfaces.is_empty() {
         return Err(SensorError::Unavailable);
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    parse_iw_link_signal(&text).ok_or(SensorError::Unavailable)
+    for ifname in interfaces {
+        let output = std::process::Command::new("iw")
+            .args(["dev", &ifname, "link"])
+            .output()
+            .map_err(|e| SensorError::ReadFailed(e.to_string()))?;
+        if !output.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        if let Some(dbm) = parse_iw_link_signal(&text) {
+            return Ok(dbm);
+        }
+    }
+    Err(SensorError::Unavailable)
 }
 
 #[cfg(target_os = "macos")]
@@ -216,7 +245,7 @@ fn current_wifi_dbm() -> Result<f32, SensorError> {
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn parse_netsh_dbm(text: &str) -> Option<f32> {
     parse_netsh_field(text, "Rssi")
-        .and_then(|v| v.parse::<f32>().ok())
+        .and_then(|v| v.parse::<f32>().ok().filter(|f| f.is_finite()))
         .or_else(|| {
             parse_netsh_field(text, "Signal")
                 .and_then(|v| v.trim_end_matches('%').parse::<u8>().ok())
@@ -244,17 +273,24 @@ fn percent_to_dbm(percent: u8) -> f32 {
     (f32::from(percent) / 2.0) - 100.0
 }
 
-/// The first wireless interface `iw dev` lists (the `Interface <name>`
-/// line).
+/// Every wireless interface name `iw dev` lists (`Interface <name>`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn first_wifi_interface() -> Option<String> {
-    let output = std::process::Command::new("iw").arg("dev").output().ok()?;
+fn parse_iw_interfaces(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix("Interface ").map(str::to_string))
+        .collect()
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn all_wifi_interfaces() -> Vec<String> {
+    let Ok(output) = std::process::Command::new("iw").arg("dev").output() else {
+        return Vec::new();
+    };
     if !output.status.success() {
-        return None;
+        return Vec::new();
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    text.lines()
-        .find_map(|line| line.trim().strip_prefix("Interface ").map(str::to_string))
+    parse_iw_interfaces(&text)
 }
 
 /// Parses the `signal: NN dBm` line from `iw dev <ifname> link`.
@@ -262,7 +298,11 @@ fn first_wifi_interface() -> Option<String> {
 fn parse_iw_link_signal(text: &str) -> Option<f32> {
     text.lines().find_map(|line| {
         let rest = line.trim().strip_prefix("signal:")?.trim();
-        rest.split_whitespace().next()?.parse::<f32>().ok()
+        rest.split_whitespace()
+            .next()?
+            .parse::<f32>()
+            .ok()
+            .filter(|f| f.is_finite())
     })
 }
 
@@ -277,6 +317,7 @@ fn parse_airport_rssi(text: &str) -> Option<f32> {
         })?
         .parse::<f32>()
         .ok()
+        .filter(|f| f.is_finite())
 }
 
 #[cfg(test)]
@@ -457,5 +498,14 @@ mod tests {
     #[test]
     fn airport_output_missing_rssi_parses_to_none() {
         assert_eq!(parse_airport_rssi("     state: running\n"), None);
+    }
+
+    #[test]
+    fn parses_multiple_iw_dev_interfaces() {
+        let output = "phy#0\n\tInterface wlan0\n\t\tifindex 3\nphy#1\n\tInterface wlan1\n";
+        assert_eq!(
+            parse_iw_interfaces(output),
+            vec!["wlan0".to_string(), "wlan1".to_string()]
+        );
     }
 }

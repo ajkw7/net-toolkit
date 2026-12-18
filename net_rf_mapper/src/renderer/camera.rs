@@ -58,18 +58,34 @@ impl LookAt {
     const MIN_DISTANCE: f32 = 1e-3;
 
     /// Builds a look-at pair, nudging `position` away from `target`
-    /// if they coincide.
+    /// if they coincide and sanitizing non-finite inputs.
     pub fn new(position: Vec3, target: Vec3) -> Self {
+        let target = if target.is_finite() {
+            target
+        } else {
+            Vec3::ZERO
+        };
+        let position = if position.is_finite() {
+            position
+        } else {
+            target + Vec3::new(0.0, 0.0, Self::MIN_DISTANCE * 2.0)
+        };
         let offset = position - target;
 
-        if offset.length() < Self::MIN_DISTANCE {
-            // Rebuilt from `target`, not added to the degenerate
-            // `position` — adding could partially cancel and still land
-            // under MIN_DISTANCE.
-            let nudged = target + Vec3::new(0.0, 0.0, Self::MIN_DISTANCE * 2.0);
+        if !offset.is_finite() || offset.length() < Self::MIN_DISTANCE {
+            // Scale the nudge with `target`'s magnitude so f32 precision at
+            // large coordinates (>= 65_536) doesn't round the offset to zero.
+            let step = (Self::MIN_DISTANCE * 2.0).max(target.abs().max_element() * 1e-5);
+            let nudged = target + Vec3::new(0.0, 0.0, step);
+            if nudged.is_finite() && (nudged - target).is_finite() {
+                return Self {
+                    position: nudged,
+                    target,
+                };
+            }
             return Self {
-                position: nudged,
-                target,
+                position: Vec3::new(0.0, 0.0, Self::MIN_DISTANCE * 2.0),
+                target: Vec3::ZERO,
             };
         }
 
@@ -89,11 +105,24 @@ impl LookAt {
         // `LookAt::new` always nudges a coincident position/target apart
         // (see struct doc); re-check right before the one place it
         // matters — a coincident pair produces a NaN-filled matrix below.
+        let offset = self.position - self.target;
         debug_assert!(
-            (self.position - self.target).length() >= Self::MIN_DISTANCE,
+            offset.length() >= Self::MIN_DISTANCE,
             "LookAt invariant violated: position and target have collapsed to the same point"
         );
-        glam::camera::rh::view::look_at_mat4(self.position, self.target, up)
+        // If `offset` is collinear with `up` (e.g. a top-down view along Y),
+        // `look_at_mat4` divides by zero in `offset.cross(up).normalize()`
+        // and produces NaNs. Fall back to an orthogonal axis.
+        let effective_up = if offset.cross(up).length_squared() >= 1e-6 {
+            up
+        } else if offset.cross(Vec3::Z).length_squared() >= 1e-6 {
+            Vec3::Z
+        } else {
+            Vec3::X
+        };
+        let mat = glam::camera::rh::view::look_at_mat4(self.position, self.target, effective_up);
+        debug_assert!(mat.is_finite(), "view matrix must be finite");
+        mat
     }
 }
 
@@ -164,6 +193,8 @@ pub struct Camera {
 
     zfar: f32,
 
+    max_orbit_radius: f32,
+
     uniform: CameraUniform,
 }
 
@@ -176,9 +207,24 @@ impl Camera {
     /// Builds a camera with custom framing/projection parameters.
     /// `znear`/`zfar` are guarded into a valid, non-empty clip range.
     pub fn with_config(aspect: AspectRatio, config: CameraConfig) -> Self {
-        let znear = config.znear.max(1e-3);
-        let zfar = config.zfar.max(znear + 1e-3);
+        let fovy = if config.fovy.is_finite() {
+            config.fovy.clamp(1.0, 179.0)
+        } else {
+            45.0
+        };
+        let znear = if config.znear.is_finite() {
+            config.znear.clamp(1e-3, 1e6)
+        } else {
+            0.1
+        };
+        let min_zfar = (znear * (1.0 + 1e-3)).max(znear + 1e-3);
+        let zfar = if config.zfar.is_finite() {
+            config.zfar.max(min_zfar)
+        } else {
+            (min_zfar + 1000.0).max(Self::MAX_ORBIT_RADIUS * 1.1)
+        };
 
+        let max_orbit_radius = Self::MAX_ORBIT_RADIUS.max(zfar * 0.9);
         let mut camera = Self {
             look_at: LookAt::new(config.initial_position, config.initial_target),
 
@@ -186,11 +232,13 @@ impl Camera {
 
             aspect,
 
-            fovy: config.fovy,
+            fovy,
 
             znear,
 
             zfar,
+
+            max_orbit_radius,
 
             uniform: CameraUniform {
                 view_proj: [[0.0; 4]; 4],
@@ -209,14 +257,14 @@ impl Camera {
         let target = Vec3::new(center[0], center[1], center[2]);
 
         let radius = bbox.radius();
-        let distance = (radius * 2.5).max(1.0);
+        let distance = (radius * 2.5).max(2.0);
         let direction = Vec3::new(1.0, 1.0, 1.0).normalize();
 
         // Fixed defaults don't scale with the data: a large-radius bbox
         // could push `distance` past CameraConfig::default's zfar and
         // clip the scene instead of framing it.
         let zfar = (distance + radius * 2.0).max(Self::MAX_ORBIT_RADIUS) * 1.1;
-        let znear = (distance * 1e-4).clamp(1e-3, 0.1);
+        let znear = (distance * 1e-4).clamp(1e-3, 100.0);
 
         Self::with_config(
             aspect,
@@ -305,6 +353,9 @@ impl Camera {
     /// Orbits the camera around its current look-at target, in degrees.
     /// Pitch is clamped short of the poles so it can never flip upside down.
     pub fn orbit(&mut self, delta_yaw_deg: f32, delta_pitch_deg: f32) {
+        if !delta_yaw_deg.is_finite() || !delta_pitch_deg.is_finite() {
+            return;
+        }
         let target = self.look_at.target();
         let (yaw, pitch, radius) = yaw_pitch_radius(self.look_at);
 
@@ -320,11 +371,14 @@ impl Camera {
     /// Moves toward/away from the target by a multiplicative factor
     /// (`0.9` zooms in 10%), clamped to a sane distance range.
     pub fn zoom(&mut self, factor: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
         let target = self.look_at.target();
         let offset = self.look_at.position() - target;
         let radius = offset.length().max(LookAt::MIN_DISTANCE);
 
-        let new_radius = (radius * factor).clamp(Self::MIN_ORBIT_RADIUS, Self::MAX_ORBIT_RADIUS);
+        let new_radius = (radius * factor).clamp(Self::MIN_ORBIT_RADIUS, self.max_orbit_radius);
         let direction = offset.normalize();
 
         self.set_position(target + direction * new_radius);
@@ -333,6 +387,9 @@ impl Camera {
     /// Rotates the view direction in place — free-fly "mouse look". Unlike
     /// [`Camera::orbit`], the eye doesn't move, only the facing direction.
     pub fn look(&mut self, delta_yaw_deg: f32, delta_pitch_deg: f32) {
+        if !delta_yaw_deg.is_finite() || !delta_pitch_deg.is_finite() {
+            return;
+        }
         let eye = self.look_at.position();
         let (yaw, pitch, _) = yaw_pitch_radius(self.look_at);
 
@@ -343,13 +400,18 @@ impl Camera {
         );
 
         // spherical_unit gives eye→target; the facing direction is its
-        // opposite.
-        self.set_target(eye - spherical_unit(yaw, pitch));
+        // opposite. Scale by eye magnitude so large coordinates don't
+        // round `eye - dir` back onto `eye`.
+        let step = 1.0f32.max(eye.abs().max_element() * 1e-4);
+        self.set_target(eye - spherical_unit(yaw, pitch) * step);
     }
 
     /// Moves the eye along its current facing — free-fly "WASD". The
     /// facing direction itself is unchanged.
     pub fn fly(&mut self, forward: f32, right: f32, up: f32) {
+        if !forward.is_finite() || !right.is_finite() || !up.is_finite() {
+            return;
+        }
         let eye = self.look_at.position();
         let (yaw, pitch, _) = yaw_pitch_radius(self.look_at);
 
@@ -366,10 +428,11 @@ impl Camera {
         };
 
         let new_eye = eye + forward_dir * forward + right_dir * right + self.up * up;
+        let step = 1.0f32.max(new_eye.abs().max_element() * 1e-4);
 
         // One LookAt/update(), not set_position + set_target, which
         // would rebuild the view/projection matrix twice.
-        self.look_at = LookAt::new(new_eye, new_eye + forward_dir);
+        self.look_at = LookAt::new(new_eye, new_eye + forward_dir * step);
         self.update();
     }
 }
@@ -647,5 +710,104 @@ mod tests {
 
         let position = camera.position();
         assert!(position.x.is_finite() && position.y.is_finite() && position.z.is_finite());
+    }
+
+    #[test]
+    fn top_down_camera_produces_finite_view_proj() {
+        let camera = Camera::with_config(
+            AspectRatio::new(16.0, 9.0),
+            CameraConfig {
+                initial_position: Vec3::new(0.0, 10.0, 0.0),
+                initial_target: Vec3::ZERO,
+                ..CameraConfig::default()
+            },
+        );
+        assert!(
+            camera
+                .uniform()
+                .view_proj
+                .iter()
+                .flatten()
+                .all(|v| v.is_finite())
+        );
+    }
+
+    #[test]
+    fn non_finite_camera_config_produces_finite_view_proj() {
+        for fovy in [f32::NAN, 0.0, 180.0] {
+            let camera = Camera::with_config(
+                AspectRatio::new(16.0, 9.0),
+                CameraConfig {
+                    fovy,
+                    znear: f32::NAN,
+                    zfar: f32::INFINITY,
+                    ..CameraConfig::default()
+                },
+            );
+            assert!(
+                camera
+                    .uniform()
+                    .view_proj
+                    .iter()
+                    .flatten()
+                    .all(|v| v.is_finite())
+            );
+        }
+    }
+
+    #[test]
+    fn look_at_and_framing_handle_large_coordinates_and_non_finite_inputs() {
+        let look = LookAt::new(Vec3::splat(1e8), Vec3::splat(1e8));
+        let view = look.view_matrix(Vec3::Y);
+        assert!(view.is_finite());
+
+        let bbox = BoundingBox {
+            min: VoxelCoord::new(0, 0, 0),
+            max: VoxelCoord::new(50_000, 50_000, 50_000),
+        };
+        let mut cam = Camera::framing(AspectRatio::new(16.0, 9.0), bbox);
+        let before = (cam.position() - cam.look_at.target()).length();
+        cam.zoom(1.0);
+        let after = (cam.position() - cam.look_at.target()).length();
+        assert!((before - after).abs() < 1.0);
+
+        cam.orbit(f32::NAN, 1.0);
+        cam.zoom(f32::NAN);
+        cam.look(f32::INFINITY, 0.0);
+        cam.fly(f32::NEG_INFINITY, 0.0, 0.0);
+        assert!(
+            cam.uniform()
+                .view_proj
+                .iter()
+                .flatten()
+                .all(|v| v.is_finite())
+        );
+    }
+
+    #[test]
+    fn large_coordinate_look_fly_and_extreme_znear_remain_finite() {
+        let mut cam = Camera::with_config(
+            AspectRatio::new(16.0, 9.0),
+            CameraConfig {
+                initial_position: Vec3::new(1e7, 0.0, 0.0),
+                initial_target: Vec3::new(1e7, 0.0, -10.0),
+                fovy: 45.0,
+                znear: 1e6,
+                zfar: 1e6,
+            },
+        );
+        cam.look(15.0, 5.0);
+        cam.fly(2.0, -1.0, 0.5);
+        assert!(
+            cam.uniform()
+                .view_proj
+                .iter()
+                .flatten()
+                .all(|v| v.is_finite())
+        );
+
+        let fallback = LookAt::new(Vec3::splat(f32::MAX), Vec3::splat(-f32::MAX));
+        assert!(fallback.position().is_finite());
+        assert!(fallback.target().is_finite());
     }
 }

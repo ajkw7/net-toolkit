@@ -32,13 +32,22 @@ impl Band {
 fn parse_channel_freq(iw_info_output: &str) -> Option<u32> {
     iw_info_output.lines().find_map(|line| {
         let rest = line.trim().strip_prefix("channel ")?;
-        let start = rest.find('(')?;
-        // Searched within the slice starting after '(', not the whole
-        // line, so `end` can't land before `start` and panic the slice
-        // on an unexpected `iw` output variant (e.g. " MHz" earlier).
-        let after_paren = &rest[start + 1..];
-        let end = after_paren.find(" MHz")?;
-        after_paren[..end].parse().ok()
+        let (_, after_paren) = rest.split_once('(')?;
+        let (freq_str, _) = after_paren.split_once(" MHz")?;
+        if let Some((int_part, frac_part)) = freq_str.split_once('.') {
+            if frac_part.is_empty() || !frac_part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let int_mhz = int_part.parse::<u32>().ok()?;
+            let round_up = frac_part.bytes().next().is_some_and(|b| b >= b'5');
+            Some(if round_up {
+                int_mhz.saturating_add(1)
+            } else {
+                int_mhz
+            })
+        } else {
+            freq_str.parse().ok()
+        }
     })
 }
 
@@ -82,6 +91,19 @@ mod tests {
     #[test]
     fn parses_channel_frequency_from_iw_output() {
         assert_eq!(parse_channel_freq(SAMPLE_IW_OUTPUT), Some(916));
+    }
+
+    #[test]
+    fn parses_fractional_mhz_halow_channel_from_iw_output() {
+        let iw_out = "\tchannel 1 (902.5 MHz), width: 1 MHz, center1: 902.5 MHz\n";
+        let freq = parse_channel_freq(iw_out).unwrap();
+        assert_eq!(freq, 903);
+        assert!(
+            Band {
+                center_freq_mhz: freq
+            }
+            .is_halow()
+        );
     }
 
     #[test]

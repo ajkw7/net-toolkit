@@ -165,6 +165,11 @@ impl CaptureEngine {
         running: &Arc<AtomicBool>,
     ) -> Result<()> {
         while running.load(Ordering::SeqCst) {
+            if let Some(limit) = self.args.max_packets
+                && self.stats.total() >= limit
+            {
+                break;
+            }
             match rx.next() {
                 Ok(frame) => {
                     self.stats.packet();
@@ -198,6 +203,7 @@ impl CaptureEngine {
 
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
 
                 Err(e) => {
                     return Err(e.into());

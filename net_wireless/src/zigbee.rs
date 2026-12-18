@@ -11,10 +11,10 @@ use crate::ezsp::EzspNcp;
 /// stand-in (e.g. [`NullZigbeeNode`]) when no dongle is attached.
 pub trait ZigbeeNode {
     /// Negotiates the EZSP protocol version, proposing `desired_version`;
-    /// returns the NCP's actual (major, minor, patch) EZSP version.
-    fn version(&mut self, desired_version: u8) -> Result<(u8, u8, u8), SerialDriverError>;
+    /// returns the NCP's `(protocolVersion, stackType, stackVersion)`.
+    fn version(&mut self, desired_version: u8) -> Result<(u8, u8, u16), SerialDriverError>;
     /// Sends a raw EZSP frame (`frame_id`, `params`) and returns the NCP's
-    /// (status, response payload).
+    /// `(frame_id, response payload)`.
     fn raw_command(
         &mut self,
         frame_id: u8,
@@ -23,7 +23,7 @@ pub trait ZigbeeNode {
 }
 
 impl<T: Read + Write> ZigbeeNode for EzspNcp<T> {
-    fn version(&mut self, desired_version: u8) -> Result<(u8, u8, u8), SerialDriverError> {
+    fn version(&mut self, desired_version: u8) -> Result<(u8, u8, u16), SerialDriverError> {
         EzspNcp::version(self, desired_version)
     }
 
@@ -42,7 +42,7 @@ impl<T: Read + Write> ZigbeeNode for EzspNcp<T> {
 pub struct NullZigbeeNode;
 
 impl ZigbeeNode for NullZigbeeNode {
-    fn version(&mut self, _desired_version: u8) -> Result<(u8, u8, u8), SerialDriverError> {
+    fn version(&mut self, _desired_version: u8) -> Result<(u8, u8, u16), SerialDriverError> {
         Err(SerialDriverError::Unavailable)
     }
 
