@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "A Reticulum (RNS) file transfer library, driving the RNS Python library over a JSON bridge subprocess."
+description = "A pure-Rust Reticulum (RNS) chunked resumable file transfer library."
 readme = "README.md"
 keywords = ["reticulum", "rns", "file-transfer", "mesh", "lora"]
 categories = ["network-programming", "filesystem"]
@@ -18,7 +18,23 @@ name = "net_file_transfer"
 path = "src/lib.rs"
 
 [dependencies]
+aes = "0.9.4"
+bzip2-rs = "0.1"
+cipher = "0.5.3"
+hkdf = "0.13.0"
+hmac = "0.13.0"
+if-addrs = { version = "0.16", features = ["link-local"] }
+log = { workspace = true }
+ring = "0.17"
+rmp-serde = "1"
+rmpv = { version = "1", features = ["with-serde"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.11.3"
+socket2 = { workspace = true, features = ["all"] }
 thiserror = { workspace = true }
-log = { workspace = true }
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

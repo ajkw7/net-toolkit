@@ -2,11 +2,8 @@
 
 use libfuzzer_sys::fuzz_target;
 use net_sniffer::cli::Args;
+use net_sniffer::context::SniffContext;
 use net_sniffer::ethernet::handle_frame;
-use net_sniffer::flow::FlowTable;
-use net_sniffer::quic::QuicConnectionTracker;
-use net_sniffer::stats::Stats;
-use std::sync::Arc;
 
 fuzz_target!(|frame: &[u8]| {
     let args = Args {
@@ -22,9 +19,7 @@ fuzz_target!(|frame: &[u8]| {
         drop_privileges_to: None,
         protocols: Vec::new(),
     };
-    let stats = Arc::new(Stats::new());
-    let flows = Arc::new(FlowTable::new());
-    let quic_tracker = QuicConnectionTracker::new();
+    let ctx = SniffContext::new();
 
-    handle_frame(frame, &args, &stats, &flows, &quic_tracker);
+    handle_frame(frame, &args, &ctx);
 });

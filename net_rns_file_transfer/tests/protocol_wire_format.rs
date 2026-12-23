@@ -1,7 +1,7 @@
-//! Guards the line-delimited JSON contract against `rns_bridge/bridge.py`
-//! drifting out of sync with `protocol.rs`. Fixtures are copied from the
-//! exact shapes `bridge.py`'s `_respond`/`_event` helpers emit, not
-//! reconstructed from `protocol.rs` itself — a round trip through
+//! Guards the JSON form of `protocol.rs` against accidental changes.
+//! Fixtures are copied from the exact shapes the former Python helper
+//! process emitted, not reconstructed from `protocol.rs` itself — a round
+//! trip through
 //! `Inbound`'s own `Serialize` impl (which it doesn't have) couldn't
 //! catch a mismatch.
 
@@ -44,7 +44,7 @@ fn a_failed_response_carries_the_error_string_and_no_result() {
     assert_eq!(error.as_deref(), Some("boom"));
 }
 
-/// `bridge.py` sends `id: null` when a request line couldn't be parsed
+/// `id` is null when a request line couldn't be parsed
 /// enough to read an id from. `Inbound::Response.id` must stay
 /// `Option<u64>`, not `u64`, or this line fails to deserialize and the
 /// reader thread logs it as unparseable instead of surfacing the
@@ -87,6 +87,7 @@ fn a_resource_incoming_event_with_no_filename_deserializes() {
         link_id,
         file_name,
         size,
+        sender_identity,
     }) = inbound
     else {
         unreachable!("expected a ResourceIncoming event");
@@ -95,6 +96,7 @@ fn a_resource_incoming_event_with_no_filename_deserializes() {
     assert_eq!(link_id, "link_1");
     assert_eq!(file_name, None);
     assert_eq!(size, 4096);
+    assert_eq!(sender_identity, None);
 }
 
 #[test]

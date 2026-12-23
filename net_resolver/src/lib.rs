@@ -1,9 +1,12 @@
-//! A DNS-over-HTTPS (RFC 8484, [`doh`]) and DNS-over-TLS (RFC 7858,
-//! [`dot`]) resolver client. Both connect with a real TLS 1.2/1.3
-//! handshake (`rustls` with the `ring` crypto provider) and reuse
-//! `dns_parser` for the actual DNS wire format — this crate's own work
-//! is the transport around it: DoH's minimal hand-rolled HTTP/1.1 and
-//! DoT's length-prefixed framing.
+//! An encrypted DNS resolver client supporting:
+//! - DNS-over-HTTPS (RFC 8484, [`doh`]) over HTTP/1.1, HTTP/2, and HTTP/3
+//! - DNS-over-TLS (RFC 7858, [`dot`])
+//! - DNS-over-QUIC (RFC 9250, [`doq`])
+//! - OS native root certificates via [`RootCertPolicy`]
+//! - General DNS record types, `AAAA`, and EDNS0 options
+//! - TTL-aware caching with RFC 2308 negative caching ([`cache`])
+//! - Retries, exponential backoff, and upstream failover ([`resolver`])
+//! - DNSSEC validation using `ring` ([`dnssec`])
 //!
 //! # Quick start
 //!
@@ -22,22 +25,30 @@
 
 #![warn(missing_docs)]
 
+pub mod cache;
 pub mod cli;
+pub mod dnssec;
 pub mod doh;
+pub mod doq;
 pub mod dot;
 pub mod error;
-// Both private in normal builds — see net_wireguard's identical note on
-// its own `message` module for why `cfg(fuzzing)` (set by `cargo fuzz`)
-// exposes them just for that crate's `fuzz/` targets, without widening
-// this crate's real public API (`doh`/`dot`, not raw wire access).
+// Both private in normal builds — `cfg(fuzzing)` exposes them for `fuzz/`.
 #[cfg(fuzzing)]
 pub mod http;
 #[cfg(not(fuzzing))]
 mod http;
-#[cfg(fuzzing)]
+mod http2;
+mod http3;
 pub mod message;
-#[cfg(not(fuzzing))]
-mod message;
-mod tls;
+mod quic;
+pub mod resolver;
+mod runtime;
+pub mod tls;
 
+pub use cache::{CacheConfig, CacheKey, DnsCache};
+pub use dnssec::{DnssecMode, DnssecStatus, TrustAnchor, ValidationLimits};
+pub use doh::HttpVersion;
 pub use error::ResolverError;
+pub use message::{DnsRecord, DnsResponse, QueryOptions, RecordData};
+pub use resolver::{Resolver, ResolverConfig, RetryPolicy, Transport, UpstreamConfig};
+pub use tls::RootCertPolicy;

@@ -56,12 +56,19 @@ impl KeyPair {
 
 /// Generates a CSPRNG `u32` (for random local session indices).
 pub(crate) fn random_u32() -> u32 {
-    let bytes = Zeroizing::new(StaticSecret::random().to_bytes());
-    let slice: [u8; 4] = bytes
-        .get(4..8)
-        .and_then(|s| s.try_into().ok())
-        .unwrap_or([0; 4]);
-    u32::from_le_bytes(slice)
+    let bytes = random_bytes::<4>();
+    u32::from_le_bytes(bytes)
+}
+
+/// Generates `N` CSPRNG bytes (`N <= 32`) using the same OS CSPRNG
+/// source as `x25519_dalek::StaticSecret::random`.
+pub(crate) fn random_bytes<const N: usize>() -> [u8; N] {
+    let source = Zeroizing::new(StaticSecret::random().to_bytes());
+    let mut out = [0u8; N];
+    if let Some(src) = source.get(..N) {
+        out.copy_from_slice(src);
+    }
+    out
 }
 
 #[cfg(test)]

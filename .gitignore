@@ -3,7 +3,7 @@
 **/*.rs.bk
 *.pdb
 
-# Python (rns_bridge)
+# Python
 __pycache__/
 *.py[cod]
 *.egg-info/

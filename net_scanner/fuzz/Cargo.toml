@@ -27,6 +27,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "ndp_parse_advertisement"
+path = "fuzz_targets/ndp_parse_advertisement.rs"
+test = false
+doc = false
+bench = false
+
 # Detaches this from the parent workspace: libfuzzer-sys and the
 # sanitizer build flags cargo-fuzz needs have no business affecting how
 # the main workspace resolves or builds.

@@ -26,11 +26,4 @@ cargo test --workspace
 echo "==> cargo doc --workspace --no-deps"
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
-if command -v python3 &>/dev/null; then
-    echo "==> pytest rns_bridge/tests"
-    python3 -m pytest rns_bridge/tests -q
-else
-    echo "==> skipping rns_bridge tests: python3 not found on PATH" >&2
-fi
-
 echo "==> all checks passed"

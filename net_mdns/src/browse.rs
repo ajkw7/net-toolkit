@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dns_parser::Packet;
+use net_dns::Packet;
 
 use crate::error::MdnsError;
 use crate::record::{self, ServiceInstance};

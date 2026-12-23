@@ -30,12 +30,4 @@ else
     cargo build --workspace
 fi
 
-echo "==> checking Python bridge dependencies"
-if ! command -v python3 &>/dev/null; then
-    echo "error: python3 not found on PATH" >&2
-    exit 1
-fi
-
-python3 -m pip install -q -r rns_bridge/requirements.txt
-
 echo "==> build complete"

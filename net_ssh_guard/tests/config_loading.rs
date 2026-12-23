@@ -96,6 +96,19 @@ fn a_zero_ipv4_mask_is_rejected_instead_of_matching_the_entire_internet() {
 }
 
 #[test]
+fn ipv6_is_banned_by_64_unless_configured_otherwise() {
+    let mask = |extra: &str| {
+        let file = write_config(&format!("{MINIMAL_VALID}\n{extra}\n"));
+        Config::load(file.path().to_str().unwrap()).map(|config| config.ipv6_mask)
+    };
+    assert_eq!(mask("").unwrap(), 64);
+    assert_eq!(mask("ipv6_mask = 128").unwrap(), 128);
+    // Loaded before the default changed from 128, so it still must.
+    assert_eq!(mask("subnet_mask_v6 = 96").unwrap(), 96);
+    assert!(mask("subnet_mask_v6 = 96\nipv6_mask = 64").is_err());
+}
+
+#[test]
 fn a_missing_file_produces_an_error_not_a_panic() {
     let result = Config::load("this/path/does/not/exist.toml");
 

@@ -60,4 +60,8 @@ pub enum WireGuardError {
     /// send transport data to.
     #[error("no active session with this peer yet")]
     NoSession,
+
+    /// Parsing a `wg-quick` configuration file failed.
+    #[error("invalid WireGuard configuration: {0}")]
+    InvalidConfig(String),
 }

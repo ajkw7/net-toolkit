@@ -1,5 +1,5 @@
 //! Sends one file to a peer. All the actual work — link handshake,
-//! chunking, acking, integrity — happens in `bridge.py`/RNS.Resource;
+//! chunking, acking, integrity — happens in [`crate::node`];
 //! this just issues the two commands and reports progress.
 
 use crate::bridge_client::BridgeClient;
@@ -67,9 +67,9 @@ impl Sender {
     }
 
     /// Marks an in-flight transfer failed and forgets this sender's link.
-    /// For use after the bridge subprocess is replaced, since the RNS
-    /// Link and Resource this sender was tracking only existed inside
-    /// the old process. A no-op if the transfer had already finished
+    /// For use after the bridge is replaced, since the RNS Link and
+    /// Resource this sender was tracking only existed inside the old one.
+    /// A no-op if the transfer had already finished
     /// before the disconnect.
     pub fn mark_disconnected(&mut self) {
         // resource_id is Some only once start_send got one from the bridge

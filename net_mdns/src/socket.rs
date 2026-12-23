@@ -1,7 +1,7 @@
 //! Multicast UDP socket setup for mDNS: bind `5353` with `SO_REUSEADDR`
 //! set before binding (`std::net::UdpSocket` can't do that — no way to
 //! set a socket option before `bind` through its API — so `socket2` is
-//! this crate's one real dependency beyond `dns-parser`, purely for that
+//! this crate's one real external dependency, purely for that
 //! pre-bind option), join the well-known multicast group(s), and provide
 //! send/recv against them.
 //!

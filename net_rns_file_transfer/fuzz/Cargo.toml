@@ -21,6 +21,20 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "parse_rns_packet"
+path = "fuzz_targets/parse_rns_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_rns_resource_adv"
+path = "fuzz_targets/parse_rns_resource_adv.rs"
+test = false
+doc = false
+bench = false
+
 # Detaches this from the parent workspace: libfuzzer-sys and the
 # sanitizer build flags cargo-fuzz needs have no business affecting
 # how the main workspace resolves or builds.

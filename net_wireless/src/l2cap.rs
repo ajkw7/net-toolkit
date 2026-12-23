@@ -39,7 +39,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
-use crate::error::SerialDriverError;
+use crate::error::{CodecError, SerialDriverError};
 use crate::hci::HciController;
 
 const CID_SIGNALING: u16 = 0x0001;
@@ -2056,6 +2056,311 @@ impl<'a, T: Read + Write> L2capMux<'a, T> {
     }
 }
 
+/// Extended Window Size configuration option (Core Spec Vol 3 Part A §5.7).
+pub const CONF_OPT_EWS: u8 = 0x07;
+/// L2CAP Streaming Mode value in the RFC configuration option.
+pub const MODE_STREAMING: u8 = 0x04;
+/// Sequence-number modulus when Extended Control Field is negotiated (14-bit).
+pub const EXT_SEQ_SPACE: u16 = 16_384;
+/// Bitmask for 14-bit extended sequence numbers (`0..=16383`).
+pub const EXT_SEQ_MASK: u16 = 0x3FFF;
+
+/// Encodes a 2-byte L2CAP Extended Window Size (`CONF_OPT_EWS`) configuration option.
+#[must_use]
+pub fn encode_ews_option(window: u16) -> [u8; 4] {
+    let clamped = window.clamp(1, EXT_SEQ_MASK);
+    let le = clamped.to_le_bytes();
+    [CONF_OPT_EWS, 2, le[0], le[1]]
+}
+
+/// Decodes a 2-byte L2CAP Extended Window Size value.
+///
+/// # Errors
+/// Returns [`CodecError::InvalidHeader`] if `data.len() != 2` or value is outside `1..=16383`.
+pub fn decode_ews_option(data: &[u8]) -> Result<u16, CodecError> {
+    let [b0, b1] = *data else {
+        return Err(CodecError::InvalidHeader(
+            "EWS option must be 2 bytes".into(),
+        ));
+    };
+    let val = u16::from_le_bytes([b0, b1]);
+    if val == 0 || val > EXT_SEQ_MASK {
+        return Err(CodecError::InvalidHeader(format!(
+            "invalid EWS window size {val}; must be 1..={EXT_SEQ_MASK}"
+        )));
+    }
+    Ok(val)
+}
+
+/// Decoded 32-bit L2CAP Extended Control Field (Core Spec Vol 3 Part A §3.3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtendedCtrl {
+    /// Extended I-frame control field (14-bit `tx_seq`, 14-bit `req_seq`, `sar`, `final_bit`).
+    IFrame {
+        /// Transmit sequence number (`0..=16383`).
+        tx_seq: u16,
+        /// Request (ack) sequence number (`0..=16383`).
+        req_seq: u16,
+        /// Segmentation and Reassembly 2-bit code (`0..=3`).
+        sar: u8,
+        /// Final bit.
+        final_bit: bool,
+    },
+    /// Extended S-frame control field (`super_fn`, 14-bit `req_seq`, `poll`, `final_bit`).
+    SFrame {
+        /// Supervisory function (`0=RR, 1=REJ, 2=RNR, 3=SREJ`).
+        super_fn: u8,
+        /// Request (ack) sequence number (`0..=16383`).
+        req_seq: u16,
+        /// Poll bit.
+        poll: bool,
+        /// Final bit.
+        final_bit: bool,
+    },
+}
+
+/// Encodes a 32-bit Extended Control Field for an I-frame.
+#[must_use]
+pub const fn encode_ext_iframe_ctrl(tx_seq: u16, req_seq: u16, sar: u8, final_bit: bool) -> u32 {
+    let f = if final_bit { 1u32 << 1 } else { 0 };
+    let tx = (tx_seq as u32 & EXT_SEQ_MASK as u32) << 18;
+    let s = (sar as u32 & 0x03) << 16;
+    let req = (req_seq as u32 & EXT_SEQ_MASK as u32) << 2;
+    tx | s | req | f
+}
+
+/// Encodes a 32-bit Extended Control Field for an S-frame.
+#[must_use]
+pub const fn encode_ext_sframe_ctrl(
+    super_fn: u8,
+    req_seq: u16,
+    poll: bool,
+    final_bit: bool,
+) -> u32 {
+    let p = if poll { 1u32 << 18 } else { 0 };
+    let s = (super_fn as u32 & 0x03) << 16;
+    let req = (req_seq as u32 & EXT_SEQ_MASK as u32) << 2;
+    let f = if final_bit { 1u32 << 1 } else { 0 };
+    1u32 | p | s | req | f
+}
+
+/// Decodes a 32-bit Extended Control Field into [`ExtendedCtrl`].
+#[must_use]
+pub const fn decode_ext_ctrl(word: u32) -> ExtendedCtrl {
+    let final_bit = (word & (1 << 1)) != 0;
+    let req_seq = ((word >> 2) & EXT_SEQ_MASK as u32) as u16;
+    if word & 1 == 0 {
+        ExtendedCtrl::IFrame {
+            tx_seq: ((word >> 18) & EXT_SEQ_MASK as u32) as u16,
+            req_seq,
+            sar: ((word >> 16) & 0x03) as u8,
+            final_bit,
+        }
+    } else {
+        ExtendedCtrl::SFrame {
+            super_fn: ((word >> 16) & 0x03) as u8,
+            req_seq,
+            poll: (word & (1 << 18)) != 0,
+            final_bit,
+        }
+    }
+}
+
+/// L2CAP Streaming Mode state (Core Spec Vol 3 Part A §2.4 & §8.4):
+/// unacknowledged I-frames with SAR segmentation/reassembly, optional FCS-16,
+/// and immediate discard of incomplete SDUs upon any sequence-number gap.
+pub struct StreamingState {
+    next_tx_seq: u16,
+    expected_rx_seq: u16,
+    extended_control: bool,
+    use_fcs: bool,
+    /// The SDU length its first segment declared, and what arrived so far.
+    reassembly: Option<(usize, Vec<u8>)>,
+}
+
+impl StreamingState {
+    /// Creates a new Streaming Mode engine.
+    #[must_use]
+    pub const fn new(extended_control: bool, use_fcs: bool) -> Self {
+        Self {
+            next_tx_seq: 0,
+            expected_rx_seq: 0,
+            extended_control,
+            use_fcs,
+            reassembly: None,
+        }
+    }
+
+    fn seq_mask(&self) -> u16 {
+        if self.extended_control {
+            EXT_SEQ_MASK
+        } else {
+            SEQ_MASK as u16
+        }
+    }
+
+    /// Segments `sdu` into one or more unacknowledged Streaming Mode I-frame payloads.
+    #[must_use]
+    pub fn segment(&mut self, sdu: &[u8], max_pdu_payload: usize) -> Vec<Vec<u8>> {
+        let ctrl_len = if self.extended_control { 4 } else { 2 };
+        let fcs_len = if self.use_fcs { 2 } else { 0 };
+        let chunk_cap = max_pdu_payload.saturating_sub(ctrl_len + fcs_len).max(1);
+        let chunks: Vec<&[u8]> = if sdu.is_empty() {
+            vec![&[]]
+        } else {
+            sdu.chunks(chunk_cap).collect()
+        };
+        let total = chunks.len();
+        let mut out = Vec::with_capacity(total);
+        for (i, chunk) in chunks.into_iter().enumerate() {
+            let sar = if total == 1 {
+                SAR_UNSEGMENTED
+            } else if i == 0 {
+                SAR_START
+            } else if i + 1 == total {
+                SAR_END
+            } else {
+                SAR_CONTINUE
+            };
+            let tx_seq = self.next_tx_seq;
+            self.next_tx_seq = tx_seq.wrapping_add(1) & self.seq_mask();
+            let mut pdu = Vec::with_capacity(ctrl_len + 2 + chunk.len() + fcs_len);
+            if self.extended_control {
+                pdu.extend_from_slice(&encode_ext_iframe_ctrl(tx_seq, 0, sar, false).to_le_bytes());
+            } else {
+                let ctrl = (tx_seq << CTRL_TXSEQ_SHIFT) | (u16::from(sar) << CTRL_SAR_SHIFT);
+                pdu.extend_from_slice(&ctrl.to_le_bytes());
+            }
+            if sar == SAR_START {
+                let len = u16::try_from(sdu.len()).unwrap_or(u16::MAX);
+                pdu.extend_from_slice(&len.to_le_bytes());
+            }
+            pdu.extend_from_slice(chunk);
+            if self.use_fcs {
+                let fcs = crc16(0, &pdu);
+                pdu.extend_from_slice(&fcs.to_le_bytes());
+            }
+            out.push(pdu);
+        }
+        out
+    }
+
+    /// Processes an inbound Streaming Mode I-frame. Returns `Ok(Some(sdu))` when
+    /// a complete SDU is ready, or `Ok(None)` when awaiting more segments or
+    /// discarding after a sequence gap.
+    ///
+    /// # Errors
+    /// Returns [`CodecError::Truncated`] or [`CodecError::InvalidHeader`] on bad framing/FCS,
+    /// or if the segments don't add up to the SDU length that the first one declared.
+    pub fn receive(&mut self, frame: &[u8]) -> Result<Option<Vec<u8>>, CodecError> {
+        let ctrl_len = if self.extended_control { 4 } else { 2 };
+        let fcs_len = if self.use_fcs { 2 } else { 0 };
+        if frame.len() < ctrl_len + fcs_len {
+            return Err(CodecError::Truncated);
+        }
+        let body_end = frame.len() - fcs_len;
+        if self.use_fcs {
+            let body = frame.get(..body_end).ok_or(CodecError::Truncated)?;
+            let fcs_slice = frame
+                .get(body_end..body_end + 2)
+                .ok_or(CodecError::Truncated)?;
+            let [f0, f1] = *fcs_slice else {
+                return Err(CodecError::Truncated);
+            };
+            let got = u16::from_le_bytes([f0, f1]);
+            if crc16(0, body) != got {
+                self.reassembly = None;
+                return Err(CodecError::InvalidHeader(
+                    "streaming frame FCS mismatch".into(),
+                ));
+            }
+        }
+        let (tx_seq, sar) = if self.extended_control {
+            let hdr = frame.get(0..4).ok_or(CodecError::Truncated)?;
+            let [w0, w1, w2, w3] = *hdr else {
+                return Err(CodecError::Truncated);
+            };
+            let word = u32::from_le_bytes([w0, w1, w2, w3]);
+            match decode_ext_ctrl(word) {
+                ExtendedCtrl::IFrame { tx_seq, sar, .. } => (tx_seq, sar),
+                ExtendedCtrl::SFrame { .. } => {
+                    return Err(CodecError::InvalidHeader(
+                        "unexpected S-frame in Streaming Mode".into(),
+                    ));
+                }
+            }
+        } else {
+            let hdr = frame.get(0..2).ok_or(CodecError::Truncated)?;
+            let [c0, c1] = *hdr else {
+                return Err(CodecError::Truncated);
+            };
+            let ctrl = u16::from_le_bytes([c0, c1]);
+            if ctrl & CTRL_FRAME_TYPE_S != 0 {
+                return Err(CodecError::InvalidHeader(
+                    "unexpected S-frame in Streaming Mode".into(),
+                ));
+            }
+            (
+                (ctrl & CTRL_TXSEQ_MASK) >> CTRL_TXSEQ_SHIFT,
+                ((ctrl & CTRL_SAR_MASK) >> CTRL_SAR_SHIFT) as u8,
+            )
+        };
+
+        if tx_seq != self.expected_rx_seq {
+            // Streaming Mode discards any incomplete SDU and resynchronizes at tx_seq.
+            self.reassembly = None;
+        }
+        self.expected_rx_seq = tx_seq.wrapping_add(1) & self.seq_mask();
+
+        let payload = frame.get(ctrl_len..body_end).ok_or(CodecError::Truncated)?;
+        match sar {
+            SAR_UNSEGMENTED => {
+                self.reassembly = None;
+                Ok(Some(payload.to_vec()))
+            }
+            SAR_START => {
+                let Some((&len, first)) = payload.split_first_chunk() else {
+                    self.reassembly = None;
+                    return Err(CodecError::Truncated);
+                };
+                let sdu_len = usize::from(u16::from_le_bytes(len));
+                self.reassembly = Some((sdu_len, Vec::new()));
+                self.append_segment(first)?;
+                Ok(None)
+            }
+            SAR_CONTINUE => {
+                self.append_segment(payload)?;
+                Ok(None)
+            }
+            SAR_END => {
+                self.append_segment(payload)?;
+                match self.reassembly.take() {
+                    Some((sdu_len, sdu)) if sdu.len() < sdu_len => Err(CodecError::InvalidHeader(
+                        "streaming SDU is shorter than declared".into(),
+                    )),
+                    complete => Ok(complete.map(|(_, sdu)| sdu)),
+                }
+            }
+            _ => Err(CodecError::InvalidHeader("invalid SAR code".into())),
+        }
+    }
+
+    /// Adds a segment to the SDU being reassembled, if there is one, but never
+    /// more than it declared: a peer could send continuations forever.
+    fn append_segment(&mut self, segment: &[u8]) -> Result<(), CodecError> {
+        if let Some((sdu_len, sdu)) = &mut self.reassembly {
+            if segment.len() > *sdu_len - sdu.len() {
+                self.reassembly = None;
+                return Err(CodecError::InvalidHeader(
+                    "streaming SDU is longer than declared".into(),
+                ));
+            }
+            sdu.extend_from_slice(segment);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3694,5 +3999,103 @@ mod tests {
             .unwrap();
         assert!(handled);
         assert_eq!(params, Some((DEFAULT_TX_WINDOW, DEFAULT_MTU, false)));
+    }
+
+    #[test]
+    fn extended_control_field_round_trips_14bit_sequences() {
+        let word_i = encode_ext_iframe_ctrl(EXT_SEQ_MASK, 1234, SAR_START, true);
+        assert_eq!(
+            decode_ext_ctrl(word_i),
+            ExtendedCtrl::IFrame {
+                tx_seq: EXT_SEQ_MASK,
+                req_seq: 1234,
+                sar: SAR_START,
+                final_bit: true,
+            }
+        );
+
+        let word_s = encode_ext_sframe_ctrl(2, 9999, true, false);
+        assert_eq!(
+            decode_ext_ctrl(word_s),
+            ExtendedCtrl::SFrame {
+                super_fn: 2,
+                req_seq: 9999,
+                poll: true,
+                final_bit: false,
+            }
+        );
+
+        let opt = encode_ews_option(4096);
+        assert_eq!(opt[0], CONF_OPT_EWS);
+        assert_eq!(decode_ews_option(&opt[2..4]).unwrap(), 4096);
+        assert!(decode_ews_option(&[0, 0]).is_err());
+    }
+
+    #[test]
+    fn streaming_mode_enforces_the_declared_sdu_length() {
+        // Basic control field, no FCS: TxSeq in bits 1-6, SAR in bits 14-15.
+        let frame = |seq: u16, sar: u8, payload: &[u8]| {
+            let mut pdu = ((seq << 1) | (u16::from(sar) << 14)).to_le_bytes().to_vec();
+            pdu.extend_from_slice(payload);
+            pdu
+        };
+        let start = frame(0, SAR_START, &[4, 0, b'a']); // declares 4 bytes
+
+        let mut rx = StreamingState::new(false, false);
+        assert_eq!(rx.receive(&start).unwrap(), None);
+        assert_eq!(rx.receive(&frame(1, SAR_CONTINUE, b"bcd")).unwrap(), None);
+        assert!(rx.receive(&frame(2, SAR_CONTINUE, b"e")).is_err());
+        assert!(rx.reassembly.is_none());
+        // What still follows of the rejected SDU is ignored.
+        assert_eq!(rx.receive(&frame(3, SAR_CONTINUE, b"f")).unwrap(), None);
+        assert_eq!(rx.receive(&frame(4, SAR_END, b"g")).unwrap(), None);
+
+        for (end, expected) in [
+            (&b"bcd"[..], Some(&b"abcd"[..])),
+            (b"bc", None),
+            (b"bcde", None),
+        ] {
+            let mut rx = StreamingState::new(false, false);
+            assert_eq!(rx.receive(&start).unwrap(), None);
+            let got = rx.receive(&frame(1, SAR_END, end)).ok().flatten();
+            assert_eq!(got.as_deref(), expected);
+            assert!(rx.reassembly.is_none());
+        }
+
+        let mut rx = StreamingState::new(false, false);
+        assert!(
+            rx.receive(&frame(0, SAR_START, &[1, 0, b'a', b'b']))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn streaming_mode_segments_reassembles_and_discards_on_gap() {
+        let mut tx = StreamingState::new(true, true);
+        let mut rx = StreamingState::new(true, true);
+
+        let payload = b"streaming-l2cap-payload-data-block";
+        let frames = tx.segment(payload, 16);
+        assert!(frames.len() >= 3);
+        let mut got = None;
+        for f in &frames {
+            if let Some(sdu) = rx.receive(f).unwrap() {
+                got = Some(sdu);
+            }
+        }
+        assert_eq!(got.as_deref(), Some(payload.as_slice()));
+
+        // Drop a middle segment -> incomplete SDU is discarded, next unsegmented frame arrives cleanly.
+        let bad_frames = tx.segment(b"will-be-dropped-because-gap", 16);
+        assert!(bad_frames.len() >= 3);
+        assert_eq!(rx.receive(bad_frames.first().unwrap()).unwrap(), None);
+        // Skip bad_frames[1] to create a sequence gap.
+        assert_eq!(rx.receive(bad_frames.last().unwrap()).unwrap(), None);
+
+        let single = tx.segment(b"ok", 64);
+        assert_eq!(
+            rx.receive(single.first().unwrap()).unwrap().as_deref(),
+            Some(b"ok".as_slice())
+        );
     }
 }

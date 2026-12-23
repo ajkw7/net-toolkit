@@ -2,7 +2,7 @@
 
 Renders a sparse 3D grid of RF signal-strength readings as colored voxels (warm/red = strong, cool/blue = weak) using `wgpu` and `winit`.
 
-## Quick Start
+## Quick start
 
 ```rust
 use net_rf_mapper::{RenderConfig, Voxel, VoxelCoord, VoxelMap, renderer};
@@ -22,7 +22,7 @@ cargo run --example viewer
 
 **Controls**: left-drag orbits, scroll zooms/adjusts fly speed, `F` toggles free-fly (`WASD` + `Space`/`Left Shift`, captures cursor), `R` reframes loaded data.
 
-## Data Model and Hardware
+## Data model and hardware
 
 - `VoxelCoord`: integer `(x, y, z)` cell.
 - `SignalStrength`: dBm value clamped to valid range on construction.

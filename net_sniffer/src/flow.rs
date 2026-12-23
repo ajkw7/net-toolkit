@@ -3,6 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use std::{collections::HashMap, net::IpAddr, sync::RwLock, time::Instant};
 
+use crate::{dns_cache::DnsCache, util::sanitize_for_terminal};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Protocol {
     Tcp,
@@ -64,6 +66,29 @@ impl FlowKey {
     }
 }
 
+/// Protocol-level metadata attached to a tracked flow.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FlowMetadata {
+    /// Hostname correlated from DNS answers (`A`/`AAAA`/`CNAME`/`ipv4hint`/`ipv6hint`).
+    pub dns_name: Option<String>,
+    /// Cleartext TLS/QUIC Server Name Indication (when not ECH-encrypted).
+    pub sni: Option<String>,
+    /// Outer decoy SNI seen in an ECH `OuterClientHello` (RFC 9849).
+    pub outer_sni: Option<String>,
+    /// Whether Encrypted Client Hello (ECH) was observed on this flow.
+    pub ech_detected: bool,
+    /// Negotiated or advertised ALPN protocol string.
+    pub alpn: Option<String>,
+    /// Client JA4 fingerprint string.
+    pub ja4: Option<String>,
+    /// Server JA4S fingerprint string.
+    pub ja4s: Option<String>,
+    /// Observed QUIC version number.
+    pub quic_version: Option<u32>,
+    /// Passive RTT estimate derived from QUIC short-header spin-bit flips.
+    pub quic_spin_rtt: Option<Duration>,
+}
+
 #[derive(Clone)]
 pub struct FlowStats {
     pub first_seen: Instant,
@@ -71,6 +96,8 @@ pub struct FlowStats {
 
     pub packets: u64,
     pub bytes: u64,
+    /// Enriched protocol metadata discovered for this flow.
+    pub metadata: FlowMetadata,
 }
 
 /// A flow untouched this long is evicted on the next sweep.
@@ -144,6 +171,63 @@ impl FlowTable {
                 last_seen: now,
                 packets: 1,
                 bytes: bytes as u64,
+                metadata: FlowMetadata::default(),
+            },
+        );
+    }
+
+    /// Updates a flow's counters and fills `metadata.dns_name` from `dns_cache`
+    /// if not already populated.
+    pub fn update_with_dns(&self, key: FlowKey, bytes: usize, dns_cache: &DnsCache) {
+        self.update(key.clone(), bytes);
+        self.populate_dns(&key, dns_cache);
+    }
+
+    /// Populates `metadata.dns_name` from `dns_cache` if the flow exists and
+    /// does not yet have a correlated DNS hostname.
+    pub fn populate_dns(&self, key: &FlowKey, dns_cache: &DnsCache) {
+        let candidate = dns_cache
+            .lookup_ip(key.dst)
+            .or_else(|| dns_cache.lookup_ip(key.src));
+        let Some(name) = candidate else {
+            return;
+        };
+        let mut table = self.table.write().unwrap_or_else(|poisoned| {
+            log::warn!("flow table lock poisoned; recovering");
+            poisoned.into_inner()
+        });
+        if let Some(flow) = table.get_mut(key)
+            && flow.metadata.dns_name.is_none()
+        {
+            flow.metadata.dns_name = Some(name);
+        }
+    }
+
+    /// Applies `update` to the [`FlowMetadata`] of `key`, creating a zero-byte
+    /// entry if the flow is not yet present (subject to `MAX_FLOWS`).
+    pub fn annotate(&self, key: &FlowKey, update: impl FnOnce(&mut FlowMetadata)) {
+        let mut table = self.table.write().unwrap_or_else(|poisoned| {
+            log::warn!("flow table lock poisoned; recovering");
+            poisoned.into_inner()
+        });
+        if let Some(flow) = table.get_mut(key) {
+            update(&mut flow.metadata);
+            return;
+        }
+        if table.len() >= MAX_FLOWS {
+            return;
+        }
+        let now = Instant::now();
+        let mut metadata = FlowMetadata::default();
+        update(&mut metadata);
+        table.insert(
+            key.clone(),
+            FlowStats {
+                first_seen: now,
+                last_seen: now,
+                packets: 0,
+                bytes: 0,
+                metadata,
             },
         );
     }
@@ -196,9 +280,10 @@ impl FlowTable {
 
         for (flow, stats) in flows.iter().take(20) {
             let duration = stats.last_seen.duration_since(stats.first_seen);
+            let meta = format_flow_metadata(&stats.metadata);
 
             println!(
-                "{:?} {}:{:?} -> {}:{:?} packets={} bytes={} duration={:?}",
+                "{:?} {}:{:?} -> {}:{:?} packets={} bytes={} duration={:?}{meta}",
                 flow.protocol,
                 flow.src,
                 flow.sport,
@@ -209,6 +294,42 @@ impl FlowTable {
                 duration,
             );
         }
+    }
+}
+
+fn format_flow_metadata(meta: &FlowMetadata) -> String {
+    let mut parts = Vec::new();
+    if let Some(dns) = &meta.dns_name {
+        parts.push(format!("dns={}", sanitize_for_terminal(dns)));
+    }
+    if let Some(sni) = &meta.sni {
+        parts.push(format!("sni={}", sanitize_for_terminal(sni)));
+    }
+    if let Some(outer_sni) = &meta.outer_sni {
+        parts.push(format!("outer_sni={}", sanitize_for_terminal(outer_sni)));
+    }
+    if meta.ech_detected {
+        parts.push("ech=true".to_string());
+    }
+    if let Some(alpn) = &meta.alpn {
+        parts.push(format!("alpn={}", sanitize_for_terminal(alpn)));
+    }
+    if let Some(ja4) = &meta.ja4 {
+        parts.push(format!("ja4={ja4}"));
+    }
+    if let Some(ja4s) = &meta.ja4s {
+        parts.push(format!("ja4s={ja4s}"));
+    }
+    if let Some(version) = meta.quic_version {
+        parts.push(format!("quic={version:#010x}"));
+    }
+    if let Some(rtt) = meta.quic_spin_rtt {
+        parts.push(format!("rtt={:.1}ms", rtt.as_secs_f64() * 1000.0));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", parts.join(" "))
     }
 }
 
@@ -225,6 +346,19 @@ mod tests {
             IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
             Some(2),
         )
+    }
+
+    #[test]
+    fn flow_summary_strips_control_bytes_from_packet_text() {
+        let text = |s: &str| Some(format!("{s}\x1b[2J\x07"));
+        let line = format_flow_metadata(&FlowMetadata {
+            dns_name: text("d"),
+            sni: text("s"),
+            outer_sni: text("o"),
+            alpn: text("a"),
+            ..FlowMetadata::default()
+        });
+        assert_eq!(line, " dns=d.[2J. sni=s.[2J. outer_sni=o.[2J. alpn=a.[2J.");
     }
 
     #[test]

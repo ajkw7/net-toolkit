@@ -14,7 +14,7 @@ categories = ["network-programming"]
 workspace = true
 
 [dependencies]
-dns-parser = { workspace = true }
+net_dns = { workspace = true }
 log = { workspace = true }
 socket2 = { workspace = true }
 thiserror = { workspace = true }

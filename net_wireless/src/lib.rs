@@ -23,6 +23,7 @@ pub mod satellite;
 pub mod serial_transport;
 pub mod sixlowpan;
 pub mod spinel;
+pub mod spp;
 pub mod thread;
 pub mod wifi_halow;
 pub mod zigbee;

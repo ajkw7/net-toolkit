@@ -26,13 +26,24 @@ use aes_gcm::aead::{Aead, Payload};
 use hkdf::Hkdf;
 use sha2::Sha256;
 
+/// QUIC version 1 (RFC 9000).
+pub const QUIC_VERSION_1: u32 = 0x0000_0001;
+
+/// QUIC version 2 (RFC 9369).
+pub const QUIC_VERSION_2: u32 = 0x6b33_43cf;
+
 /// RFC 9001 §5.2: the fixed, public salt QUIC v1's Initial secrets are
-/// derived from. Version-specific by design — a future QUIC version
-/// uses a different salt so its Initial traffic isn't trivially
-/// readable using this one.
+/// derived from.
 const INITIAL_SALT: [u8; 20] = [
     0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,
     0xcc, 0xbb, 0x7f, 0x0a,
+];
+
+/// RFC 9369 §3.3.1: the fixed, public salt QUIC v2's Initial secrets are
+/// derived from.
+const INITIAL_SALT_V2: [u8; 20] = [
+    0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb,
+    0xf9, 0xbd, 0x2e, 0xd9,
 ];
 
 /// One direction's derived RFC 9001 §5.1 Initial packet-protection keys.
@@ -63,11 +74,16 @@ fn expand_label(hk: &Hkdf<Sha256>, label: &str, len: usize) -> Vec<u8> {
     okm
 }
 
-fn derive_key_iv_hp(secret: &[u8; 32]) -> InitialKeys {
+fn derive_key_iv_hp(
+    secret: &[u8; 32],
+    key_label: &str,
+    iv_label: &str,
+    hp_label: &str,
+) -> InitialKeys {
     let hk = Hkdf::<Sha256>::from_prk(secret).expect("secret is always exactly 32 bytes");
-    let key = expand_label(&hk, "quic key", 16);
-    let iv = expand_label(&hk, "quic iv", 12);
-    let hp = expand_label(&hk, "quic hp", 16);
+    let key = expand_label(&hk, key_label, 16);
+    let iv = expand_label(&hk, iv_label, 12);
+    let hp = expand_label(&hk, hp_label, 16);
     InitialKeys {
         // expand_label always returns exactly `len` bytes.
         key: key.try_into().expect("16-byte key"),
@@ -77,20 +93,35 @@ fn derive_key_iv_hp(secret: &[u8; 32]) -> InitialKeys {
 }
 
 /// Derives both directions' Initial keys (client-to-server,
-/// server-to-client) from `dcid` — the Destination Connection ID of the
-/// *client's first* Initial packet, which RFC 9001 §5.2 has both
-/// endpoints derive Initial secrets from for the connection's whole
-/// Initial packet number space, regardless of what DCID any later packet
-/// carries (a server's own Initial packets carry the client's Source
-/// Connection ID as their header DCID instead — not usable for key
-/// derivation).
+/// server-to-client) from `dcid` using QUIC v1 salt and labels (RFC 9001 §5.2).
 pub fn derive_initial_keys(dcid: &[u8]) -> (InitialKeys, InitialKeys) {
-    let hk = Hkdf::<Sha256>::new(Some(&INITIAL_SALT), dcid);
+    derive_initial_keys_for_version(dcid, QUIC_VERSION_1)
+}
+
+/// Derives both directions' Initial keys for the given QUIC `version`
+/// (supports QUIC v1 `0x0000_0001` and QUIC v2 `0x6b33_43cf`, RFC 9369).
+pub fn derive_initial_keys_for_version(dcid: &[u8], version: u32) -> (InitialKeys, InitialKeys) {
+    let (salt, key_label, iv_label, hp_label) = if version == QUIC_VERSION_2 {
+        (&INITIAL_SALT_V2, "quicv2 key", "quicv2 iv", "quicv2 hp")
+    } else {
+        (&INITIAL_SALT, "quic key", "quic iv", "quic hp")
+    };
+    let hk = Hkdf::<Sha256>::new(Some(salt), dcid);
     let client_secret = expand_label(&hk, "client in", 32);
     let server_secret = expand_label(&hk, "server in", 32);
     (
-        derive_key_iv_hp(&client_secret.try_into().expect("32-byte secret")),
-        derive_key_iv_hp(&server_secret.try_into().expect("32-byte secret")),
+        derive_key_iv_hp(
+            &client_secret.try_into().expect("32-byte secret"),
+            key_label,
+            iv_label,
+            hp_label,
+        ),
+        derive_key_iv_hp(
+            &server_secret.try_into().expect("32-byte secret"),
+            key_label,
+            iv_label,
+            hp_label,
+        ),
     )
 }
 
@@ -208,6 +239,32 @@ pub fn decrypt_initial(
         .ok()
 }
 
+/// Protects an Initial packet with packet number 0: the inverse of
+/// [`decrypt_initial`]. `header` ends right before the Packet Number field and
+/// must announce a 4-byte one.
+#[cfg(test)]
+pub(crate) fn encrypt_initial(keys: &InitialKeys, header: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    let pn_offset = header.len();
+    let mut packet = [header, &[0; 4]].concat();
+    let sealed = Aes128Gcm::new(&Array::from(keys.key))
+        .encrypt(
+            &Array::from(nonce_for(&keys.iv, 0)),
+            Payload {
+                msg: plaintext,
+                aad: &packet,
+            },
+        )
+        .unwrap();
+    packet.extend_from_slice(&sealed);
+    let sample = packet.get(pn_offset + 4..pn_offset + 20).unwrap();
+    let mask = header_protection_mask(&keys.hp, sample.try_into().unwrap());
+    *packet.first_mut().unwrap() ^= mask.first().unwrap() & 0x0f;
+    for (byte, mask) in packet.iter_mut().skip(pn_offset).zip(&mask[1..]).take(4) {
+        *byte ^= mask;
+    }
+    packet
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,10 +297,34 @@ mod tests {
         let secret = arr32(&unhex(
             "c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea",
         ));
-        let keys = derive_key_iv_hp(&secret);
+        let keys = derive_key_iv_hp(&secret, "quic key", "quic iv", "quic hp");
         assert_eq!(keys.key, arr16(&unhex("1f369613dd76d5467730efcbe3b1a22d")));
         assert_eq!(keys.iv, arr12(&unhex("fa044b2f42a3fd3b46fb255c")));
         assert_eq!(keys.hp, arr16(&unhex("9f50449e04a0e810283a1e9933adedd2")));
+    }
+
+    #[test]
+    fn derive_initial_keys_v2_matches_rfc_9369_appendix_a_1() {
+        let keys = |key, iv, hp| InitialKeys {
+            key: arr16(&unhex(key)),
+            iv: arr12(&unhex(iv)),
+            hp: arr16(&unhex(hp)),
+        };
+        assert_eq!(
+            derive_initial_keys_for_version(&unhex("8394c8f03e515708"), QUIC_VERSION_2),
+            (
+                keys(
+                    "8b1a0bc121284290a29e0971b5cd045d",
+                    "91f73e2351d8fa91660e909f",
+                    "45b95e15235d6f45a6b19cbcb0294ba9",
+                ),
+                keys(
+                    "82db637861d55e1d011f19ea71d5d2a7",
+                    "dd13c276499c0249d3310652",
+                    "edf6d05c83121201b436e16877593c3a",
+                ),
+            )
+        );
     }
 
     #[test]

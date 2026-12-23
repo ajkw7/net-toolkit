@@ -1,4 +1,4 @@
-//! Receiving is entirely event-driven: `bridge.py` already accepts
+//! Receiving is entirely event-driven: [`crate::node`] already accepts
 //! incoming Links automatically and hands us `resource.incoming` /
 //! `resource.progress` / `resource.concluded` events. This module
 //! applies the accept policy — relaying the decision via
@@ -13,19 +13,11 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::time::Duration;
 
-// Must exceed the bridge's `RESOURCE_ACCEPT_TIMEOUT` (10s — see
-// `handle_incoming`) with margin, same as sender.rs's `LINK_TIMEOUT`
-// (20s) vs. the bridge's `LINK_ESTABLISH_TIMEOUT` (15s). Otherwise this
-// call can time out — tracked as declined below — while the decision
-// still lands inside the bridge's window and gets accepted:
-// `_resource_decide` (bridge.py) sets its event and returns immediately,
-// but the `{}` ack has to travel back through the same stdout reader
-// that dispatches every other event, including a flood of
-// `resource.progress` lines from an unrelated transfer, so it can lag
-// well behind the decision taking effect. The bridge then delivers a
-// real `resource.concluded` for a resource_id we already wrote off, and
-// `handle_concluded` silently drops it instead of reporting the saved
-// file's path.
+// Must exceed `TransferConfig::accept_timeout` (10s by default) with margin.
+// Otherwise this call could time out, tracked as declined below, while the
+// decision still lands in time and the transfer goes ahead: its
+// `resource.concluded` would then be dropped by `handle_concluded` instead
+// of reporting the saved file's path.
 const DECISION_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Caps `Receiver::declined` so a peer that repeatedly offers files the
@@ -50,16 +42,42 @@ const MAX_ACTIVE_RECEIVES: usize = 1024;
 /// allowlist, or an interactive prompt.
 pub type AcceptPolicy = Box<dyn Fn(&str, u64) -> bool + Send>;
 
+/// Who is offering a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SenderIdentity {
+    /// The sender proved to hold the private key of the RNS identity with
+    /// this hash (32 lowercase hex digits).
+    Verified(String),
+    /// The sender didn't identify itself; it could be anyone. This is what
+    /// senders do unless `NETFT_IDENTIFY_SENDER=1` is set.
+    Unidentified,
+}
+
+/// An incoming file offer, as an [`OfferPolicy`] sees it.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct IncomingOffer<'a> {
+    /// The name the sender gave the file, safe to print.
+    pub file_name: &'a str,
+    /// Size in bytes.
+    pub size: u64,
+    /// Who is offering it.
+    pub sender: &'a SenderIdentity,
+}
+
+/// Like [`AcceptPolicy`], but also given the sender's identity.
+pub type OfferPolicy = Box<dyn Fn(&IncomingOffer<'_>) -> bool + Send>;
+
 /// Applies the accept policy to incoming file offers and tracks their progress.
 pub struct Receiver {
-    accept_policy: AcceptPolicy,
+    policy: OfferPolicy,
     active: HashMap<String, ProgressBar>, // resource_id -> progress bar
     declined: std::collections::HashSet<String>, // resource_id, so completion isn't misreported as saved
     resource_links: HashMap<String, String>, // resource_id -> link_id, for cleanup on link.closed
     // resource_id, so a `resource.concluded` that arrives *after* its link
     // already closed isn't reported as a successful save. The bridge's
     // `resource.concluded` callback does real disk I/O (writing/reassembling
-    // chunks — see `rns_bridge/bridge.py::_on_resource_concluded`) while
+    // chunks) while
     // `link.closed` fires independently off RNS's own link-closed callback,
     // so a link timing out or being torn down while that I/O is still in
     // flight can genuinely deliver `link.closed` first.
@@ -69,8 +87,15 @@ pub struct Receiver {
 impl Receiver {
     /// Creates a receiver that decides whether to accept each incoming offer via `accept_policy`.
     pub fn new(accept_policy: AcceptPolicy) -> Self {
+        Self::with_offer_policy(Box::new(move |offer| {
+            accept_policy(offer.file_name, offer.size)
+        }))
+    }
+
+    /// [`Receiver::new`] with a policy that also sees who is offering.
+    pub fn with_offer_policy(policy: OfferPolicy) -> Self {
         Self {
-            accept_policy,
+            policy,
             active: HashMap::new(),
             declined: std::collections::HashSet::new(),
             resource_links: HashMap::new(),
@@ -87,8 +112,16 @@ impl Receiver {
                 link_id,
                 file_name,
                 size,
+                sender_identity,
             } => {
-                self.handle_incoming(bridge, resource_id, link_id, file_name.as_deref(), *size);
+                self.handle_incoming(
+                    bridge,
+                    resource_id,
+                    link_id,
+                    file_name.as_deref(),
+                    *size,
+                    sender_identity.as_deref(),
+                );
                 None
             }
             Event::ResourceProgress {
@@ -115,9 +148,9 @@ impl Receiver {
     }
 
     /// Marks every active transfer failed and clears all tracked state.
-    /// For use after the bridge subprocess is replaced, since the RNS
-    /// Links and Resources this receiver was tracking only existed
-    /// inside the old process.
+    /// For use after the bridge is replaced, since the RNS Links and
+    /// Resources this receiver was tracking only existed inside the old
+    /// one.
     pub fn mark_disconnected(&mut self) {
         for (_, bar) in self.active.drain() {
             bar.finish_with_message("bridge connection lost; transfer must be restarted");
@@ -159,6 +192,32 @@ impl Receiver {
         );
     }
 
+    /// The policy's decision about an offer, and the name to show for it.
+    fn decide(
+        &self,
+        file_name: Option<&str>,
+        size: u64,
+        sender: &SenderIdentity,
+    ) -> (bool, String) {
+        // The sender's real filename, declared in its `file_offer`
+        // request (see `protocol::Event::ResourceIncoming`'s doc comment)
+        // — `file_name` is only `None` as a hedge against a peer bridge
+        // that omits it, not something this crate's own bridge produces.
+        // Sanitize control/escape sequences before passing to the policy
+        // (the interactive y/N gate), logs, or progress bar.
+        let display_name = file_name
+            .map(crate::progress::sanitize_for_terminal)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "(name unknown until received)".to_string());
+        let accepted = self.active.len() < MAX_ACTIVE_RECEIVES
+            && (self.policy)(&IncomingOffer {
+                file_name: &display_name,
+                size,
+                sender,
+            });
+        (accepted, display_name)
+    }
+
     fn handle_incoming(
         &mut self,
         bridge: &mut BridgeClient,
@@ -166,30 +225,17 @@ impl Receiver {
         link_id: &str,
         file_name: Option<&str>,
         size: u64,
+        sender_identity: Option<&str>,
     ) {
-        // The sender's real filename, declared in its `file_offer`
-        // request (see `protocol::Event::ResourceIncoming`'s doc comment)
-        // — `file_name` is only `None` as a hedge against a peer bridge
-        // that omits it, not something this crate's own bridge produces.
-        // Sanitize control/escape sequences before passing to `accept_policy`
-        // (the interactive y/N gate), logs, or progress bar.
-        let sanitized = file_name
-            .map(crate::progress::sanitize_for_terminal)
-            .filter(|s| !s.is_empty());
-        let display_name = sanitized
-            .as_deref()
-            .unwrap_or("(name unknown until received)");
-
+        let sender = parse_sender_identity(sender_identity);
         self.resource_links
             .insert(resource_id.to_string(), link_id.to_string());
-        let over_cap = self.active.len() >= MAX_ACTIVE_RECEIVES;
-        let accepted = !over_cap && (self.accept_policy)(display_name, size);
+        let (accepted, display_name) = self.decide(file_name, size, &sender);
 
-        // `Bridge._on_resource_advertised` (rns_bridge/bridge.py) blocks
-        // RNS's resource-started callback for up to
-        // config.RESOURCE_ACCEPT_TIMEOUT (10s) waiting for exactly this
-        // call, so rejection happens at the RNS layer before any bytes
-        // are written, not just in our own reporting. That timeout fails
+        // The node holds back its answer to the offer for up to
+        // `TransferConfig::accept_timeout` (10s) waiting for exactly this
+        // call, so rejection happens before any bytes are
+        // sent, not just in our own reporting. That timeout fails
         // *closed* (rejects): if this call arrives too late or fails, the
         // bridge has already rejected the transfer and no further event
         // for `resource_id` will ever arrive — tracking it as accepted
@@ -225,8 +271,10 @@ impl Receiver {
             return;
         }
         log::info!("receiving ({size} bytes)");
-        self.active
-            .insert(resource_id.to_string(), ProgressBar::new(display_name, 100));
+        self.active.insert(
+            resource_id.to_string(),
+            ProgressBar::new(&display_name, 100),
+        );
     }
 
     fn handle_concluded(
@@ -264,6 +312,16 @@ impl Receiver {
                 None
             }
         }
+    }
+}
+
+/// Validates that a peer-supplied sender identity hash is exactly 32 ASCII hex digits.
+fn parse_sender_identity(raw: Option<&str>) -> SenderIdentity {
+    match raw {
+        Some(hash) if hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            SenderIdentity::Verified(hash.to_ascii_lowercase())
+        }
+        _ => SenderIdentity::Unidentified,
     }
 }
 
@@ -305,8 +363,7 @@ mod tests {
     #[test]
     fn late_concluded_after_link_closed_is_not_reported_as_saved() {
         // Event-ordering bug: `resource.concluded` for a file's final chunk
-        // does real disk I/O on the bridge side (see
-        // `rns_bridge/bridge.py::_on_resource_concluded`), while
+        // does real disk I/O on the bridge side, while
         // `link.closed` fires independently off RNS's own link-closed
         // callback. A link that times out or gets torn down while that I/O
         // is still in flight can genuinely deliver `link.closed` before the
@@ -358,6 +415,30 @@ mod tests {
         let sanitized = crate::progress::sanitize_for_terminal(raw);
         assert_eq!(sanitized, "safe[31m.txt");
         assert!(crate::progress::sanitize_for_terminal("\x1b\r\n").is_empty());
+    }
+
+    #[test]
+    fn offer_policy_sees_the_sender_and_the_sanitized_name() {
+        let friend = SenderIdentity::Verified("00112233445566778899aabbccddeeff".to_string());
+        let stranger = SenderIdentity::Verified("ff".repeat(16));
+        let expected = friend.clone();
+        let receiver = Receiver::with_offer_policy(Box::new(move |offer| {
+            assert_eq!((offer.file_name, offer.size), ("[31ma.txt", 7));
+            *offer.sender == expected
+        }));
+
+        let accepts = |sender| receiver.decide(Some("\x1b[31ma.txt"), 7, sender).0;
+        assert!(accepts(&friend));
+        assert!(!accepts(&stranger));
+        assert!(!accepts(&SenderIdentity::Unidentified));
+    }
+
+    #[test]
+    fn plain_accept_policy_still_gets_name_and_size() {
+        let receiver = Receiver::new(Box::new(|name, size| name == "a.txt" && size == 7));
+        let decide = |size| receiver.decide(Some("a.txt"), size, &SenderIdentity::Unidentified);
+        assert_eq!(decide(7), (true, "a.txt".to_string()));
+        assert!(!decide(8).0);
     }
 
     #[test]

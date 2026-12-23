@@ -3,15 +3,16 @@ use anyhow::Context;
 use crate::{
     bpf, cidr,
     config::{Config, XdpConfig},
-    firewall::Nft,
+    firewall::{LiveRange, Nft},
     geoip::GeoIp,
-    parser, watcher,
+    parser::{self, LoginEvent},
+    watcher,
 };
 
 use ipnetwork::IpNetwork;
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr},
+    net::IpAddr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -37,6 +38,7 @@ pub fn run(config_path: &str, dry_run: bool) -> anyhow::Result<()> {
     }
 
     let (mut state, geoip) = build_initial_state(&cfg, dry_run);
+    state.enforcer.adopt_existing_bans(&allowlist);
     let running = install_ctrlc_handler()?;
 
     const MAX_LOG_READ_BYTES: u64 = 4 * 1024 * 1024;
@@ -88,27 +90,24 @@ pub fn run(config_path: &str, dry_run: bool) -> anyhow::Result<()> {
 /// Builds the nftables/eBPF-backed [`BanEnforcer`] and empty tracking
 /// state `run` starts from, plus the GeoIP database if one is configured.
 fn build_initial_state(cfg: &Config, dry_run: bool) -> (BanState, Option<GeoIp>) {
-    let nft = Nft {
-        family: cfg.nft_family.clone(),
-        table: cfg.nft_table.clone(),
-        set: cfg.nft_set.clone(),
-        set_v6: (!cfg.nft_set_v6.is_empty()).then(|| cfg.nft_set_v6.clone()),
-    };
+    let nft = Nft::from_config(cfg);
     let geoip = load_geoip(&cfg.geoip_db);
     let ssh_bpf = if dry_run || cfg.interface.is_empty() {
         None
     } else {
-        attach_and_configure_bpf(&cfg.interface, &cfg.xdp)
+        attach_and_configure_bpf(&cfg.interface, &cfg.xdp, cfg.ipv6_mask)
     };
 
     let state = BanState {
         attempts: HashMap::new(),
         subnet_attempts: HashMap::new(),
+        publickey_failures: HashMap::new(),
         enforcer: BanEnforcer {
             nft,
             ssh_bpf,
             bans: HashMap::new(),
             failed_bans: HashMap::new(),
+            last_reconcile: None,
             dry_run,
         },
         warned_attempts_cap: false,
@@ -173,6 +172,10 @@ fn on_watch_tick(t: WatchTick) {
         *t.last_housekeeping = Some(now);
         t.state.enforcer.sweep_expired(t.ban_duration);
         t.state.enforcer.sweep_stale_failed_bans();
+        t.state.enforcer.reconcile_if_due(now);
+        t.state
+            .publickey_failures
+            .retain(|_, seen_at| now.duration_since(*seen_at) < policy.window);
         sweep_stale_attempts(&mut t.state.attempts, now, t.cfg.window_seconds);
         sweep_stale_subnet_attempts(&mut t.state.subnet_attempts, now, t.cfg.window_seconds);
 
@@ -223,7 +226,11 @@ fn load_geoip(path: &str) -> Option<GeoIp> {
 
 /// `None` on any failure — eBPF is a second, optional signal, so a
 /// failed attach must not block the log-parsing + nftables path.
-fn attach_and_configure_bpf(interface: &str, xdp: &XdpConfig) -> Option<bpf::SshGuardBpf<'static>> {
+fn attach_and_configure_bpf(
+    interface: &str,
+    xdp: &XdpConfig,
+    ipv6_mask: u8,
+) -> Option<bpf::SshGuardBpf> {
     let mut ssh_bpf = match bpf::SshGuardBpf::load_and_attach(interface) {
         Ok(ssh_bpf) => ssh_bpf,
         Err(err) => {
@@ -243,7 +250,7 @@ fn attach_and_configure_bpf(interface: &str, xdp: &XdpConfig) -> Option<bpf::Ssh
             10
         }),
     };
-    if let Err(err) = ssh_bpf.apply_settings(&settings) {
+    if let Err(err) = ssh_bpf.apply_settings_with_ipv6_prefix(&settings, ipv6_mask) {
         log::warn!(
             "failed applying eBPF/XDP guard settings ({err:#}); SYN counters won't be tracked in-kernel"
         );
@@ -459,24 +466,28 @@ const BAN_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 /// doesn't discard a failure still being actively retried.
 const FAILED_BAN_RETENTION: Duration = Duration::from_secs(300);
 
-/// `bpf_ip` records whether `ban` actually made an eBPF entry, so sweep
-/// doesn't re-derive that from `prefix == 32` and unban one that was
+/// How often in-memory bans are compared with the live nftables set.
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// `in_bpf` records whether `ban` was to make an eBPF entry too, so sweep
+/// doesn't re-derive that from the prefix and unban one that was
 /// never made (e.g. a `/32` subnet_mask escalation ban).
 struct BanEntry {
     banned_at: Instant,
-    bpf_ip: Option<Ipv4Addr>,
+    in_bpf: bool,
 }
 
 /// Owns the nftables/eBPF handles and the set of currently-banned networks.
 struct BanEnforcer {
     nft: Nft,
-    ssh_bpf: Option<bpf::SshGuardBpf<'static>>,
+    ssh_bpf: Option<bpf::SshGuardBpf>,
     // Unbounded except by `ssh.timeout` expiry — mirrors nftables' own
     // persistent ruleset, which this struct stays in sync with.
     bans: HashMap<IpNetwork, BanEntry>,
     // Networks whose most recent `nft add` failed, and when — consulted by
     // `ban` to skip retrying within `BAN_RETRY_COOLDOWN`.
     failed_bans: HashMap<IpNetwork, Instant>,
+    last_reconcile: Option<Instant>,
     dry_run: bool,
 }
 
@@ -488,7 +499,7 @@ impl BanEnforcer {
 
     /// Bans `network` unless already banned. Returns whether a new ban was
     /// issued. Dry-run updates `bans` bookkeeping without touching nftables.
-    fn ban(&mut self, network: IpNetwork, bpf_ip: Option<Ipv4Addr>) -> bool {
+    fn ban(&mut self, network: IpNetwork, in_bpf: bool) -> bool {
         if self.bans.contains_key(&network) {
             return false;
         }
@@ -508,8 +519,9 @@ impl BanEnforcer {
 
             self.failed_bans.remove(&network);
 
-            if let (Some(bpf), Some(ip)) = (self.ssh_bpf.as_mut(), bpf_ip)
-                && let Err(err) = bpf.ban_ip(ip)
+            if in_bpf
+                && let Some(bpf) = self.ssh_bpf.as_mut()
+                && let Err(err) = bpf.ban_network(&network)
             {
                 log::warn!("nft-blocked {network} but eBPF ban failed: {err:#}");
             }
@@ -519,7 +531,7 @@ impl BanEnforcer {
             network,
             BanEntry {
                 banned_at: Instant::now(),
-                bpf_ip,
+                in_bpf,
             },
         );
         true
@@ -546,9 +558,9 @@ impl BanEnforcer {
                     continue; // leave it tracked so we retry on the next sweep
                 }
 
-                let bpf_ip = self.bans.get(&network).and_then(|entry| entry.bpf_ip);
-                if let (Some(bpf), Some(ip)) = (self.ssh_bpf.as_mut(), bpf_ip)
-                    && let Err(err) = bpf.unban_ip(ip)
+                if self.bans.get(&network).is_some_and(|entry| entry.in_bpf)
+                    && let Some(bpf) = self.ssh_bpf.as_mut()
+                    && let Err(err) = bpf.unban_network(&network)
                 {
                     log::warn!("nft-unblocked {network} but eBPF unban failed: {err:#}");
                 }
@@ -561,6 +573,88 @@ impl BanEnforcer {
                 "[UNBLOCK]"
             };
             log::info!("{prefix} {network}");
+        }
+    }
+
+    /// Takes over the bans an earlier run left in nftables, so that they are
+    /// lifted when their time is up. If a set can't be read, its bans stay
+    /// there untracked, as before.
+    fn adopt_existing_bans(&mut self, allowlist: &[IpNetwork]) {
+        if self.dry_run {
+            return;
+        }
+        for ipv6 in [false, true] {
+            if ipv6 && self.nft.set_v6.is_none() {
+                continue;
+            }
+            match self.nft.list(ipv6) {
+                Ok(live) => self.adopt(&live, allowlist, Instant::now()),
+                Err(err) => log::warn!("cannot take over earlier bans: {err:#}"),
+            }
+        }
+    }
+
+    fn adopt(&mut self, live: &[LiveRange], allowlist: &[IpNetwork], now: Instant) {
+        for range in live {
+            // Without a timeout there is no telling how old it is.
+            let banned_at = range.age().and_then(|age| now.checked_sub(age));
+            for network in range.networks() {
+                if allowlist.iter().any(|net| cidr::overlaps(net, &network)) {
+                    log::warn!("{network} is still banned but overlaps the allowlist");
+                }
+                self.bans.entry(network).or_insert(BanEntry {
+                    banned_at: banned_at.unwrap_or(now),
+                    in_bpf: false,
+                });
+            }
+            log::info!("taking over the ban of {range} from an earlier run");
+        }
+    }
+
+    /// Every [`RECONCILE_INTERVAL`], forgets bans that are no longer in the
+    /// live nftables set. If the set can't be read, nothing changes.
+    fn reconcile_if_due(&mut self, now: Instant) {
+        if self.dry_run
+            || self
+                .last_reconcile
+                .is_some_and(|last| now.duration_since(last) < RECONCILE_INTERVAL)
+        {
+            return;
+        }
+        self.last_reconcile = Some(now);
+        for ipv6 in [false, true] {
+            if !self.bans.keys().any(|network| network.is_ipv6() == ipv6) {
+                continue;
+            }
+            match self.nft.list(ipv6) {
+                Ok(live) => self.drop_missing_bans(ipv6, &live),
+                Err(err) => log::warn!("cannot compare bans with nftables: {err:#}"),
+            }
+        }
+    }
+
+    /// Forgets every ban of one address family that `live` doesn't cover: a
+    /// firewall reload, an administrator or the set's own timeout removed
+    /// it. While still listed in `bans` it would keep the host from ever
+    /// being banned again.
+    fn drop_missing_bans(&mut self, ipv6: bool, live: &[LiveRange]) {
+        let missing: Vec<IpNetwork> = self
+            .bans
+            .keys()
+            .copied()
+            .filter(|network| {
+                network.is_ipv6() == ipv6 && !live.iter().any(|range| range.covers(network))
+            })
+            .collect();
+        for network in missing {
+            let in_bpf = self.bans.remove(&network).is_some_and(|entry| entry.in_bpf);
+            if in_bpf
+                && let Some(bpf) = self.ssh_bpf.as_mut()
+                && let Err(err) = bpf.unban_network(&network)
+            {
+                log::warn!("{network} is gone from nftables but eBPF unban failed: {err:#}");
+            }
+            log::info!("{network} is no longer in the nftables set; not counting it as banned");
         }
     }
 
@@ -598,11 +692,14 @@ struct BanState {
     // list) survives only while at least one attempt is within
     // `window_seconds` — `sweep_stale_attempts` retires the rest every
     // tick, so size tracks live offenders in the trailing window, not
-    // total attempts ever seen.
+    // total attempts ever seen. Keyed by `attempt_key`.
     attempts: HashMap<IpAddr, Vec<Instant>>,
     // Same eviction policy as `attempts`, per subnet — see
     // `sweep_stale_subnet_attempts`.
     subnet_attempts: HashMap<IpNetwork, HashMap<IpAddr, Instant>>,
+    // Connections (address and port) whose first rejected public key was
+    // counted, and when; swept with the same window.
+    publickey_failures: HashMap<(IpAddr, u16), Instant>,
     enforcer: BanEnforcer,
     // Latches so the capacity warning logs once per saturation episode.
     warned_attempts_cap: bool,
@@ -618,10 +715,66 @@ fn process_new_lines(
     geoip: &Option<GeoIp>,
 ) {
     for line in line_buf.lines() {
-        let Some(login) = parser::parse(line) else {
-            continue;
-        };
-        process_login_attempt(state, policy, geoip, login.ip);
+        match parser::parse_event(line) {
+            Some(LoginEvent::Failed(login)) => {
+                let mut count = login.count;
+                if login.publickey {
+                    // An agent offers all its keys on one connection. That is
+                    // one attempt, however many of them are rejected.
+                    if !is_first_publickey_failure(state, policy, (login.ip, login.port)) {
+                        continue;
+                    }
+                    count = 1;
+                }
+                for _ in 0..count.min(policy.threshold) {
+                    process_login_attempt(state, policy, geoip, login.ip);
+                    if state.enforcer.covers(login.ip) {
+                        break;
+                    }
+                }
+            }
+            Some(LoginEvent::Accepted(ip)) => forget_attempts(state, policy, ip),
+            None => {}
+        }
+    }
+}
+
+fn is_first_publickey_failure(
+    state: &mut BanState,
+    policy: &BanPolicy,
+    connection: (IpAddr, u16),
+) -> bool {
+    let now = Instant::now();
+    let seen = &mut state.publickey_failures;
+    if seen
+        .get(&connection)
+        .is_some_and(|at| now.duration_since(*at) < policy.window)
+    {
+        return false;
+    }
+    // Past the cap every rejected key counts again.
+    if seen.len() < MAX_TRACKED_ATTEMPT_IPS {
+        seen.insert(connection, now);
+    }
+    true
+}
+
+/// Clears what was counted against a source that has now logged in.
+fn forget_attempts(state: &mut BanState, policy: &BanPolicy, ip: IpAddr) {
+    let key = attempt_key(policy, ip);
+    state.attempts.remove(&key);
+    for offenders in state.subnet_attempts.values_mut() {
+        offenders.remove(&key);
+    }
+}
+
+/// The address attempts from `ip` are counted under: `ip` itself, or for
+/// IPv6 the base of its `ipv6_mask` network, whose addresses one host can
+/// use at will.
+fn attempt_key(policy: &BanPolicy, ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(_) => cidr::subnet(ip, policy.ipv6_mask).map_or(ip, |net| net.network()),
     }
 }
 
@@ -633,12 +786,16 @@ fn process_login_attempt(
     geoip: &Option<GeoIp>,
     ip: IpAddr,
 ) {
+    if policy.allowlist.iter().any(|net| net.contains(ip)) {
+        return; // must not count against others in the same IPv6 network
+    }
     let now = Instant::now();
+    let key = attempt_key(policy, ip);
     // Bound memory against a flood of distinct source addresses (trivial
     // with IPv6): past the cap, untracked newcomers are skipped (and
     // logged once) rather than growing the map without limit. Existing
     // offenders keep being counted, so ongoing brute force is still banned.
-    if state.attempts.len() >= MAX_TRACKED_ATTEMPT_IPS && !state.attempts.contains_key(&ip) {
+    if state.attempts.len() >= MAX_TRACKED_ATTEMPT_IPS && !state.attempts.contains_key(&key) {
         if !state.warned_attempts_cap {
             state.warned_attempts_cap = true;
             log::warn!(
@@ -651,7 +808,7 @@ fn process_login_attempt(
     if state.attempts.len() < MAX_TRACKED_ATTEMPT_IPS {
         state.warned_attempts_cap = false;
     }
-    let list = state.attempts.entry(ip).or_default();
+    let list = state.attempts.entry(key).or_default();
     list.retain(|timestamp| now.duration_since(*timestamp) < policy.window);
     if list.len() < policy.threshold {
         list.push(now);
@@ -660,7 +817,7 @@ fn process_login_attempt(
         return;
     }
 
-    let Some((network, bpf_ip)) = resolve_ban_target(policy, ip) else {
+    let Some((network, in_bpf)) = resolve_ban_target(policy, ip) else {
         list.clear();
         return;
     };
@@ -671,7 +828,7 @@ fn process_login_attempt(
         return;
     }
 
-    if state.enforcer.ban(network, bpf_ip) {
+    if state.enforcer.ban(network, in_bpf) {
         list.clear();
         log_ban(geoip, ip, network, policy.dry_run);
     }
@@ -681,15 +838,15 @@ fn process_login_attempt(
             IpAddr::V4(_) => policy.subnet_mask,
             IpAddr::V6(_) => policy.subnet_mask_v6,
         };
-        apply_subnet_escalation(state, policy, ip, subnet_mask, now);
+        apply_subnet_escalation(state, policy, key, subnet_mask, now);
     }
 }
 
-/// Resolves the network to ban for `ip` under `policy` (plus its exact
-/// eBPF-map IP, if this ban is full-width), or `None` if banning should be
+/// Resolves the network to ban for `ip` under `policy` (and whether the
+/// eBPF program can match it), or `None` if banning should be
 /// skipped because it's covered by an allowlist — directly, or because
 /// the derived network would swallow one.
-fn resolve_ban_target(policy: &BanPolicy, ip: IpAddr) -> Option<(IpNetwork, Option<Ipv4Addr>)> {
+fn resolve_ban_target(policy: &BanPolicy, ip: IpAddr) -> Option<(IpNetwork, bool)> {
     if policy.allowlist.iter().any(|net| net.contains(ip)) {
         log::debug!("{ip} exceeded threshold but is allowlisted; not banning");
         return None;
@@ -700,9 +857,18 @@ fn resolve_ban_target(policy: &BanPolicy, ip: IpAddr) -> Option<(IpNetwork, Opti
         IpAddr::V6(_) => policy.ipv6_mask,
     };
 
-    let Ok(network) = cidr::subnet(ip, mask) else {
+    let Ok(mut network) = cidr::subnet(ip, mask) else {
         return None;
     };
+    // An allowlisted neighbour must not shield the rest of its /64.
+    if ip.is_ipv6()
+        && policy
+            .allowlist
+            .iter()
+            .any(|net| cidr::overlaps(net, &network))
+    {
+        network = ip.into();
+    }
 
     // A wide enough ipv4_mask/ipv6_mask can ban allowlisted
     // hosts that never themselves offended.
@@ -718,14 +884,14 @@ fn resolve_ban_target(policy: &BanPolicy, ip: IpAddr) -> Option<(IpNetwork, Opti
         return None;
     }
 
-    // eBPF's map is exact-match only, so only a full-width host
-    // ban (/32, /128) has a matching in-kernel entry.
-    let bpf_ip = match ip {
-        IpAddr::V4(addr) if mask == 32 => Some(addr),
-        _ => None,
-    };
+    Some((network, fits_bpf(&network)))
+}
 
-    Some((network, bpf_ip))
+/// Whether the eBPF program can match the ban of a host in `network`: it
+/// looks up single addresses, and IPv6 also by `ipv6_mask`, which is all
+/// that is ever banned for one IPv6 host.
+fn fits_bpf(network: &IpNetwork) -> bool {
+    network.is_ipv6() || network.prefix() == 32
 }
 
 /// Bans `ip`'s `subnet_mask`-sized network once `subnet_threshold` distinct
@@ -791,17 +957,17 @@ fn apply_subnet_escalation(
                 log::warn!("failed removing superseded ban {narrower} before {subnet}: {err:#}");
             }
             if !state.enforcer.dry_run
-                && let Some(bpf_ip) = state.enforcer.bans.get(&narrower).and_then(|e| e.bpf_ip)
+                && state.enforcer.bans.get(&narrower).is_some_and(|e| e.in_bpf)
                 && let Some(bpf) = state.enforcer.ssh_bpf.as_mut()
             {
-                let _ = bpf.unban_ip(bpf_ip);
+                let _ = bpf.unban_network(&narrower);
             }
             state.enforcer.bans.remove(&narrower);
         }
 
         // Only clear on a successful ban — an `nft` failure must not
         // silently reset escalation progress back to zero.
-        if state.enforcer.ban(subnet, None) {
+        if state.enforcer.ban(subnet, false) {
             let prefix = if state.enforcer.dry_run {
                 "[DRY-RUN BLOCK]"
             } else {
@@ -814,7 +980,7 @@ fn apply_subnet_escalation(
 }
 
 /// Bans any source whose in-kernel SYN counter (`ip_map`, via
-/// `poll_attempts`) reached `threshold`, through the same nft/eBPF
+/// `poll_sources`) reached `threshold`, through the same nft/eBPF
 /// ban-and-expire path as log-based detections (`BanEnforcer::ban` /
 /// `sweep_expired`). Keeping the ban *decision* in Rust means a
 /// kernel-observed SYN flood and a log-observed auth failure share one
@@ -830,7 +996,7 @@ fn apply_xdp_autoban(
         return;
     };
 
-    let attempts = match bpf.poll_attempts() {
+    let attempts = match bpf.poll_sources() {
         Ok(attempts) => attempts,
         Err(err) => {
             log::warn!("failed polling eBPF SYN counters: {err:#}");
@@ -873,20 +1039,25 @@ fn apply_xdp_autoban_one(
     enforcer: &mut BanEnforcer,
     policy: &BanPolicy,
     geoip: &Option<GeoIp>,
-    info: bpf::AttemptInfo,
+    info: bpf::SourceAttempts,
 ) {
-    let ip = IpAddr::V4(info.source);
+    let ip = info.source.ip();
 
     if policy.allowlist.iter().any(|net| net.contains(ip)) {
         return;
     }
 
-    let Ok(network) = cidr::subnet(ip, policy.ipv4_mask) else {
-        return;
+    // IPv6 is already counted by `ipv6_mask`.
+    let network = match info.source {
+        IpNetwork::V4(_) => match cidr::subnet(ip, policy.ipv4_mask) {
+            Ok(network) => network,
+            Err(_) => return,
+        },
+        IpNetwork::V6(_) => info.source,
     };
 
-    // A wide enough ipv4_mask can ban allowlisted hosts that never
-    // themselves offended.
+    // A wide enough network can hold allowlisted hosts that never
+    // themselves offended. Which IPv6 address of it did is not known here.
     if policy
         .allowlist
         .iter()
@@ -903,20 +1074,16 @@ fn apply_xdp_autoban_one(
         if !enforcer.dry_run
             && let Some(bpf) = enforcer.ssh_bpf.as_mut()
         {
-            let _ = bpf.unban_ip(info.source);
+            let _ = bpf.reset_attempts(&info.source);
         }
-        return; // already covered by a wider ban
+        return; // already banned, by itself or in a wider ban
     }
 
-    // eBPF's map is exact-match only, so only a full-width host ban
-    // (/32) has a matching in-kernel banned_map entry.
-    let bpf_ip = (policy.ipv4_mask == 32).then_some(info.source);
-
-    if enforcer.ban(network, bpf_ip) {
+    if enforcer.ban(network, fits_bpf(&network)) {
         log_ban(geoip, ip, network, policy.dry_run);
         if !enforcer.dry_run
             && let Some(bpf) = enforcer.ssh_bpf.as_mut()
-            && let Err(err) = bpf.unban_ip(info.source)
+            && let Err(err) = bpf.reset_attempts(&info.source)
         {
             log::warn!(
                 "failed clearing ip_map counter for {}: {err:#}",
@@ -957,6 +1124,7 @@ fn sweep_stale_subnet_attempts(
 mod tests {
     use super::*;
     use std::io::{Seek, SeekFrom, Write};
+    use std::net::Ipv4Addr;
 
     fn temp_file_with(contents: &[u8]) -> std::fs::File {
         let mut file = tempfile::tempfile().expect("create temp file");
@@ -1095,6 +1263,7 @@ mod tests {
             ssh_bpf: None,
             bans: HashMap::new(),
             failed_bans: HashMap::new(),
+            last_reconcile: None,
             dry_run: true,
         }
     }
@@ -1103,6 +1272,7 @@ mod tests {
         BanState {
             attempts: HashMap::new(),
             subnet_attempts: HashMap::new(),
+            publickey_failures: HashMap::new(),
             enforcer: dry_run_enforcer(),
             warned_attempts_cap: false,
         }
@@ -1143,12 +1313,206 @@ mod tests {
             threshold: 5,
             allowlist,
             ipv4_mask: 32,
-            ipv6_mask: 128,
+            ipv6_mask: 64,
             dry_run: true,
             subnet_threshold,
             subnet_mask: 24,
             subnet_mask_v6: 64,
         }
+    }
+
+    fn banned_after(policy: &BanPolicy, lines: &[String]) -> Vec<String> {
+        let mut state = dry_run_state();
+        process_new_lines(&lines.join("\n"), &mut state, policy, &None);
+        let mut banned: Vec<String> = state.enforcer.bans.keys().map(|n| n.to_string()).collect();
+        banned.sort();
+        banned
+    }
+
+    #[test]
+    fn sources_the_kernel_counted_are_banned_as_configured() {
+        let allowlist = ["2001:db8:a::7/128".parse().unwrap()];
+        let policy = test_policy(&allowlist, 0);
+        let mut enforcer = dry_run_enforcer();
+        for source in ["203.0.113.5/32", "2001:db8:b::/64", "2001:db8:a::/64"] {
+            let info = bpf::SourceAttempts {
+                source: source.parse().unwrap(),
+                count: 100,
+                last_seen: Duration::ZERO,
+            };
+            apply_xdp_autoban_one(&mut enforcer, &policy, &None, info);
+        }
+        let banned = |net: &str| {
+            let entry = enforcer.bans.get(&net.parse::<IpNetwork>().unwrap());
+            entry.is_some_and(|entry| entry.in_bpf)
+        };
+        assert!(banned("203.0.113.5/32"));
+        assert!(banned("2001:db8:b::/64"));
+        assert_eq!(enforcer.bans.len(), 2, "the allowlisted /64 is left alone");
+    }
+
+    #[test]
+    fn ipv6_bans_from_the_log_also_go_to_the_kernel_program() {
+        let allowlist = ["2001:db8:a::7/128".parse().unwrap()];
+        let mut policy = test_policy(&allowlist, 0);
+        let mut target = |ip: &str, ipv4_mask| {
+            policy.ipv4_mask = ipv4_mask;
+            let (network, in_bpf) = resolve_ban_target(&policy, ip.parse().unwrap()).unwrap();
+            (network.to_string(), in_bpf)
+        };
+        assert_eq!(
+            target("2001:db8:b::5", 32),
+            ("2001:db8:b::/64".into(), true)
+        );
+        assert_eq!(
+            target("2001:db8:a::5", 32),
+            ("2001:db8:a::5/128".into(), true)
+        );
+        assert_eq!(target("203.0.113.5", 32), ("203.0.113.5/32".into(), true));
+        assert_eq!(target("203.0.113.5", 28), ("203.0.113.0/28".into(), false));
+    }
+
+    fn failed(method: &str, ip: &str, port: u16) -> String {
+        format!("Dec 13 00:10:00 h sshd[1]: Failed {method} for root from {ip} port {port} ssh2")
+    }
+
+    #[test]
+    fn repeated_message_lines_count_every_attempt() {
+        let policy = test_policy(&[], 0);
+        let repeated = |n: u32| {
+            format!(
+                "Dec 13 00:10:00 h sshd[1]: message repeated {n} times: \
+                 [ Failed password for root from 203.0.113.5 port 22 ssh2]"
+            )
+        };
+        let first = failed("password", "203.0.113.5", 22);
+        assert!(banned_after(&policy, &[first.clone(), repeated(3)]).is_empty());
+        assert_eq!(
+            banned_after(&policy, &[first, repeated(4)]),
+            ["203.0.113.5/32"]
+        );
+        assert_eq!(
+            banned_after(&policy, &[repeated(4_000_000_000)]),
+            ["203.0.113.5/32"]
+        );
+    }
+
+    #[test]
+    fn a_successful_login_resets_the_count() {
+        let policy = test_policy(&[], 0);
+        let four = vec![failed("password", "203.0.113.5", 22); 4];
+        let accepted = |ip: &str| {
+            format!("Dec 13 00:10:00 h sshd[1]: Accepted password for bob from {ip} port 9 ssh2")
+        };
+        let with = |line: String| [four.clone(), vec![line], four.clone()].concat();
+        assert!(banned_after(&policy, &with(accepted("203.0.113.5"))).is_empty());
+        assert_eq!(
+            banned_after(&policy, &with(accepted("203.0.113.6"))),
+            ["203.0.113.5/32"]
+        );
+    }
+
+    #[test]
+    fn many_offered_keys_are_one_attempt_but_many_connections_are_not() {
+        let policy = test_policy(&[], 0);
+        let agent = vec![failed("publickey", "203.0.113.5", 4000); 20];
+        assert!(banned_after(&policy, &agent).is_empty());
+
+        // The passwords tried on that connection still count one by one.
+        let passwords = vec![failed("password", "203.0.113.5", 4000); 4];
+        assert_eq!(
+            banned_after(&policy, &[agent, passwords].concat()),
+            ["203.0.113.5/32"]
+        );
+
+        let reconnecting: Vec<String> = (4000..4005)
+            .map(|port| failed("publickey", "203.0.113.5", port))
+            .collect();
+        assert_eq!(banned_after(&policy, &reconnecting), ["203.0.113.5/32"]);
+    }
+
+    #[test]
+    fn ipv6_is_counted_and_banned_by_64() {
+        let policy = test_policy(&[], 0);
+        let rotating: Vec<String> = (1..=5)
+            .map(|host| failed("password", &format!("2001:db8:1:2::{host}"), 22))
+            .collect();
+        assert_eq!(banned_after(&policy, &rotating), ["2001:db8:1:2::/64"]);
+
+        let different: Vec<String> = (1..=5)
+            .map(|net| failed("password", &format!("2001:db8:1:{net}::1"), 22))
+            .collect();
+        assert!(banned_after(&policy, &different).is_empty());
+    }
+
+    #[test]
+    fn an_allowlisted_ipv6_host_is_spared_without_shielding_its_network() {
+        let allowlist = vec!["2001:db8:1:2::aa/128".parse::<IpNetwork>().unwrap()];
+        let policy = test_policy(&allowlist, 0);
+        let friend = vec![failed("password", "2001:db8:1:2::aa", 22); 9];
+        let stranger = vec![failed("password", "2001:db8:1:2::bb", 22); 4];
+        assert!(banned_after(&policy, &[friend, stranger.clone()].concat()).is_empty());
+        assert_eq!(
+            banned_after(&policy, &[stranger.clone(), stranger].concat()),
+            ["2001:db8:1:2::bb/128"]
+        );
+    }
+
+    #[test]
+    fn earlier_bans_are_adopted_with_their_age() {
+        let listing = r#"{"nftables": [{"metainfo": {}}, {"set": {"timeout": 3600, "elem": [
+            {"elem": {"val": "192.0.2.1", "expires": 100}},
+            {"elem": {"val": {"range": ["203.0.113.5", "203.0.113.6"]}, "expires": 3000}},
+            "198.51.100.7"
+        ]}}]}"#;
+        let live = crate::firewall::parse_set(listing).unwrap();
+        let mut enforcer = dry_run_enforcer();
+        // Ahead, as an `Instant` from before the last boot may not exist.
+        let now = Instant::now() + Duration::from_secs(3600);
+        enforcer.adopt(&live, &[], now);
+
+        let ages: HashMap<String, u64> = enforcer
+            .bans
+            .iter()
+            .map(|(net, ban)| (net.to_string(), (now - ban.banned_at).as_secs()))
+            .collect();
+        let expected = [
+            ("192.0.2.1/32", 3500),
+            ("203.0.113.5/32", 600),
+            ("203.0.113.6/32", 600),
+            ("198.51.100.7/32", 0),
+        ];
+        assert_eq!(ages, expected.map(|(n, age)| (n.to_string(), age)).into());
+
+        // They are known to be in the set, like any other ban.
+        enforcer.drop_missing_bans(false, &live);
+        assert_eq!(enforcer.bans.len(), 4);
+        assert!(!enforcer.ban("192.0.2.1/32".parse().unwrap(), false));
+    }
+
+    #[test]
+    fn a_ban_missing_from_the_live_set_can_be_made_again() {
+        let mut state = dry_run_state();
+        let policy = test_policy(&[], 0);
+        for net in ["203.0.113.5/32", "198.51.100.7/32", "2001:db8:1:2::/64"] {
+            assert!(state.enforcer.ban(net.parse().unwrap(), false));
+        }
+        let five = vec![failed("password", "203.0.113.5", 22); 5].join("\n");
+
+        // After a firewall reload only 198.51.100.7 is still in the set.
+        let live = [crate::firewall::LiveRange::host(
+            "198.51.100.7".parse().unwrap(),
+        )];
+        state.enforcer.drop_missing_bans(false, &live);
+        assert!(!state.enforcer.covers("203.0.113.5".parse().unwrap()));
+        assert!(state.enforcer.covers("198.51.100.7".parse().unwrap()));
+        assert!(
+            state.enforcer.covers("2001:db8:1:2::1".parse().unwrap()),
+            "the IPv6 set was not listed"
+        );
+
+        process_new_lines(&five, &mut state, &policy, &None);
+        assert!(state.enforcer.covers("203.0.113.5".parse().unwrap()));
     }
 
     #[test]
@@ -1269,7 +1633,7 @@ mod tests {
         let mut state = dry_run_state();
         let policy = test_policy(&[], 2);
         let host1: IpNetwork = "203.0.113.5/32".parse().unwrap();
-        assert!(state.enforcer.ban(host1, None));
+        assert!(state.enforcer.ban(host1, false));
         apply_subnet_escalation(
             &mut state,
             &policy,

@@ -1,4 +1,4 @@
-# net_sniffer Fuzz Targets
+# net_sniffer fuzz targets
 
 [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) harness for the two untrusted-input boundaries:
 

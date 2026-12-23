@@ -1,4 +1,4 @@
-# net_wireguard Fuzz Targets
+# net_wireguard fuzz targets
 
 [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) harness for `parse_wire_message` (`message` wire parsers exposed under `cfg(fuzzing)`), covering unauthenticated UDP packet parsing prior to decryption or MAC verification.
 

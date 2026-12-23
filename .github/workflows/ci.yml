@@ -27,13 +27,14 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libelf-dev zlib1g-dev libpcsclite-dev libdbus-1-dev pkg-config libudev-dev
-      - uses: actions/setup-python@v7
+          sudo apt-get install -y libpcsclite-dev libdbus-1-dev pkg-config libudev-dev
+      - name: Install Aya eBPF toolchain
+        # The version is pinned in rust-toolchain.toml there.
+        working-directory: net_ssh_guard/ebpf
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
         with:
-          python-version: "3.12"
-      - name: Install Python dependencies
-        run: pip install -e ".[dev]"
-        working-directory: rns_bridge
+          tool: bpf-linker@0.13.0
       - run: bash scripts/ci.sh
 
   cross-platform:
@@ -69,7 +70,14 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libelf-dev zlib1g-dev libpcsclite-dev libdbus-1-dev pkg-config libudev-dev
+          sudo apt-get install -y libpcsclite-dev libdbus-1-dev pkg-config libudev-dev
+      - name: Install Aya eBPF toolchain
+        # The version is pinned in rust-toolchain.toml there.
+        working-directory: net_ssh_guard/ebpf
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: bpf-linker@0.13.0
       - run: cargo check --workspace --all-targets
 
   deny:
@@ -77,20 +85,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
-
-  python:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      # The eBPF crate is its own workspace with its own lockfile.
+      - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          python-version: "3.12"
-      - run: pip install -e ".[dev]"
-        working-directory: rns_bridge
-      - run: ruff check rns_bridge
-      - run: mypy --config-file rns_bridge/pyproject.toml rns_bridge
-      - run: pytest -q
-        working-directory: rns_bridge
+          manifest-path: net_ssh_guard/ebpf/Cargo.toml
+          arguments: --locked --config deny.toml
 
   # Build-only: catches fuzz-harness rot without an actual fuzzing run.
   fuzz-build:
@@ -121,3 +120,13 @@ jobs:
         working-directory: net_scanner
       - run: cargo +nightly fuzz build
         working-directory: net_traceroute
+
+  vet:
+    name: Cargo Vet
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-vet
+      - run: cargo vet --locked
+      - run: cargo vet --locked --manifest-path net_ssh_guard/ebpf/Cargo.toml

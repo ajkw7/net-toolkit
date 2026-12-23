@@ -2,7 +2,7 @@
 
 mDNS (RFC 6762) and DNS-SD (RFC 6763) service discovery over real multicast.
 
-## Quick Start
+## Quick start
 
 ```rust,no_run
 use net_mdns::{ServiceRecord, TxtEntry, Responder, browse};

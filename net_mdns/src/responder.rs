@@ -31,7 +31,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use dns_parser::{Packet, QueryType, Question, RData};
+use net_dns::{Packet, Question, RData, Type};
 
 use crate::error::MdnsError;
 use crate::record::{self, OTHER_TTL_SECS, ServiceRecord};
@@ -303,10 +303,10 @@ impl Responder {
         let qname = question.qname.to_string();
         // RFC 6762 §16: names are compared case-insensitively.
         match question.qtype {
-            QueryType::PTR => names_equal(&qname, &record.service_name()),
-            QueryType::SRV | QueryType::TXT => names_equal(&qname, &record.full_instance_name()),
-            QueryType::A | QueryType::AAAA => names_equal(&qname, &record.host),
-            QueryType::All => {
+            Type::PTR => names_equal(&qname, &record.service_name()),
+            Type::SRV | Type::TXT => names_equal(&qname, &record.full_instance_name()),
+            Type::A | Type::AAAA => names_equal(&qname, &record.host),
+            Type::ANY => {
                 names_equal(&qname, &record.service_name())
                     || names_equal(&qname, &record.full_instance_name())
                     || names_equal(&qname, &record.host)
@@ -352,7 +352,7 @@ fn sleep_interruptible(duration: Duration, running: &AtomicBool) -> bool {
 /// instance with at least half the TTL we'd send ("MUST NOT answer"
 /// threshold), so repeating it would be redundant traffic.
 fn is_known_answer(question: &Question, packet: &Packet, record: &ServiceRecord) -> bool {
-    if question.qtype != QueryType::PTR {
+    if question.qtype != Type::PTR {
         return false;
     }
     let service = record.service_name();
@@ -360,7 +360,7 @@ fn is_known_answer(question: &Question, packet: &Packet, record: &ServiceRecord)
     packet.answers.iter().any(|known| {
         known.ttl >= OTHER_TTL_SECS / 2
             && names_equal(&known.name.to_string(), &service)
-            && matches!(&known.data, RData::PTR(ptr) if names_equal(&ptr.0.to_string(), &instance))
+            && matches!(&known.data, RData::PTR(ptr) if names_equal(&ptr.to_string(), &instance))
     })
 }
 
@@ -888,36 +888,36 @@ mod tests {
     #[test]
     fn question_matches_scopes_srv_txt_to_instance_and_a_aaaa_to_host() {
         let record = record_with("My Printer", "myhost.local");
-        let responder_dummy_match = |qname: &str, qtype: QueryType| {
+        let responder_dummy_match = |qname: &str, qtype: Type| {
             let mut pkt = Vec::new();
             pkt.extend_from_slice(&0u16.to_be_bytes());
             pkt.extend_from_slice(&0u16.to_be_bytes());
             pkt.extend_from_slice(&1u16.to_be_bytes());
             pkt.extend_from_slice(&[0u8; 6]);
             record::write_name(&mut pkt, qname).unwrap();
-            pkt.extend_from_slice(&(qtype as u16).to_be_bytes());
+            pkt.extend_from_slice(&qtype.0.to_be_bytes());
             pkt.extend_from_slice(&1u16.to_be_bytes());
             let parsed = Packet::parse(&pkt).unwrap();
             let q = parsed.questions.first().unwrap();
             match q.qtype {
-                QueryType::PTR => names_equal(&q.qname.to_string(), &record.service_name()),
-                QueryType::SRV | QueryType::TXT => {
+                Type::PTR => names_equal(&q.qname.to_string(), &record.service_name()),
+                Type::SRV | Type::TXT => {
                     names_equal(&q.qname.to_string(), &record.full_instance_name())
                 }
-                QueryType::A | QueryType::AAAA => names_equal(&q.qname.to_string(), &record.host),
-                QueryType::All => true,
+                Type::A | Type::AAAA => names_equal(&q.qname.to_string(), &record.host),
+                Type::ANY => true,
                 _ => false,
             }
         };
-        assert!(!responder_dummy_match("myhost.local", QueryType::SRV));
+        assert!(!responder_dummy_match("myhost.local", Type::SRV));
         assert!(!responder_dummy_match(
             &record.full_instance_name(),
-            QueryType::A
+            Type::A
         ));
-        assert!(responder_dummy_match("myhost.local", QueryType::A));
+        assert!(responder_dummy_match("myhost.local", Type::A));
         assert!(responder_dummy_match(
             &record.full_instance_name(),
-            QueryType::SRV
+            Type::SRV
         ));
     }
 

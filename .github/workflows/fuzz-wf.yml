@@ -3,7 +3,7 @@ name: fuzzing
 # `ci.yml`'s `fuzz-build` job only checks these targets still compile
 # ("catches fuzz-harness rot"). This actually runs them, for real wall-clock
 # time, against the untrusted-input boundaries they cover (wire-format
-# parsers, `.pcap`/`.pcapng` files, the JSON bridge protocol).
+# parsers, `.pcap`/`.pcapng` files, the JSON form of the transfer events).
 
 on:
   workflow_dispatch:
@@ -41,6 +41,10 @@ jobs:
             target: pcapng_reader
           - crate: net_rns_file_transfer
             target: parse_inbound
+          - crate: net_rns_file_transfer
+            target: parse_rns_packet
+          - crate: net_rns_file_transfer
+            target: parse_rns_resource_adv
           - crate: net_wireguard
             target: parse_wire_message
           - crate: net_mdns
@@ -55,6 +59,8 @@ jobs:
             target: arp_parse_reply
           - crate: net_scanner
             target: icmp_parse_reply
+          - crate: net_scanner
+            target: ndp_parse_advertisement
           - crate: net_traceroute
             target: parse_reply
     steps:

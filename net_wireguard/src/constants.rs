@@ -41,10 +41,6 @@ pub const TRANSPORT_HEADER_LEN: usize = 16;
 
 /// After this many messages on one session, a peer should proactively
 /// start a new handshake rather than wait for [`REKEY_AFTER_TIME`].
-/// Not currently checked — this crate's opportunistic rekeying is
-/// time-based only (see the README's "Known gaps"); kept as a named,
-/// correctly-valued constant ready for whenever that's extended.
-#[allow(dead_code)]
 pub const REKEY_AFTER_MESSAGES: u64 = 1 << 60;
 /// After this many messages, a session is expired outright — no more
 /// messages may be sent or received on it (whitepaper §6.1/6.2, a hard
@@ -56,25 +52,14 @@ pub const REKEY_AFTER_TIME: Duration = Duration::from_secs(120);
 /// A session older than this is expired outright, regardless of message count.
 pub const REJECT_AFTER_TIME: Duration = Duration::from_secs(180);
 /// How long an initiator keeps retrying a handshake before giving up.
-/// Part of the whitepaper §6 retry/keepalive timer state machine this
-/// crate doesn't implement (see the README's "Known gaps") — this
-/// device's `should_initiate` is opportunistic-only, with no retry
-/// backoff or give-up logic yet.
-#[allow(dead_code)]
 pub const REKEY_ATTEMPT_TIME: Duration = Duration::from_secs(90);
-/// Minimum spacing between handshake-initiation retransmissions. Same
-/// scope note as [`REKEY_ATTEMPT_TIME`].
-#[allow(dead_code)]
+/// Minimum spacing between handshake-initiation retransmissions.
 pub const REKEY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Send a keepalive if nothing else was sent this long after last
-/// receiving authenticated data. Same scope note as [`REKEY_ATTEMPT_TIME`]
-/// — this crate never sends passive keepalives.
-#[allow(dead_code)]
+/// receiving authenticated data.
 pub const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The responder-side cookie secret (`R_m`, whitepaper §5.3) rotates
-/// this often. Unused: this crate never generates its own cookies to
-/// rotate a secret for (see [`crate::mac::encrypt_cookie`]'s own note).
-#[allow(dead_code)]
+/// this often.
 pub const COOKIE_SECRET_ROTATE: Duration = Duration::from_secs(120);
 /// A `mac2`/cookie is only honored if the peer's last received cookie
 /// is younger than this (whitepaper §5.4.4's `L̃_m ≥ 120` condition).

@@ -15,29 +15,48 @@ categories = ["network-programming"]
 [lints]
 workspace = true
 
+[features]
+# Builds the `net_ssh_guard` program. Off by default so that users of the
+# library don't build what only the program needs.
+cli = ["dep:clap", "dep:env_logger"]
+
+[[bin]]
+name = "net_ssh_guard"
+required-features = ["cli"]
+
+[[test]]
+name = "cli"
+required-features = ["cli"]
+
 [dependencies]
+net_ssh_guard_ebpf_common = { path = "ebpf-common", version = "0.1.0" }
 notify = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 toml = { workspace = true }
 maxminddb = { workspace = true }
 anyhow = { workspace = true }
 ipnetwork = { workspace = true }
 log = { workspace = true }
 ctrlc = { workspace = true }
+clap = { workspace = true, optional = true }
+env_logger = { workspace = true, optional = true }
 
 # The eBPF/XDP enforcement backend (bpf.rs) only exists as a concept on
 # Linux — there's no macOS/Windows equivalent to stub around the way
 # net_sniffer stubs its capture backend, so these are Linux-only. The
-# generated skeleton for ebpf/ssh_monitor.bpf.c lives in bpf-sys/, its
-# own crate — see that crate's Cargo.toml for why.
+# Aya eBPF program lives in ebpf/ (built by build.rs via aya-build), and
+# shares its no_std packet filter and ABI types through ebpf-common/.
 [target.'cfg(target_os = "linux")'.dependencies]
-net_ssh_guard_bpf_sys = { path = "bpf-sys", version = "0.1.0" }
-libbpf-rs = { workspace = true }
-# `net` for `bpf.rs`'s `if_nametoindex`; the workspace-level `nix` entry
-# carries no default features (a virtual manifest can't scope them to
-# Linux-only the way this crate's own `cfg(target_os = "linux")` can).
-nix = { workspace = true, features = ["net"] }
+aya = "0.16.0"
+# `time` for `guard.rs`'s `monotonic_boot_duration`; the workspace-level
+# `nix` entry carries no default features (a virtual manifest can't scope
+# them to Linux-only the way this crate's own `cfg(target_os = "linux")` can).
+nix = { workspace = true, features = ["time"] }
+
+[target.'cfg(target_os = "linux")'.build-dependencies]
+aya-build = "0.2.1"
 
 [dev-dependencies]
 tempfile = { workspace = true }

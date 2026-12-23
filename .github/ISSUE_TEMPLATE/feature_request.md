@@ -5,7 +5,7 @@ title: ""
 labels: enhancement
 ---
 
-**Package:** (`net_mdns`, `net_resolver`, `net_rf_mapper`, `net_rns_file_transfer`, `net_scanner`, `net_sniffer`, `net_ssh_guard`, `net_traceroute`, `net_wireguard`, `net_wireless`, `rns_bridge`, or new)
+**Package:** (`net_mdns`, `net_resolver`, `net_rf_mapper`, `net_rns_file_transfer`, `net_scanner`, `net_sniffer`, `net_ssh_guard`, `net_traceroute`, `net_wireguard`, `net_wireless`, or new)
 
 **What is missing / what this enables:**
 

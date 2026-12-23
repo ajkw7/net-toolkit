@@ -25,9 +25,9 @@ pub enum ProtocolFilter {
     Dhcp,
     /// Plaintext HTTP.
     Http,
-    /// TLS (ClientHello SNI extraction only).
+    /// TLS (ClientHello/ServerHello, SNI, ECH, ALPN, JA4/JA4S).
     Tls,
-    /// QUIC (long-header fields only — see `quic` module docs).
+    /// QUIC (v1/v2 Initial decrypt, CRYPTO reassembly, ECH/JA4, spin-bit RTT).
     Quic,
 }
 
@@ -53,7 +53,7 @@ impl fmt::Display for ProtocolFilter {
 
 #[derive(Parser, Debug, Clone)]
 #[command(
-    name = "netsniffer",
+    name = "net_sniffer",
     version,
     author,
     about = "Modern Rust packet sniffer"

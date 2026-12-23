@@ -1,6 +1,6 @@
-# net_mdns Fuzz Targets
+# net_mdns fuzz targets
 
-[`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) harness for `record::merge_records_into` (`fuzz_merge_records_into` under `cfg(fuzzing)`), feeding parsed `dns_parser::Packet` frames into the tracked-instance accumulator.
+[`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) harness for `record::merge_records_into` (`fuzz_merge_records_into` under `cfg(fuzzing)`), feeding parsed `net_dns::Packet` frames into the tracked-instance accumulator.
 
 ## Run
 

@@ -16,7 +16,7 @@ const MAX_HEADER_LINES: u32 = 100;
 /// bytes by the same 2-byte length field RFC 1035 uses for TCP framing
 /// (DoH doesn't reuse that framing, but there's no reason a real answer
 /// would be larger).
-const MAX_BODY_LEN: usize = 65_535;
+pub(crate) const MAX_BODY_LEN: usize = 65_535;
 /// Most chunks read in a chunked-encoding body — bounds that loop the
 /// same way `MAX_HEADER_LINES` bounds the header one.
 const MAX_CHUNKS: u32 = 1024;
