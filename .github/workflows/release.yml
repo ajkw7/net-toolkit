@@ -50,7 +50,19 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libelf-dev zlib1g-dev libpcsclite-dev libdbus-1-dev pkg-config libudev-dev
+          sudo apt-get install -y libpcsclite-dev libdbus-1-dev pkg-config libudev-dev
+
+      - name: Install Aya eBPF toolchain
+        if: runner.os == 'Linux'
+        # The version is pinned in rust-toolchain.toml there.
+        working-directory: net_ssh_guard/ebpf
+        run: rustup toolchain install
+
+      - name: Install bpf-linker
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: bpf-linker@0.13.0
 
       - name: Build workspace examples
         run: cargo build --release --workspace --examples --locked
@@ -91,39 +103,61 @@ jobs:
           path: dist/net-toolkit-${{ inputs.tag }}-${{ matrix.target }}.${{ matrix.archive }}
           if-no-files-found: error
 
-  build-python:
-    name: Build rns_bridge
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - run: python -m pip install --upgrade pip build twine
-      - run: python -m build rns_bridge --outdir dist
-      - run: twine check dist/*
-      - uses: actions/upload-artifact@v7
-        with:
-          name: rns-bridge-dist
-          path: dist/*
-          if-no-files-found: error
-
   github-release:
     name: GitHub Release
-    needs: [build-rust, build-python]
+    needs: [build-rust]
     if: ${{ inputs.publish_release }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
+      - uses: actions/checkout@v7
+
       - uses: actions/download-artifact@v7
         with:
           path: artifacts
           merge-multiple: true
 
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: artifacts/${{ github.event.repository.name }}-${{ inputs.tag }}.cdx.json
+          upload-artifact: false
+
+      - name: Generate SPDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: artifacts/${{ github.event.repository.name }}-${{ inputs.tag }}.spdx.json
+          upload-artifact: false
+
       - name: Generate SHA256SUMS.txt
         working-directory: artifacts
-        run: sha256sum * > SHA256SUMS.txt
+        run: find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' ! -name '*.sigstore.json' -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS.txt
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign release artifacts with Cosign (keyless)
+        working-directory: artifacts
+        run: |
+          for f in *; do
+            [ -f "$f" ] || continue
+            [[ "$f" == *.sigstore.json ]] && continue
+            cosign sign-blob --yes --bundle "${f}.sigstore.json" "$f"
+          done
+
+      - name: Attest SLSA build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            artifacts/*
+            !artifacts/*.sigstore.json
 
       - uses: softprops/action-gh-release@v2
         with:

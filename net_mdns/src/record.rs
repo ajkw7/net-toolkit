@@ -3,18 +3,15 @@
 //! [`ServiceRecord`] for what [`crate::responder`] advertises), and the
 //! wire encoding/decoding underneath both.
 //!
-//! Decoding leans on `dns_parser` (already used by this workspace's
-//! `net_sniffer` for the same message format). Encoding is hand-rolled:
-//! `dns_parser`'s `Builder` only supports the question section, not
-//! resource records. A record's own NAME field (and a question's QNAME)
-//! is compressed against every name already written earlier in the same
-//! message (`NameCompressor`, RFC 1035 §4.1.4) — names embedded inside
+//! Decoding uses `net_dns`; encoding is hand-rolled here. A record's own
+//! NAME field (and a question's QNAME) is compressed against every name
+//! already written earlier in the same message (`NameCompressor`, RFC 1035 §4.1.4) — names embedded inside
 //! rdata (a PTR's or SRV's target) are not, staying self-contained via
 //! plain `write_name` instead. See `NameCompressor`'s doc for why.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use dns_parser::{Packet, RData, ResourceRecord};
+use net_dns::{Packet, RData, ResourceRecord};
 
 use crate::error::MdnsError;
 
@@ -357,7 +354,7 @@ pub(crate) fn encode_txt(entries: &[TxtEntry]) -> Result<Vec<u8>, MdnsError> {
 /// decodes to [`TxtEntry::flag`]; a single zero-length entry (the "no
 /// data" convention) decodes to an empty `Vec`, matching what
 /// `encode_txt(&[])` produces.
-fn decode_txt(record: &dns_parser::rdata::txt::Record) -> Vec<TxtEntry> {
+fn decode_txt(record: &net_dns::Txt) -> Vec<TxtEntry> {
     record
         .iter()
         .filter(|chunk| !chunk.is_empty())
@@ -436,7 +433,7 @@ pub(crate) fn build_response(record: &ServiceRecord, ttl_secs: u32) -> Result<Ve
 pub(crate) fn build_legacy_response(
     record: &ServiceRecord,
     id: u16,
-    questions: &[dns_parser::Question],
+    questions: &[net_dns::Question],
     ttl_secs: u32,
 ) -> Result<Vec<u8>, MdnsError> {
     build_response_inner(record, id, questions, ttl_secs.min(10), false)
@@ -445,7 +442,7 @@ pub(crate) fn build_legacy_response(
 fn build_response_inner(
     record: &ServiceRecord,
     id: u16,
-    questions: &[dns_parser::Question],
+    questions: &[net_dns::Question],
     ttl_secs: u32,
     cache_flush: bool,
 ) -> Result<Vec<u8>, MdnsError> {
@@ -475,8 +472,8 @@ fn build_response_inner(
     for q in questions {
         let qname = q.qname.to_string();
         names.write(&mut buf, &qname)?;
-        buf.extend_from_slice(&(q.qtype as u16).to_be_bytes());
-        buf.extend_from_slice(&(q.qclass as u16).to_be_bytes());
+        buf.extend_from_slice(&q.qtype.0.to_be_bytes());
+        buf.extend_from_slice(&q.qclass.0.to_be_bytes());
     }
 
     write_record(
@@ -792,7 +789,7 @@ fn push_unique_address(proposed: &mut Vec<ProposedRecord>, rrtype: u16, rdata: V
 /// nothing of ours to compare it against, so it can't join a tiebreak.
 pub(crate) fn proposed_record_from_rdata(rr: &ResourceRecord) -> Option<ProposedRecord> {
     let (rrtype, rdata) = match &rr.data {
-        RData::PTR(ptr) => (12u16, ptr_rdata(&ptr.0.to_string()).ok()?),
+        RData::PTR(ptr) => (12u16, ptr_rdata(&ptr.to_string()).ok()?),
         RData::SRV(srv) => {
             let mut rdata = Vec::new();
             rdata.extend_from_slice(&srv.priority.to_be_bytes());
@@ -815,13 +812,13 @@ pub(crate) fn proposed_record_from_rdata(rr: &ResourceRecord) -> Option<Proposed
             }
             (16u16, rdata)
         }
-        RData::A(a) => (1u16, a.0.octets().to_vec()),
-        RData::AAAA(aaaa) => (28u16, aaaa.0.octets().to_vec()),
+        RData::A(a) => (1u16, a.octets().to_vec()),
+        RData::AAAA(aaaa) => (28u16, aaaa.octets().to_vec()),
         _ => return None,
     };
     Some(ProposedRecord {
         rrtype,
-        rrclass: rr.cls as u16,
+        rrclass: rr.cls.0,
         ttl: rr.ttl,
         rdata,
     })
@@ -1103,7 +1100,7 @@ fn collect_records(
                 {
                     continue;
                 }
-                let display_name = ptr.0.to_string();
+                let display_name = ptr.to_string();
                 let key = normalize_name(&display_name);
                 if ttl == 0 {
                     if instances.contains_key(&key) {
@@ -1167,13 +1164,13 @@ fn collect_records(
                 addresses_v4
                     .entry(normalize_name(&name.to_string()))
                     .or_default()
-                    .push((a.0, ttl, *multicast_unique));
+                    .push((*a, ttl, *multicast_unique));
             }
             RData::AAAA(aaaa) => {
                 addresses_v6
                     .entry(normalize_name(&name.to_string()))
                     .or_default()
-                    .push((aaaa.0, ttl, *multicast_unique));
+                    .push((*aaaa, ttl, *multicast_unique));
             }
             _ => {}
         }
@@ -1325,11 +1322,10 @@ mod tests {
     }
 
     #[test]
-    fn write_name_round_trips_through_dns_parser() {
+    fn write_name_round_trips_through_net_dns() {
         let mut buf = Vec::new();
         write_name(&mut buf, "_ipp._tcp.local").unwrap();
-        buf.push(0); // pad so Name::scan has trailing bytes, like a real message
-        let name = dns_parser::Name::scan(&buf, &buf).unwrap();
+        let name = net_dns::Name::parse(&buf, 0).unwrap();
         assert_eq!(name.to_string(), "_ipp._tcp.local");
     }
 
@@ -1533,9 +1529,9 @@ mod tests {
         ];
         let encoded = encode_txt(&entries).unwrap();
 
-        // Decode via dns_parser's own public RData::parse, like a received packet would be.
-        let record = dns_parser::RData::parse(dns_parser::Type::TXT, &encoded, &encoded).unwrap();
-        let dns_parser::RData::TXT(txt) = record else {
+        // Decode via net_dns's RData::parse, like a received packet would be.
+        let record = net_dns::RData::parse(net_dns::Type::TXT, &encoded, 0, encoded.len()).unwrap();
+        let net_dns::RData::TXT(txt) = record else {
             unreachable!("RData::parse(Type::TXT, ..) always returns RData::TXT")
         };
         assert_eq!(decode_txt(&txt), entries);
@@ -1552,7 +1548,7 @@ mod tests {
             .first()
             .expect("questions.len() == 1, checked above");
         assert_eq!(question.qname.to_string(), "_ipp._tcp.local");
-        assert_eq!(question.qtype, dns_parser::QueryType::PTR);
+        assert_eq!(question.qtype, net_dns::Type::PTR);
     }
 
     #[test]
@@ -1566,7 +1562,7 @@ mod tests {
             .first()
             .expect("questions.len() == 1, checked above");
         assert_eq!(question.qname.to_string(), "My Printer._ipp._tcp.local");
-        assert_eq!(question.qtype, dns_parser::QueryType::All);
+        assert_eq!(question.qtype, net_dns::Type::ANY);
         assert!(packet.nameservers.is_empty());
     }
 
@@ -1703,7 +1699,7 @@ mod tests {
     }
 
     #[test]
-    fn build_response_round_trips_through_dns_parser_and_merge() {
+    fn build_response_round_trips_through_net_dns_and_merge() {
         let record = sample_record();
         let response = build_response(&record, OTHER_TTL_SECS).unwrap();
 
@@ -2069,6 +2065,27 @@ mod tests {
     }
 
     #[test]
+    fn a_response_with_an_unknown_record_type_is_still_merged() {
+        // An HTTPS record (type 65, RFC 9460) next to the usual ones.
+        let mut msg = build_response(&sample_record(), OTHER_TTL_SECS).unwrap();
+        msg.get_mut(10..12).unwrap().copy_from_slice(&[0, 1]); // ARCOUNT
+        write_record(
+            &mut msg,
+            &mut NameCompressor::new(),
+            "myhost.local",
+            65,
+            true,
+            HOST_TTL_SECS,
+            &[0, 1, 0],
+        )
+        .unwrap();
+        let pkt = Packet::parse(&msg).unwrap();
+        let mut instances = std::collections::HashMap::new();
+        merge_records_into(&mut instances, &mut std::collections::HashMap::new(), &pkt);
+        assert_eq!(instances.len(), 1);
+    }
+
+    #[test]
     fn instance_name_with_dot_is_encoded_as_single_label_per_rfc6763() {
         let mut record = sample_record();
         record.instance_name = "Node v1.2".to_string();
@@ -2077,7 +2094,7 @@ mod tests {
         assert_eq!(pkt.answers.len(), 4);
         assert!(matches!(
             &pkt.answers.first().unwrap().data,
-            RData::PTR(ptr) if ptr.0.to_string() == "Node v1.2._ipp._tcp.local"
+            RData::PTR(ptr) if ptr.to_string() == "Node v1.2._ipp._tcp.local"
         ));
     }
 

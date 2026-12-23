@@ -1,4 +1,4 @@
-# net_scanner Fuzz Targets
+# net_scanner fuzz targets
 
 [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) harness for the two raw reply parsers (exposed via `fuzz_parse_reply` under `cfg(fuzzing)`):
 

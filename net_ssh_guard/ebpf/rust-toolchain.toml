@@ -1,0 +1,6 @@
+# Building for the BPF target needs nightly (`-Z build-std`). Pinned so that a new
+# nightly can't break the build; ../build.rs and CI read the version from here.
+[toolchain]
+channel = "nightly-2026-12-26"
+profile = "minimal"
+components = ["rust-src"]

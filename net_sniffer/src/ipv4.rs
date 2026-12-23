@@ -1,21 +1,10 @@
-use std::{
-    net::{IpAddr, Ipv4Addr},
-    sync::Arc,
-};
+use std::net::{IpAddr, Ipv4Addr};
 
 use etherparse::{IpNumber, Ipv4HeaderSlice};
 
-use crate::{
-    cli::Args, flow::FlowTable, icmp, quic::QuicConnectionTracker, stats::Stats, tcp, udp,
-};
+use crate::{cli::Args, context::SniffContext, icmp, tcp, udp};
 
-pub fn handle_ipv4(
-    packet: &[u8],
-    args: &Args,
-    stats: &Arc<Stats>,
-    flows: &Arc<FlowTable>,
-    quic_tracker: &QuicConnectionTracker,
-) {
+pub fn handle_ipv4(packet: &[u8], args: &Args, ctx: &SniffContext) {
     let header = match Ipv4HeaderSlice::from_slice(packet) {
         Ok(h) => h,
         Err(_) => return,
@@ -48,7 +37,7 @@ pub fn handle_ipv4(
     let src = IpAddr::V4(Ipv4Addr::from(header.source()));
     let dst = IpAddr::V4(Ipv4Addr::from(header.destination()));
 
-    stats.ipv4();
+    ctx.stats.ipv4();
 
     if !args.host_allowed(src, dst) {
         return;
@@ -70,15 +59,15 @@ pub fn handle_ipv4(
 
     match header.protocol() {
         IpNumber::TCP => {
-            tcp::handle_tcp(src, dst, payload, args, stats, flows);
+            tcp::handle_tcp(src, dst, payload, args, ctx);
         }
 
         IpNumber::UDP => {
-            udp::handle_udp(src, dst, payload, args, stats, flows, quic_tracker);
+            udp::handle_udp(src, dst, payload, args, ctx);
         }
 
         IpNumber::ICMP => {
-            icmp::handle_icmp(src, dst, payload, args, stats, flows);
+            icmp::handle_icmp(src, dst, payload, args, &ctx.stats, &ctx.flows);
         }
 
         other => {

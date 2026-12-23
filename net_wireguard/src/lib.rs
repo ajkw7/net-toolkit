@@ -20,31 +20,27 @@
 //! the whitepaper's protocol in full. See the crate README's "Known
 //! gaps" for the specifics; the headline ones:
 //!
-//! - One live session per peer, not the "current + previous" pair a
-//!   full implementation keeps across a rekey.
-//! - Opportunistic rekeying only, not §6's full retry/keepalive timer
-//!   state machine.
-//! - `mac1` is always verified; the load-triggered rate limiter that
-//!   decides *when* to demand `mac2`/cookies isn't implemented (the
-//!   cookie mechanism itself — computing, encrypting, sending,
-//!   receiving — is, and tested).
-//! - IPv4 only.
+//! - DNS endpoint resolution and shell hooks from the full `wg-quick`
+//!   utility are not provided. [`config::parse_wg_quick`] parses the
+//!   interface and peer settings needed by this library.
+//! - TUN setup and live packet forwarding require OS privileges and
+//!   platform-specific drivers (including `wintun.dll` on Windows).
 //!
 //! # Quick start
 //!
 //! ```no_run
 //! use net_wireguard::{Device, KeyPair, Peer};
-//! use std::net::{Ipv4Addr, SocketAddr};
+//! use std::net::SocketAddr;
 //! use std::sync::Arc;
 //! use std::sync::atomic::AtomicBool;
 //!
 //! let local = KeyPair::generate();
-//! let mut device = Device::new(
+//! let mut device = Device::new_with_addresses(
 //!     local,
 //!     "0.0.0.0:51820".parse::<SocketAddr>()?,
 //!     "wg0",
-//!     Ipv4Addr::new(10, 0, 0, 2),
-//!     24,
+//!     &["10.0.0.2/24".parse()?, "fd00::2/64".parse()?],
+//!     1420,
 //! )?;
 //!
 //! let peer_public = [0u8; 32]; // the real peer's static public key
@@ -82,8 +78,10 @@ mod session;
 mod tun;
 
 pub mod cli;
+pub mod config;
 
+pub use config::{InterfaceConfig, PeerConfig, WgQuickConfig, parse_wg_quick};
 pub use device::Device;
 pub use error::WireGuardError;
 pub use keys::KeyPair;
-pub use peer::Peer;
+pub use peer::{Peer, PeerTickActions};

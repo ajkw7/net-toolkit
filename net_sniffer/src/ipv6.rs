@@ -1,23 +1,12 @@
-use std::{
-    net::{IpAddr, Ipv6Addr},
-    sync::Arc,
-};
+use std::net::{IpAddr, Ipv6Addr};
 
 use etherparse::{IpNumber, Ipv6Extensions, Ipv6HeaderSlice};
 
-use crate::{
-    cli::Args, flow::FlowTable, icmpv6, quic::QuicConnectionTracker, stats::Stats, tcp, udp,
-};
+use crate::{cli::Args, context::SniffContext, icmpv6, tcp, udp};
 
 /// Parses an IPv6 packet (unwrapping extension headers) and dispatches its
 /// payload to the matching transport handler.
-pub fn handle_ipv6(
-    packet: &[u8],
-    args: &Args,
-    stats: &Arc<Stats>,
-    flows: &Arc<FlowTable>,
-    quic_tracker: &QuicConnectionTracker,
-) {
+pub fn handle_ipv6(packet: &[u8], args: &Args, ctx: &SniffContext) {
     let header = match Ipv6HeaderSlice::from_slice(packet) {
         Ok(h) => h,
         Err(_) => return,
@@ -47,7 +36,7 @@ pub fn handle_ipv6(
     let src = IpAddr::V6(Ipv6Addr::from(header.source()));
     let dst = IpAddr::V6(Ipv6Addr::from(header.destination()));
 
-    stats.ipv6();
+    ctx.stats.ipv6();
 
     if !args.host_allowed(src, dst) {
         return;
@@ -83,15 +72,15 @@ pub fn handle_ipv6(
 
     match next_header {
         IpNumber::TCP => {
-            tcp::handle_tcp(src, dst, payload, args, stats, flows);
+            tcp::handle_tcp(src, dst, payload, args, ctx);
         }
 
         IpNumber::UDP => {
-            udp::handle_udp(src, dst, payload, args, stats, flows, quic_tracker);
+            udp::handle_udp(src, dst, payload, args, ctx);
         }
 
         IpNumber::IPV6_ICMP => {
-            icmpv6::handle_icmpv6(src, dst, payload, args, stats, flows);
+            icmpv6::handle_icmpv6(src, dst, payload, args, &ctx.stats, &ctx.flows);
         }
 
         proto => {
@@ -156,32 +145,22 @@ mod tests {
 
     #[test]
     fn plain_udp_reaches_udp_dispatch() {
-        let stats = Arc::new(Stats::new());
-        let flows = Arc::new(FlowTable::new());
-        let quic_tracker = QuicConnectionTracker::new();
+        let ctx = SniffContext::new();
         let args = test_args();
 
-        handle_ipv6(
-            &ipv6_udp_packet(false),
-            &args,
-            &stats,
-            &flows,
-            &quic_tracker,
-        );
+        handle_ipv6(&ipv6_udp_packet(false), &args, &ctx);
 
-        assert_eq!(stats.udp_count(), 1);
+        assert_eq!(ctx.stats.udp_count(), 1);
     }
 
     #[test]
     fn udp_behind_a_hop_by_hop_header_still_reaches_udp_dispatch() {
-        let stats = Arc::new(Stats::new());
-        let flows = Arc::new(FlowTable::new());
-        let quic_tracker = QuicConnectionTracker::new();
+        let ctx = SniffContext::new();
         let args = test_args();
 
-        handle_ipv6(&ipv6_udp_packet(true), &args, &stats, &flows, &quic_tracker);
+        handle_ipv6(&ipv6_udp_packet(true), &args, &ctx);
 
-        assert_eq!(stats.udp_count(), 1);
+        assert_eq!(ctx.stats.udp_count(), 1);
     }
 
     /// An IPv6 packet with a Fragment extension header (RFC 8200 §4.5):
@@ -211,9 +190,7 @@ mod tests {
 
     #[test]
     fn first_ipv6_fragment_still_reaches_udp_dispatch() {
-        let stats = Arc::new(Stats::new());
-        let flows = Arc::new(FlowTable::new());
-        let quic_tracker = QuicConnectionTracker::new();
+        let ctx = SniffContext::new();
         let args = test_args();
 
         let udp_payload = b"hi";
@@ -227,16 +204,10 @@ mod tests {
 
         // offset=0, more_fragments=true: the first of several fragments,
         // which per RFC 8200 always carries the complete transport header.
-        handle_ipv6(
-            &ipv6_fragment_packet(0, true, &udp_header),
-            &args,
-            &stats,
-            &flows,
-            &quic_tracker,
-        );
+        handle_ipv6(&ipv6_fragment_packet(0, true, &udp_header), &args, &ctx);
 
         assert_eq!(
-            stats.udp_count(),
+            ctx.stats.udp_count(),
             1,
             "the first fragment carries a real UDP header and must be dissected"
         );
@@ -244,21 +215,13 @@ mod tests {
 
     #[test]
     fn continuation_ipv6_fragment_is_not_dissected_as_udp() {
-        let stats = Arc::new(Stats::new());
-        let flows = Arc::new(FlowTable::new());
-        let quic_tracker = QuicConnectionTracker::new();
+        let ctx = SniffContext::new();
         let args = test_args();
 
         // offset=1 (8 bytes in): a continuation fragment carrying raw
         // payload bytes, not a UDP header — must not be dissected as one.
-        handle_ipv6(
-            &ipv6_fragment_packet(1, false, &[0u8; 8]),
-            &args,
-            &stats,
-            &flows,
-            &quic_tracker,
-        );
+        handle_ipv6(&ipv6_fragment_packet(1, false, &[0u8; 8]), &args, &ctx);
 
-        assert_eq!(stats.udp_count(), 0);
+        assert_eq!(ctx.stats.udp_count(), 0);
     }
 }

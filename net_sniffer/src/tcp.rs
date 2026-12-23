@@ -1,25 +1,17 @@
-use std::{net::IpAddr, sync::Arc};
+use std::net::IpAddr;
 
 use etherparse::TcpHeaderSlice;
 
 use crate::{
     cli::{Args, ProtocolFilter},
     colors,
-    flow::{FlowKey, FlowTable, Protocol},
-    http,
-    stats::Stats,
-    tls, util,
+    context::SniffContext,
+    flow::{FlowKey, Protocol},
+    http, tls, util,
 };
 
 /// Parses a TCP segment, logs it (or hands off to HTTP/TLS dissection), and updates flow tracking.
-pub fn handle_tcp(
-    src: IpAddr,
-    dst: IpAddr,
-    packet: &[u8],
-    args: &Args,
-    stats: &Arc<Stats>,
-    flows: &Arc<FlowTable>,
-) {
+pub fn handle_tcp(src: IpAddr, dst: IpAddr, packet: &[u8], args: &Args, ctx: &SniffContext) {
     if !args.protocol_enabled(&ProtocolFilter::Tcp)
         && !args.protocol_enabled(&ProtocolFilter::Http)
         && !args.protocol_enabled(&ProtocolFilter::Tls)
@@ -49,11 +41,12 @@ pub fn handle_tcp(
         return;
     }
 
-    if dispatch_specific_protocol(src, dst, sport, dport, payload, args, stats) {
-        stats.tcp();
-        flows.update(
+    if dispatch_specific_protocol(src, dst, sport, dport, payload, args, ctx) {
+        ctx.stats.tcp();
+        ctx.flows.update_with_dns(
             FlowKey::new(Protocol::Tcp, src, Some(sport), dst, Some(dport)),
             payload.len(),
+            &ctx.dns_cache,
         );
         if args.hex && !payload.is_empty() {
             util::hex_dump(payload, args.hex_limit);
@@ -66,10 +59,11 @@ pub fn handle_tcp(
         return;
     }
 
-    stats.tcp();
-    flows.update(
+    ctx.stats.tcp();
+    ctx.flows.update_with_dns(
         FlowKey::new(Protocol::Tcp, src, Some(sport), dst, Some(dport)),
         payload.len(),
+        &ctx.dns_cache,
     );
 
     // Ignore pure ACK packets unless verbose
@@ -120,15 +114,17 @@ fn dispatch_specific_protocol(
     dport: u16,
     payload: &[u8],
     args: &Args,
-    stats: &Arc<Stats>,
+    ctx: &SniffContext,
 ) -> bool {
     let is_http = sport == 80 || dport == 80 || sport == 8080 || dport == 8080;
-    if is_http && http::handle_http(src, dst, sport, dport, payload, args, stats) {
+    if is_http && http::handle_http(src, dst, sport, dport, payload, args, &ctx.stats) {
         return true;
     }
 
-    let is_tls = sport == 443 || dport == 443;
-    is_tls && tls::handle_tls(src, dst, sport, dport, payload, args, stats)
+    let is_tls_port = matches!(sport, 443 | 853 | 8443 | 993 | 995 | 465)
+        || matches!(dport, 443 | 853 | 8443 | 993 | 995 | 465);
+    let is_tls = is_tls_port || tls::is_tls_handshake_prefix(payload);
+    is_tls && tls::handle_tls(src, dst, sport, dport, payload, args, ctx)
 }
 
 fn tcp_flags_byte(tcp: &TcpHeaderSlice) -> u8 {

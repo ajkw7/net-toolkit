@@ -13,9 +13,23 @@ categories = ["network-programming"]
 [lints]
 workspace = true
 
+[features]
+default = []
+webpki-roots = ["dep:webpki-roots"]
+
 [dependencies]
+bytes = "1"
 clap = { workspace = true }
-dns-parser = { workspace = true }
+h2 = "0.4"
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+http = "1"
+net_dns = { workspace = true }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+ring = "0.17"
 rustls = { version = "0.23.43", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 thiserror = { workspace = true }
-webpki-roots = "1.0.9"
+tokio = { workspace = true, features = ["net", "time", "io-util", "rt", "sync"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = { version = "1.0.12", optional = true }

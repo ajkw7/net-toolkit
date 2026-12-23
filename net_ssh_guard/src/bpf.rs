@@ -1,11 +1,10 @@
-//! Loads and drives the ssh_monitor.bpf.c XDP program via libbpf-rs: attaches
-//! it to a network interface, pushes port/window config into config_map,
-//! polls ip_map for attempt counts, and can push manual bans into banned_map.
+//! Loads and drives the `net_ssh_guard_ebpf` XDP program via Aya: attaches
+//! it to a network interface, pushes port/window config into `CONFIG_MAP`,
+//! polls `IP_MAP` for attempt counts, and pushes manual bans into `BANNED_MAP`.
 //!
-//! Zero hand-written `unsafe`. libbpf-rs's map API works over raw &[u8]
-//! key/value slices, so every struct below is packed/unpacked by hand with
-//! slice indexing and to/from_ne_bytes, matching ssh_monitor.bpf.c's C
-//! structs exactly.
+//! Zero `unsafe`: Aya's typed map API accepts `[u8; 16]`, `[u8; 48]`, and `u8`
+//! directly (all implement `aya::Pod`), while `net_ssh_guard_ebpf_common`
+//! provides the ABI-verified structs and serialization helpers.
 //!
 //! XDP/eBPF is Linux-only, so the real implementation (`linux` module) only
 //! compiles there; `other` stands in elsewhere with the same
@@ -18,82 +17,108 @@ pub use linux::*;
 #[cfg(not(target_os = "linux"))]
 pub use other::*;
 
-#[cfg(target_os = "linux")]
-mod linux {
-    // Opening/loading/attaching the compiled skeleton is unavoidably
-    // `unsafe` (raw libbpf C pointers) and regenerated on every build, so
-    // it can't be hand-edited — see bpf-sys/Cargo.toml for why that lives
-    // in its own crate instead of needing an `unsafe_code` exception here.
-    use net_ssh_guard_bpf_sys::*;
+use ipnetwork::IpNetwork;
+use std::time::Duration;
 
-    use anyhow::{Context, Result, bail};
-    use libbpf_rs::{
-        MapCore, MapFlags,
-        skel::{OpenSkel, SkelBuilder},
+/// Connection attempts of one source as counted in the kernel, see
+/// [`SshGuardBpf::poll_sources`].
+#[derive(Debug, Clone, Copy)]
+pub struct SourceAttempts {
+    /// An IPv4 address (`/32`), or the IPv6 network that is counted as one.
+    pub source: IpNetwork,
+    /// SYN count observed for this source.
+    pub count: u64,
+    /// Time since boot this entry was last updated, per `bpf_ktime_get_ns()`.
+    pub last_seen: Duration,
+}
+
+/// Runtime configuration pushed into `CONFIG_MAP`. `ports` empty falls back to
+/// `DEFAULT_SSH_PORT` in `net_ssh_guard_ebpf_common`. Whether to ban on the
+/// resulting counts is decided in userspace (see `guard.rs`), not in kernel.
+pub struct GuardSettings {
+    /// TCP destination ports to monitor.
+    pub ports: Vec<u16>,
+    /// Sliding window the SYN counter is measured over.
+    pub window: Duration,
+}
+
+/// One connection-attempt count as read back from the kernel.
+#[derive(Debug, Clone, Copy)]
+pub struct AttemptInfo {
+    /// Offending source address.
+    pub source: std::net::Ipv4Addr,
+    /// SYN count observed for this source.
+    pub count: u64,
+    /// Time since boot this entry was last updated, per `bpf_ktime_get_ns()`.
+    pub last_seen: Duration,
+}
+
+#[cfg(any(target_os = "linux", test))]
+mod codec {
+    use super::GuardSettings;
+    use anyhow::{Result, bail};
+    use ipnetwork::{IpNetwork, Ipv6Network};
+    use net_ssh_guard_ebpf_common::{
+        AttemptInfo as RawAttemptInfo, GuardConfig, IpKey, MAX_MONITORED_PORTS,
     };
-    use nix::net::if_::if_nametoindex;
-    use std::net::Ipv4Addr;
-    use std::time::Duration;
+    use std::net::{IpAddr, Ipv6Addr};
 
-    // `pub(crate)` (rather than private) so config.rs's MAX_XDP_PORTS can
-    // assert equality with this at compile time instead of the two
-    // constants only being kept in sync by comment convention.
-    pub(crate) const MAX_MONITORED_PORTS: usize = 16; // must match MAX_MONITORED_PORTS in ssh_monitor.bpf.c
-
-    /// Mirrors `struct ip_key` in ssh_monitor.bpf.c: an IPv4 address stored
-    /// in IPv4-mapped-IPv6 form (bytes 10-11 = 0xff, 0xff; bytes 12-15 =
-    /// the address). 16 bytes total, matching `__u8 addr[16]`.
-    fn ip_key_bytes(ip: Ipv4Addr) -> [u8; 16] {
-        let mut key = [0u8; 16];
-        key[10] = 0xff;
-        key[11] = 0xff;
-        key[12..16].copy_from_slice(&ip.octets());
-        key
-    }
-
-    fn ip_from_key_bytes(bytes: &[u8]) -> Option<Ipv4Addr> {
-        let bytes: &[u8; 16] = bytes.try_into().ok()?;
-        if bytes[10] != 0xff || bytes[11] != 0xff {
-            return None; // not our IPv4-mapped form (or a malformed/foreign key)
+    /// Mirrors `IpKey` in `net_ssh_guard_ebpf_common`: an IPv6 address, or an
+    /// IPv4 one in IPv4-mapped-IPv6 form.
+    pub(super) fn ip_key_bytes(ip: IpAddr) -> [u8; 16] {
+        match ip {
+            IpAddr::V4(ip) => IpKey::from_ipv4_octets(ip.octets()).addr,
+            IpAddr::V6(ip) => ip.octets(),
         }
-        Some(Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15]))
     }
 
-    /// One connection-attempt count as read back from the kernel.
-    #[derive(Debug, Clone, Copy)]
-    pub struct AttemptInfo {
-        /// Offending source address.
-        pub source: Ipv4Addr,
-        /// SYN count observed for this source.
-        pub count: u64,
-        /// Time since boot this entry was last updated, per `bpf_ktime_get_ns()`.
-        pub last_seen: Duration,
+    /// The source an `IP_MAP` key stands for, if IPv6 is counted by
+    /// `ipv6_prefix`.
+    pub(super) fn source_from_key_bytes(bytes: &[u8; 16], ipv6_prefix: u8) -> Option<IpNetwork> {
+        match Ipv6Addr::from(*bytes).to_canonical() {
+            ip @ IpAddr::V4(_) => Some(ip.into()),
+            ip @ IpAddr::V6(_) => IpNetwork::new(ip, ipv6_prefix).ok(),
+        }
     }
 
-    /// Mirrors `struct attempt_info { __u64 count; __u64 last_seen_ns; }` —
-    /// 16 bytes, two little-endian u64s back to back, no padding.
-    fn decode_attempt_info(bytes: &[u8]) -> Option<(u64, u64)> {
-        let bytes: &[u8; 16] = bytes.try_into().ok()?;
-        let count = u64::from_ne_bytes(bytes[0..8].try_into().ok()?);
-        let last_seen_ns = u64::from_ne_bytes(bytes[8..16].try_into().ok()?);
-        Some((count, last_seen_ns))
+    /// The `BANNED_MAP` key and value for `network`: its base address, and its
+    /// prefix length (128 for a single IPv4 address). `None` if the kernel
+    /// program can't match it, as it only looks up single addresses and whole
+    /// `ipv6_prefix` networks.
+    pub(super) fn ban_entry(network: &IpNetwork, ipv6_prefix: u8) -> Option<([u8; 16], u8)> {
+        let prefix = match network {
+            IpNetwork::V4(v4) if v4.prefix() == 32 => 128,
+            IpNetwork::V6(v6) if v6.prefix() == 128 || v6.prefix() == ipv6_prefix => v6.prefix(),
+            _ => return None,
+        };
+        Some((ip_key_bytes(network.network()), prefix))
     }
 
-    /// Runtime configuration pushed into config_map. `ports` empty falls
-    /// back to the compiled-in DEFAULT_SSH_PORT in the C code. Whether to
-    /// ban on the resulting counts is decided in Rust (see `guard.rs`'s
-    /// use of `poll_attempts`), not by the kernel program.
-    pub struct GuardSettings {
-        /// TCP destination ports to monitor.
-        pub ports: Vec<u16>,
-        /// Sliding window the SYN counter is measured over.
-        pub window: Duration,
+    /// The `IP_MAP` key that attempts from `network` are counted under.
+    pub(super) fn counter_key(network: &IpNetwork, ipv6_prefix: u8) -> [u8; 16] {
+        let base = match network {
+            IpNetwork::V6(v6) if v6.prefix() > ipv6_prefix => {
+                Ipv6Network::new(v6.ip(), ipv6_prefix).map_or(v6.ip(), |net| net.network())
+            }
+            _ => return ip_key_bytes(network.network()),
+        };
+        ip_key_bytes(base.into())
     }
 
-    /// Mirrors `struct guard_config`: 8-byte `window_ns`, 32-byte `ports`,
-    /// 1-byte `port_count`, 7-byte `reserved`; 48 bytes total (statically
-    /// asserted C-side).
-    fn encode_guard_config(settings: &GuardSettings) -> Result<Vec<u8>> {
+    /// Decodes a raw `AttemptInfo` value from `IP_MAP`.
+    pub(super) fn decode_attempt_info(bytes: [u8; 16]) -> Option<(u64, u64)> {
+        let info = RawAttemptInfo::from_ne_bytes(bytes)?;
+        Some((info.count, info.last_seen_ns))
+    }
+
+    /// Encodes `settings` and `ipv6_prefix` into the 48-byte `GuardConfig` ABI.
+    pub(super) fn encode_guard_config(
+        settings: &GuardSettings,
+        ipv6_prefix: u8,
+    ) -> Result<[u8; 48]> {
+        if !(1..=128).contains(&ipv6_prefix) {
+            bail!("IPv6 prefix length must be 1-128, got {ipv6_prefix}");
+        }
         if settings.ports.len() > MAX_MONITORED_PORTS {
             bail!(
                 "only {MAX_MONITORED_PORTS} ports fit in guard_config; got {}",
@@ -105,145 +130,231 @@ mod linux {
             anyhow::anyhow!("xdp window {:?} overflows u64 nanoseconds", settings.window)
         })?;
 
-        let mut buf = Vec::with_capacity(48);
-
-        buf.extend_from_slice(&window_ns.to_ne_bytes());
-
         let mut ports = [0u16; MAX_MONITORED_PORTS];
-        ports
-            .get_mut(..settings.ports.len())
-            .expect("checked against MAX_MONITORED_PORTS above")
-            .copy_from_slice(&settings.ports);
-
-        for port in ports {
-            buf.extend_from_slice(&port.to_ne_bytes());
+        if let Some(dst) = ports.get_mut(..settings.ports.len()) {
+            dst.copy_from_slice(&settings.ports);
         }
 
-        buf.push(settings.ports.len() as u8);
+        let cfg = GuardConfig {
+            window_ns,
+            ports,
+            port_count: settings.ports.len() as u8,
+            ipv6_prefix,
+            reserved: [0u8; 6],
+        };
+        Ok(cfg.to_ne_bytes())
+    }
+}
 
-        buf.extend_from_slice(&[0u8; 7]);
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::codec::{
+        ban_entry, counter_key, decode_attempt_info, encode_guard_config, ip_key_bytes,
+        source_from_key_bytes,
+    };
+    use super::{AttemptInfo, GuardSettings, SourceAttempts};
+    use anyhow::{Context, Result};
+    use aya::{
+        Ebpf, include_bytes_aligned,
+        maps::{Array, HashMap, MapError},
+        programs::{Xdp, XdpMode},
+    };
+    use ipnetwork::IpNetwork;
+    use net_ssh_guard_ebpf_common::DEFAULT_IPV6_PREFIX;
+    use std::ffi::CString;
+    use std::io::ErrorKind;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::time::Duration;
 
-        debug_assert_eq!(buf.len(), 48);
-
-        Ok(buf)
+    fn is_not_found(err: &MapError) -> bool {
+        match err {
+            MapError::KeyNotFound | MapError::ElementNotFound => true,
+            MapError::SyscallError(sys) => sys.io_error.kind() == ErrorKind::NotFound,
+            _ => false,
+        }
     }
 
-    /// Array map key is a plain u32 index; config_map has one entry at 0.
-    fn u32_key_bytes(index: u32) -> [u8; 4] {
-        index.to_ne_bytes()
-    }
-
-    /// A loaded and XDP-attached `ssh_monitor.bpf.c`, ready to be
+    /// A loaded and XDP-attached `net_ssh_guard_ebpf` program, ready to be
     /// configured and polled. Detaches on drop.
-    pub struct SshGuardBpf<'obj> {
-        skel: SshMonitorSkel<'obj>,
-        _link: libbpf_rs::Link,
+    pub struct SshGuardBpf {
+        ebpf: Ebpf,
+        ipv6_prefix: u8,
     }
 
-    impl SshGuardBpf<'static> {
-        /// Loads `object_path` (the output of compiling ssh_monitor.bpf.c)
-        /// and attaches its XDP program to `interface` (e.g. "eth0").
-        /// Requires root / CAP_BPF and CAP_NET_ADMIN.
-        ///
-        /// The skeleton's `open_object` is deliberately leaked (rather than
-        /// stored in `Self`) so the returned handle is self-contained with
-        /// a `'static` lifetime — libbpf-rs otherwise ties the skeleton's
-        /// lifetime to wherever the caller happens to keep that value.
+    impl SshGuardBpf {
+        /// Loads the embedded Aya eBPF object and attaches its XDP program to
+        /// `interface` (e.g. `"eth0"`). Requires root / `CAP_BPF` and
+        /// `CAP_NET_ADMIN`.
         pub fn load_and_attach(interface: &str) -> Result<Self> {
-            let ifindex = if_nametoindex(interface)
-                .with_context(|| format!("resolving interface '{interface}'"))?;
+            let iface = CString::new(interface)
+                .with_context(|| format!("invalid interface name '{interface}'"))?;
 
-            let open_object = Box::leak(Box::new(std::mem::MaybeUninit::uninit()));
+            let mut ebpf = Ebpf::load(include_bytes_aligned!(concat!(
+                env!("OUT_DIR"),
+                "/net_ssh_guard_ebpf"
+            )))
+            .context("loading Aya eBPF object")?;
 
-            let open_skel = SshMonitorSkelBuilder::default()
-                .open(open_object)
-                .context("opening BPF skeleton")?;
+            let program: &mut Xdp = ebpf
+                .program_mut("xdp_ssh_filter")
+                .context("missing xdp_ssh_filter program in eBPF object")?
+                .try_into()
+                .context("xdp_ssh_filter is not an XDP program")?;
 
-            let skel = open_skel.load().context("loading BPF program")?;
+            program.load().context("loading XDP program")?;
+            program
+                .attach(iface.as_c_str(), XdpMode::Default)
+                .or_else(|_| program.attach(iface.as_c_str(), XdpMode::Skb))
+                .with_context(|| format!("attaching XDP program to '{interface}'"))?;
 
-            let link = skel
-                .progs
-                .xdp_ssh_filter
-                .attach_xdp(ifindex as i32)
-                .context("attaching XDP program")?;
-
-            Ok(Self { skel, _link: link })
+            Ok(Self {
+                ebpf,
+                ipv6_prefix: DEFAULT_IPV6_PREFIX,
+            })
         }
-    }
 
-    impl<'obj> SshGuardBpf<'obj> {
-        /// Pushes port/window config into config_map. Safe to
-        /// call repeatedly (e.g. on config file reload) — takes effect on
-        /// the very next packet, no reattach needed.
+        /// Pushes port/window config into `CONFIG_MAP`. Safe to call repeatedly
+        /// (e.g. on config file reload) — takes effect on the very next packet,
+        /// no reattach needed. IPv6 is counted by `/64`; see
+        /// [`SshGuardBpf::apply_settings_with_ipv6_prefix`].
         pub fn apply_settings(&mut self, settings: &GuardSettings) -> Result<()> {
-            let value = encode_guard_config(settings)?;
-            let map = &mut self.skel.maps.config_map;
-            map.update(&u32_key_bytes(0), &value, MapFlags::ANY)
-                .context("writing guard config")?;
+            self.apply_settings_with_ipv6_prefix(settings, DEFAULT_IPV6_PREFIX)
+        }
+
+        /// [`SshGuardBpf::apply_settings`], counting IPv6 sources by networks
+        /// of `ipv6_prefix` bits. Earlier bans of networks of another size no
+        /// longer match.
+        pub fn apply_settings_with_ipv6_prefix(
+            &mut self,
+            settings: &GuardSettings,
+            ipv6_prefix: u8,
+        ) -> Result<()> {
+            let value = encode_guard_config(settings, ipv6_prefix)?;
+            let map = self
+                .ebpf
+                .map_mut("CONFIG_MAP")
+                .context("missing CONFIG_MAP")?;
+            let mut config: Array<_, [u8; 48]> =
+                Array::try_from(map).context("opening CONFIG_MAP")?;
+            config.set(0, &value, 0).context("writing guard config")?;
+            self.ipv6_prefix = ipv6_prefix;
             Ok(())
         }
 
-        /// Manually bans an IP — for signals other than the in-kernel
-        /// SYN-flood counter, e.g. parser.rs matching repeated auth
-        /// failures in sshd's own logs.
+        /// [`SshGuardBpf::ban_network`] for one IPv4 address.
         pub fn ban_ip(&mut self, ip: Ipv4Addr) -> Result<()> {
-            let map = &mut self.skel.maps.banned_map;
-            map.update(&ip_key_bytes(ip), &[1u8], MapFlags::ANY)
-                .context("writing ban")?;
+            self.ban_network(&IpAddr::V4(ip).into())
+        }
+
+        /// Manually bans a source — for signals other than the in-kernel
+        /// SYN-flood counter, e.g. `parser.rs` matching repeated auth failures
+        /// in sshd's own logs. Fails unless `network` is a single address or an
+        /// IPv6 network of the size that IPv6 is counted by.
+        pub fn ban_network(&mut self, network: &IpNetwork) -> Result<()> {
+            let (key, prefix) = ban_entry(network, self.ipv6_prefix)
+                .with_context(|| format!("the eBPF program can't match {network}"))?;
+            let map = self
+                .ebpf
+                .map_mut("BANNED_MAP")
+                .context("missing BANNED_MAP")?;
+            let mut banned: HashMap<_, [u8; 16], u8> =
+                HashMap::try_from(map).context("opening BANNED_MAP")?;
+            banned.insert(&key, &prefix, 0).context("writing ban")?;
             Ok(())
         }
 
-        /// Reverses [`SshGuardBpf::ban_ip`]: clears the ban and resets the
-        /// SYN counter so the source isn't immediately re-banned.
+        /// [`SshGuardBpf::unban_network`] for one IPv4 address.
         pub fn unban_ip(&mut self, ip: Ipv4Addr) -> Result<()> {
-            let key = ip_key_bytes(ip);
+            self.unban_network(&IpAddr::V4(ip).into())
+        }
 
-            // `banned_map` is LRU; eviction may have already removed this
-            // entry by the time this runs — not a failure.
-            match self.skel.maps.banned_map.delete(&key) {
-                Ok(()) => {}
-                Err(err) if err.kind() == libbpf_rs::ErrorKind::NotFound => {}
-                Err(err) => return Err(err).context("removing ban"),
+        /// Reverses [`SshGuardBpf::ban_network`]: clears the ban and resets the
+        /// SYN counter so the source isn't immediately re-banned.
+        pub fn unban_network(&mut self, network: &IpNetwork) -> Result<()> {
+            // `BANNED_MAP` is LRU; eviction may have already removed this entry
+            // by the time this runs — not a failure.
+            if let Some((key, _)) = ban_entry(network, self.ipv6_prefix) {
+                let map = self
+                    .ebpf
+                    .map_mut("BANNED_MAP")
+                    .context("missing BANNED_MAP")?;
+                let mut banned: HashMap<_, [u8; 16], u8> =
+                    HashMap::try_from(map).context("opening BANNED_MAP")?;
+                match banned.remove(&key) {
+                    Ok(()) => {}
+                    Err(err) if is_not_found(&err) => {}
+                    Err(err) => return Err(err).context("removing ban"),
+                }
             }
 
             // Otherwise the SYN counter stays frozen at/above threshold, and
             // the first post-unban SYN re-crosses it and re-bans immediately.
-            match self.skel.maps.ip_map.delete(&key) {
-                Ok(()) => {}
-                Err(err) if err.kind() == libbpf_rs::ErrorKind::NotFound => {}
-                Err(err) => return Err(err).context("clearing SYN counter"),
+            self.reset_attempts(network)
+        }
+
+        /// Resets the SYN counter of a source, leaving any ban in place.
+        pub fn reset_attempts(&mut self, network: &IpNetwork) -> Result<()> {
+            let key = counter_key(network, self.ipv6_prefix);
+            let map = self.ebpf.map_mut("IP_MAP").context("missing IP_MAP")?;
+            let mut counters: HashMap<_, [u8; 16], [u8; 16]> =
+                HashMap::try_from(map).context("opening IP_MAP")?;
+            match counters.remove(&key) {
+                Ok(()) => Ok(()),
+                Err(err) if is_not_found(&err) => Ok(()),
+                Err(err) => Err(err).context("clearing SYN counter"),
             }
-
-            Ok(())
         }
 
-        /// Whether `ip` currently has an entry in `banned_map`.
+        /// Whether `ip` currently has an entry in `BANNED_MAP`.
         pub fn is_banned(&mut self, ip: Ipv4Addr) -> Result<bool> {
-            let map = &mut self.skel.maps.banned_map;
-
-            Ok(map.lookup(&ip_key_bytes(ip), MapFlags::ANY)?.is_some())
+            let map = self.ebpf.map("BANNED_MAP").context("missing BANNED_MAP")?;
+            let banned: HashMap<_, [u8; 16], u8> =
+                HashMap::try_from(map).context("opening BANNED_MAP")?;
+            match banned.get(&ip_key_bytes(ip.into()), 0) {
+                Ok(_) => Ok(true),
+                Err(err) if is_not_found(&err) => Ok(false),
+                Err(err) => Err(err).context("looking up ban"),
+            }
         }
 
-        /// Snapshots every source IP currently tracked in ip_map. Polled by
-        /// `guard::run` to drive userspace SYN-flood auto-ban decisions.
+        /// The IPv4 part of [`SshGuardBpf::poll_sources`].
         pub fn poll_attempts(&self) -> Result<Vec<AttemptInfo>> {
-            let map = &self.skel.maps.ip_map;
+            let sources = self.poll_sources()?;
+            Ok(sources
+                .into_iter()
+                .filter_map(|info| match info.source {
+                    IpNetwork::V4(source) => Some(AttemptInfo {
+                        source: source.ip(),
+                        count: info.count,
+                        last_seen: info.last_seen,
+                    }),
+                    IpNetwork::V6(_) => None,
+                })
+                .collect())
+        }
+
+        /// Snapshots every source currently tracked in `IP_MAP`. Polled by
+        /// `guard::run` to drive userspace SYN-flood auto-ban decisions.
+        pub fn poll_sources(&self) -> Result<Vec<SourceAttempts>> {
+            let map = self.ebpf.map("IP_MAP").context("missing IP_MAP")?;
+            let counters: HashMap<_, [u8; 16], [u8; 16]> =
+                HashMap::try_from(map).context("opening IP_MAP")?;
 
             let mut out = Vec::new();
-            for key in map.keys() {
-                let Some(source) = ip_from_key_bytes(&key) else {
+            for entry in counters.iter() {
+                let (key, value) = match entry {
+                    Ok(pair) => pair,
+                    Err(err) if is_not_found(&err) => continue,
+                    Err(err) => return Err(err).context("reading IP_MAP entry"),
+                };
+                let Some(source) = source_from_key_bytes(&key, self.ipv6_prefix) else {
+                    continue;
+                };
+                let Some((count, last_seen_ns)) = decode_attempt_info(value) else {
                     continue;
                 };
 
-                let Some(value) = map.lookup(&key, MapFlags::ANY)? else {
-                    continue;
-                };
-
-                let Some((count, last_seen_ns)) = decode_attempt_info(&value) else {
-                    continue;
-                };
-
-                out.push(AttemptInfo {
+                out.push(SourceAttempts {
                     source,
                     count,
                     last_seen: Duration::from_nanos(last_seen_ns),
@@ -252,85 +363,59 @@ mod linux {
             Ok(out)
         }
     }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn ip_key_roundtrips() {
-            let ip: Ipv4Addr = "203.0.113.7".parse().unwrap();
-            let bytes = ip_key_bytes(ip);
-            assert_eq!(ip_from_key_bytes(&bytes), Some(ip));
-        }
-
-        #[test]
-        fn attempt_info_roundtrips() {
-            let mut buf = Vec::new();
-            buf.extend_from_slice(&42u64.to_ne_bytes());
-            buf.extend_from_slice(&999u64.to_ne_bytes());
-            assert_eq!(decode_attempt_info(&buf), Some((42, 999)));
-        }
-
-        #[test]
-        fn guard_config_rejects_too_many_ports() {
-            let settings = GuardSettings {
-                ports: vec![0; MAX_MONITORED_PORTS + 1],
-                window: Duration::from_secs(10),
-            };
-            assert!(encode_guard_config(&settings).is_err());
-        }
-    }
 }
 
 #[cfg(not(target_os = "linux"))]
 mod other {
+    use super::{AttemptInfo, GuardSettings, SourceAttempts};
     use anyhow::{Result, bail};
-    use std::time::Duration;
+    use ipnetwork::IpNetwork;
 
-    /// Mirrors the real, Linux-only `GuardSettings` so guard.rs can build
-    /// and pass one unconditionally on every platform.
-    pub struct GuardSettings {
-        /// TCP destination ports to monitor.
-        pub ports: Vec<u16>,
-        /// Sliding window the SYN counter is measured over.
-        pub window: Duration,
-    }
+    /// Stands in for the real, Linux-only `SshGuardBpf` so `guard.rs` can call
+    /// `load_and_attach` unconditionally on any platform, getting a clear
+    /// runtime error instead of a missing-symbol compile failure.
+    pub struct SshGuardBpf(());
 
-    /// One connection-attempt count, mirroring the real, Linux-only type.
-    pub struct AttemptInfo {
-        /// Offending source address.
-        pub source: std::net::Ipv4Addr,
-        /// SYN count observed for this source.
-        pub count: u64,
-        /// Time since boot this entry was last updated.
-        pub last_seen: Duration,
-    }
-
-    /// Stands in for the real, Linux-only `SshGuardBpf` so guard.rs can
-    /// call `load_and_attach` unconditionally on any platform, getting a
-    /// clear runtime error instead of a missing-symbol compile failure.
-    /// Carries the same `'obj` lifetime parameter purely so `guard.rs` can
-    /// name `SshGuardBpf<'static>` identically everywhere.
-    pub struct SshGuardBpf<'obj>(std::marker::PhantomData<&'obj ()>);
-
-    impl SshGuardBpf<'static> {
+    impl SshGuardBpf {
         /// Always fails on this platform — no in-kernel XDP/eBPF support exists here.
         pub fn load_and_attach(_interface: &str) -> Result<Self> {
             bail!(
-                "eBPF/XDP SSH guard enforcement requires Linux (libbpf/XDP); \
+                "eBPF/XDP SSH guard enforcement requires Linux (Aya/XDP); \
                  this platform has no equivalent"
             )
         }
-    }
 
-    impl<'obj> SshGuardBpf<'obj> {
-        // `load_and_attach` always fails here, so no `SshGuardBpf` value
-        // ever exists to call these — they exist purely so guard.rs's
-        // ban/unban/apply_settings/poll_attempts calls type-check
-        // identically on every platform, no `#[cfg]` needed per call site.
         /// Unreachable: no `SshGuardBpf` value exists on this platform to call this on.
         pub fn apply_settings(&mut self, _settings: &GuardSettings) -> Result<()> {
+            unreachable!("no SshGuardBpf value exists on this platform")
+        }
+
+        /// Unreachable: no `SshGuardBpf` value exists on this platform to call this on.
+        pub fn apply_settings_with_ipv6_prefix(
+            &mut self,
+            _settings: &GuardSettings,
+            _ipv6_prefix: u8,
+        ) -> Result<()> {
+            unreachable!("no SshGuardBpf value exists on this platform")
+        }
+
+        /// Unreachable: no `SshGuardBpf` value exists on this platform to call this on.
+        pub fn ban_network(&mut self, _network: &IpNetwork) -> Result<()> {
+            unreachable!("no SshGuardBpf value exists on this platform")
+        }
+
+        /// Unreachable: no `SshGuardBpf` value exists on this platform to call this on.
+        pub fn unban_network(&mut self, _network: &IpNetwork) -> Result<()> {
+            unreachable!("no SshGuardBpf value exists on this platform")
+        }
+
+        /// Unreachable: no `SshGuardBpf` value exists on this platform to call this on.
+        pub fn reset_attempts(&mut self, _network: &IpNetwork) -> Result<()> {
+            unreachable!("no SshGuardBpf value exists on this platform")
+        }
+
+        /// Unreachable: no `SshGuardBpf` value exists on this platform to call this on.
+        pub fn poll_sources(&self) -> Result<Vec<SourceAttempts>> {
             unreachable!("no SshGuardBpf value exists on this platform")
         }
 
@@ -348,5 +433,72 @@ mod other {
         pub fn poll_attempts(&self) -> Result<Vec<AttemptInfo>> {
             unreachable!("no SshGuardBpf value exists on this platform")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GuardSettings;
+    use super::codec::{
+        ban_entry, counter_key, decode_attempt_info, encode_guard_config, source_from_key_bytes,
+    };
+    use ipnetwork::IpNetwork;
+    use net_ssh_guard_ebpf_common::MAX_MONITORED_PORTS;
+    use std::time::Duration;
+
+    fn net(text: &str) -> IpNetwork {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn counter_keys_roundtrip() {
+        for source in ["203.0.113.7/32", "2001:db8:1:2::/64", "::/64"] {
+            let key = counter_key(&net(source), 64);
+            assert_eq!(source_from_key_bytes(&key, 64), Some(net(source)));
+        }
+        // A single banned address was counted with its whole network.
+        assert_eq!(
+            counter_key(&net("2001:db8:1:2::5/128"), 64),
+            counter_key(&net("2001:db8:1:2::/64"), 64)
+        );
+    }
+
+    #[test]
+    fn only_what_the_kernel_program_looks_up_can_be_banned() {
+        let prefix = |text: &str| ban_entry(&net(text), 64).map(|(_, prefix)| prefix);
+        assert_eq!(prefix("203.0.113.7/32"), Some(128));
+        assert_eq!(prefix("2001:db8::1/128"), Some(128));
+        assert_eq!(prefix("2001:db8::/64"), Some(64));
+        assert_eq!(prefix("203.0.113.0/24"), None);
+        assert_eq!(prefix("2001:db8::/48"), None);
+    }
+
+    #[test]
+    fn guard_config_holds_the_ipv6_prefix() {
+        let settings = GuardSettings {
+            ports: vec![22],
+            window: Duration::from_secs(10),
+        };
+        let bytes = encode_guard_config(&settings, 56).unwrap();
+        assert_eq!(bytes.get(40..), Some(&[1, 56, 0, 0, 0, 0, 0, 0][..]));
+        assert!(encode_guard_config(&settings, 0).is_err());
+        assert!(encode_guard_config(&settings, 129).is_err());
+    }
+
+    #[test]
+    fn attempt_info_roundtrips() {
+        let mut buf = [0u8; 16];
+        buf[..8].copy_from_slice(&42u64.to_ne_bytes());
+        buf[8..16].copy_from_slice(&999u64.to_ne_bytes());
+        assert_eq!(decode_attempt_info(buf), Some((42, 999)));
+    }
+
+    #[test]
+    fn guard_config_rejects_too_many_ports() {
+        let settings = GuardSettings {
+            ports: vec![0; MAX_MONITORED_PORTS + 1],
+            window: Duration::from_secs(10),
+        };
+        assert!(encode_guard_config(&settings, 64).is_err());
     }
 }

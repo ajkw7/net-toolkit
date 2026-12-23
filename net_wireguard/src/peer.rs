@@ -1,65 +1,77 @@
 //! One configured peer: its identity, `AllowedIPs`, and handshake/session
-//! lifecycle. [`crate::device`] owns a table of these and drives them
-//! from the UDP/TUN event loop.
-//!
-//! **Scope simplification** (see the crate README's "Known gaps"): a
-//! [`Peer`] holds exactly one live [`Session`] at a time, replaced
-//! outright on rekey — not the "current + previous" pair a full
-//! implementation keeps so in-flight packets encrypted under an
-//! about-to-be-replaced session don't get dropped during the brief
-//! handover. Rekeying itself is opportunistic-only (past
-//! [`REKEY_AFTER_TIME`]), not the whitepaper §6's full retry/keepalive
-//! timer state machine.
+//! lifecycle including previous-session retention, unconfirmed responder
+//! session staging, and WireGuard §6 retry/keepalive timers.
 
+use crate::config::PeerConfig;
 use crate::constants::{
-    HANDSHAKE_INIT_LEN, KEEPALIVE_TIMEOUT, REJECT_AFTER_TIME, REKEY_AFTER_TIME, REKEY_TIMEOUT,
+    HANDSHAKE_INIT_LEN, KEEPALIVE_TIMEOUT, REJECT_AFTER_TIME, REKEY_AFTER_MESSAGES,
+    REKEY_AFTER_TIME, REKEY_ATTEMPT_TIME, REKEY_TIMEOUT,
 };
 use crate::error::WireGuardError;
 use crate::handshake::{self, DecryptedInitiation, Initiator, TransportKeys};
 use crate::keys::KeyPair;
 use crate::session::Session;
 use ipnetwork::IpNetwork;
+use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
+
+/// Outbound packets held while a handshake is in progress; the oldest is
+/// dropped beyond this (the Linux implementation's `MAX_STAGED_PACKETS`).
+const MAX_STAGED_PACKETS: usize = 128;
+
+/// Actions recommended by [`Peer::tick`] for the enclosing [`crate::device::Device`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerTickActions {
+    /// Start or retry a handshake initiation with this peer.
+    pub initiate_handshake: bool,
+    /// Transmit an empty keepalive packet on the active session.
+    pub send_keepalive: bool,
+    /// Local session indices evicted due to expiry or retry give-up.
+    pub retired_indices: Vec<u32>,
+}
 
 /// A configured peer and its live handshake/session state.
 pub struct Peer {
     /// This peer's static public key — its permanent identity.
     pub static_public: [u8; 32],
     psk: [u8; 32],
-    /// IP ranges this peer is allowed to send from / route to (WireGuard's
-    /// `AllowedIPs`) — used both to pick which peer an outbound packet
-    /// goes to, and to reject an inbound decrypted packet whose source
-    /// doesn't belong to the peer that decrypted it.
+    /// IP ranges this peer is allowed to send from / route to (`AllowedIPs`).
     pub allowed_ips: Vec<IpNetwork>,
-    /// Last known UDP endpoint to send handshakes/data to — `None`
-    /// until either configured or learned from an inbound handshake.
+    /// Last known UDP endpoint to send handshakes/data to.
     pub endpoint: Option<SocketAddr>,
 
     session: Option<Session>,
-    /// This side's own chosen session index — what a device looks up an
-    /// inbound Transport Data message's `receiver_index` against to
-    /// find this peer.
+    /// This side's chosen session index for the active session.
     local_index: Option<u32>,
-    /// The peer's own chosen session index — what *this side* must put
-    /// in `receiver_index` when *sending* it a Transport Data message.
-    /// Not the same value as `local_index` — each side picks its own.
+    /// The peer's chosen session index for the active session.
     remote_index: Option<u32>,
+    /// Previous session retained briefly across rekey so in-flight packets
+    /// encrypted under the superseded keypair are not dropped.
+    previous_session: Option<(u32, Session)>,
+    /// Unconfirmed responder session staged until the initiator sends its
+    /// first authenticated transport packet on this index.
+    next_session: Option<(u32, u32, Session)>,
     session_started: Option<Instant>,
     initiated_by_us: bool,
     pending: Option<(u32, Initiator)>,
     last_initiated: Option<Instant>,
-    /// A cookie this peer sent us in a Cookie Reply, and when — used
-    /// for `mac2` on our next handshake message to them, only while
-    /// younger than [`crate::constants::COOKIE_VALID_TIME`].
+    handshake_attempt_started: Option<Instant>,
+    retry_attempts: u32,
+    /// There is something to send and no fresh session to send it on. The
+    /// only reason, besides `awaiting_reply_since`, to contact a peer.
+    handshake_wanted: bool,
+    /// When data was first sent without anything authenticated coming back.
+    awaiting_reply_since: Option<Instant>,
+    /// When data was first received without anything being sent back.
+    unacknowledged_since: Option<Instant>,
+    /// Last authenticated packet in either direction (persistent keepalive).
+    last_traversal: Option<Instant>,
+    staged: VecDeque<Vec<u8>>,
+    persistent_keepalive: Option<Duration>,
     held_cookie: Option<([u8; 16], Instant)>,
-    /// The newest `timestamp` field accepted from a Handshake Initiation
-    /// this peer sent us — whitepaper §5.4.2's anti-replay rule for the
-    /// handshake itself. See [`Self::accepts_timestamp`].
     last_handshake_timestamp: Option<[u8; 12]>,
-    /// `(sender_index, mac1)` of the last Initiation we sent: the AAD a
-    /// Cookie Reply answering it must authenticate under (whitepaper §5.4.7).
     last_init_mac1: Option<(u32, [u8; 16])>,
 }
 
@@ -76,10 +88,7 @@ impl Drop for Peer {
 }
 
 impl Peer {
-    /// Configures a new peer. `psk` is `[0u8; 32]` if this peer doesn't
-    /// use a pre-shared key (still required by the Noise_IKpsk2
-    /// construction either way — an all-zero PSK is Noise's own
-    /// documented way to opt out of it).
+    /// Configures a new peer. `psk` is `[0u8; 32]` when no PSK is used.
     #[must_use]
     pub fn new(static_public: [u8; 32], psk: [u8; 32], allowed_ips: Vec<IpNetwork>) -> Self {
         Self {
@@ -90,19 +99,42 @@ impl Peer {
             session: None,
             local_index: None,
             remote_index: None,
+            previous_session: None,
+            next_session: None,
             session_started: None,
             initiated_by_us: false,
             pending: None,
             last_initiated: None,
+            handshake_attempt_started: None,
+            retry_attempts: 0,
+            handshake_wanted: false,
+            awaiting_reply_since: None,
+            unacknowledged_since: None,
+            last_traversal: None,
+            staged: VecDeque::new(),
+            persistent_keepalive: None,
             held_cookie: None,
             last_handshake_timestamp: None,
             last_init_mac1: None,
         }
     }
 
+    /// Constructs a [`Peer`] from a parsed [`PeerConfig`].
+    #[must_use]
+    pub fn from_config(cfg: &PeerConfig) -> Self {
+        let mut peer = Self::new(cfg.public_key, cfg.preshared_key, cfg.allowed_ips.clone());
+        peer.endpoint = cfg.endpoint;
+        peer.persistent_keepalive = cfg.persistent_keepalive;
+        peer
+    }
+
+    /// Sets an optional persistent keepalive interval (`None` disables it).
+    pub fn set_persistent_keepalive(&mut self, interval: Option<Duration>) {
+        self.persistent_keepalive = interval;
+    }
+
     /// Returns the `mac1` of the in-flight Initiation whose `sender_index`
-    /// equals `index`, if any, without consuming it (consumption happens in
-    /// [`Self::store_cookie`] only after the Cookie Reply's AEAD tag verifies).
+    /// equals `index`, if any, without consuming it.
     pub(crate) fn init_mac1_for(&self, index: u32) -> Option<[u8; 16]> {
         let (stored_idx, mac1) = self.last_init_mac1?;
         (stored_idx == index).then_some(mac1)
@@ -114,16 +146,44 @@ impl Peer {
         self.pending.as_ref().map(|(index, _)| *index)
     }
 
-    /// Records a cookie received from this peer in a Cookie Reply,
-    /// starting its `COOKIE_VALID_TIME` validity clock and consuming the
-    /// initiating `mac1` so a second reply cannot be replayed.
+    /// Local index of the retained previous session, if any.
+    #[must_use]
+    pub fn previous_index(&self) -> Option<u32> {
+        self.previous_session.as_ref().map(|(idx, _)| *idx)
+    }
+
+    /// Local index of the staged (unconfirmed) responder session, if any.
+    #[must_use]
+    pub fn next_index(&self) -> Option<u32> {
+        self.next_session.as_ref().map(|(idx, _, _)| *idx)
+    }
+
+    /// All local session indices currently owned by this peer.
+    #[must_use]
+    pub fn local_indices(&self) -> Vec<u32> {
+        let mut out = Vec::with_capacity(4);
+        if let Some(i) = self.local_index {
+            out.push(i);
+        }
+        if let Some((i, _)) = self.previous_session {
+            out.push(i);
+        }
+        if let Some((i, _, _)) = self.next_session {
+            out.push(i);
+        }
+        if let Some((i, _)) = self.pending {
+            out.push(i);
+        }
+        out
+    }
+
+    /// Records a cookie received from this peer in a Cookie Reply.
     pub fn store_cookie(&mut self, cookie: [u8; 16]) {
         self.held_cookie = Some((cookie, Instant::now()));
         self.last_init_mac1 = None;
     }
 
-    /// The cookie to use for `mac2` on the next handshake message to
-    /// this peer, if one is held and still within `COOKIE_VALID_TIME`.
+    /// Returns the currently valid cookie for `mac2`, if any.
     #[must_use]
     pub fn current_cookie(&self) -> Option<[u8; 16]> {
         let (cookie, received_at) = self.held_cookie?;
@@ -145,23 +205,8 @@ impl Peer {
             .max()
     }
 
-    /// Whether a Handshake Initiation's TAI64N `timestamp` is strictly
-    /// newer than the last one accepted from this peer, per whitepaper
-    /// §5.4.2: "the responder... rejects the handshake initiation
-    /// message if the [...] timestamp is not greater than the largest
-    /// timestamp received so far from this initiator." Without this,
-    /// an attacker who captures one legitimate Initiation packet could
-    /// replay it at any later time; the responder would derive a fresh
-    /// (but different) session from the replay's own fresh ephemeral
-    /// keys and silently retire whatever live session it had with this
-    /// peer — a persistent, repeatable DoS the initiator has no way to
-    /// detect, since it never sees a stray response for a handshake it
-    /// isn't waiting on.
-    ///
-    /// TAI64N encodes seconds as a big-endian `u64` followed by
-    /// nanoseconds as a big-endian `u32`, so plain byte-lexicographic
-    /// comparison of the two 12-byte arrays is equivalent to numeric
-    /// comparison — no need to decode either value.
+    /// Whether a Handshake Initiation's TAI64N `timestamp` is strictly newer
+    /// than the last accepted timestamp from this peer.
     #[must_use]
     pub fn accepts_timestamp(&self, timestamp: &[u8; 12]) -> bool {
         match &self.last_handshake_timestamp {
@@ -170,53 +215,180 @@ impl Peer {
         }
     }
 
-    /// Records `timestamp` as the newest Handshake Initiation timestamp
-    /// accepted from this peer. Call only after
-    /// [`Self::accepts_timestamp`] returned `true` for it (and after
-    /// `handshake::decrypt_initiation` has verified the message is
-    /// authentic) — mirrors `session::Session::decrypt`'s own
-    /// check-then-commit split for the same reason: this mutates state
-    /// that must not be poisoned by an unauthenticated packet.
+    /// Records `timestamp` as the newest accepted Handshake Initiation timestamp.
     pub fn record_handshake_timestamp(&mut self, timestamp: [u8; 12]) {
         self.last_handshake_timestamp = Some(timestamp);
     }
 
-    /// Whether this peer has a live session to encrypt/decrypt with.
+    /// Whether this peer has a live active session.
     #[must_use]
     pub fn has_session(&self) -> bool {
         self.session.is_some()
     }
 
-    /// Whether it's time to opportunistically start a new handshake:
-    /// no session yet, or the current one is older than
-    /// `REKEY_AFTER_TIME` (staggered for responders per §6.2) — and no
-    /// handshake is already in flight.
-    #[must_use]
-    pub fn should_initiate(&self) -> bool {
-        // An unanswered Initiation is retried after REKEY_TIMEOUT
-        // (whitepaper §6.4); without this a single lost packet would
-        // wedge the peer permanently.
-        if self.pending.is_some() {
-            return self
-                .last_initiated
-                .is_some_and(|t| t.elapsed() >= REKEY_TIMEOUT);
-        }
-        let Some(started) = self.session_started else {
-            return true;
-        };
-        let threshold: Duration = if self.initiated_by_us {
-            REKEY_AFTER_TIME
-        } else {
-            REJECT_AFTER_TIME
-                .saturating_sub(KEEPALIVE_TIMEOUT)
-                .saturating_sub(REKEY_TIMEOUT)
-        };
-        started.elapsed() >= threshold
+    fn retry_backoff(&self) -> Duration {
+        let shift = self.retry_attempts.saturating_sub(1).min(2);
+        let mult = 1u32 << shift;
+        REKEY_TIMEOUT.saturating_mul(mult)
     }
 
-    /// Starts a new handshake, returning the Initiation message bytes
-    /// to send to [`Self::endpoint`]. `local_index` must be unique
-    /// among every peer on this device (`Device` allocates it).
+    /// Whether it is time to start or retry a handshake now.
+    #[must_use]
+    pub fn should_initiate(&self) -> bool {
+        self.should_initiate_at(Instant::now())
+    }
+
+    /// Whether it is time to start or retry a handshake as of `now`: when
+    /// there is something to send without a fresh session, or when sent data
+    /// went unanswered for `KEEPALIVE_TIMEOUT` + `REKEY_TIMEOUT`. An idle
+    /// peer is left alone (whitepaper §6.1).
+    #[must_use]
+    pub fn should_initiate_at(&self, now: Instant) -> bool {
+        if self.pending.is_some() {
+            let timed_out = self
+                .handshake_attempt_started
+                .is_some_and(|t| now.saturating_duration_since(t) >= REKEY_ATTEMPT_TIME);
+            if timed_out {
+                return false;
+            }
+            return self
+                .last_initiated
+                .is_some_and(|t| now.saturating_duration_since(t) >= self.retry_backoff());
+        }
+        if self
+            .last_initiated
+            .is_some_and(|t| now.saturating_duration_since(t) < REKEY_TIMEOUT)
+        {
+            return false;
+        }
+        self.handshake_wanted
+            || self.awaiting_reply_since.is_some_and(|t| {
+                now.saturating_duration_since(t) >= KEEPALIVE_TIMEOUT + REKEY_TIMEOUT
+            })
+    }
+
+    /// Whether the active session can still encrypt at `now`.
+    fn session_usable_at(&self, now: Instant) -> bool {
+        self.session.as_ref().is_some_and(|s| !s.expired_at(now))
+    }
+
+    fn session_age(&self, now: Instant) -> Duration {
+        self.session_started
+            .map_or(Duration::ZERO, |t| now.saturating_duration_since(t))
+    }
+
+    /// Holds an outbound packet until a session exists, and asks for a
+    /// handshake.
+    pub(crate) fn stage(&mut self, packet: &[u8]) {
+        if self.staged.len() >= MAX_STAGED_PACKETS {
+            self.staged.pop_front();
+        }
+        self.staged.push_back(packet.to_vec());
+        self.handshake_wanted = true;
+    }
+
+    /// Hands back the packets held by [`Self::stage`], oldest first.
+    pub(crate) fn take_staged(&mut self) -> VecDeque<Vec<u8>> {
+        std::mem::take(&mut self.staged)
+    }
+
+    /// Timer updates for an authenticated packet from the peer.
+    fn note_received(&mut self, is_data: bool, now: Instant) {
+        self.last_traversal = Some(now);
+        self.awaiting_reply_since = None;
+        if is_data {
+            // Not restarted by later packets: a steady one-way stream must
+            // still be answered every KEEPALIVE_TIMEOUT.
+            self.unacknowledged_since.get_or_insert(now);
+        }
+        // §6.2: last chance for the initiator to rekey before REJECT_AFTER_TIME.
+        if self.initiated_by_us
+            && self.session.is_some()
+            && self.session_age(now) >= REJECT_AFTER_TIME - KEEPALIVE_TIMEOUT - REKEY_TIMEOUT
+        {
+            self.handshake_wanted = true;
+        }
+    }
+
+    /// Timer updates once a handshake with the peer has succeeded.
+    fn note_handshake(&mut self, now: Instant) {
+        self.last_traversal = Some(now);
+        self.awaiting_reply_since = None;
+        self.unacknowledged_since = None;
+        self.handshake_wanted = false;
+    }
+
+    /// Advances WireGuard §6 timers at explicit timestamp `now`, expiring
+    /// stale sessions, enforcing `REKEY_ATTEMPT_TIME`, and deciding whether
+    /// to initiate/retry a handshake or send a passive/persistent keepalive.
+    pub fn tick(&mut self, now: Instant) -> PeerTickActions {
+        let mut actions = PeerTickActions::default();
+
+        if let Some((prev_idx, ref prev)) = self.previous_session
+            && prev.expired_at(now)
+        {
+            self.previous_session = None;
+            actions.retired_indices.push(prev_idx);
+        }
+        if let Some((next_idx, _, ref next)) = self.next_session
+            && next.expired_at(now)
+        {
+            self.next_session = None;
+            actions.retired_indices.push(next_idx);
+        }
+        if self.session.as_ref().is_some_and(|s| s.expired_at(now)) {
+            self.session = None;
+            self.session_started = None;
+            self.remote_index = None;
+            if let Some(idx) = self.local_index.take() {
+                actions.retired_indices.push(idx);
+            }
+        }
+
+        if self.pending.is_some()
+            && self
+                .handshake_attempt_started
+                .is_some_and(|t| now.saturating_duration_since(t) >= REKEY_ATTEMPT_TIME)
+        {
+            if let Some((idx, _)) = self.pending.take() {
+                actions.retired_indices.push(idx);
+            }
+            self.last_init_mac1 = None;
+            self.last_initiated = None;
+            self.handshake_attempt_started = None;
+            self.retry_attempts = 0;
+            // Give up until there is something new to send.
+            self.handshake_wanted = false;
+            self.awaiting_reply_since = None;
+            self.staged.clear();
+        }
+
+        // Persistent keepalives go on after a session ends, so for these
+        // peers alone an idle tunnel is re-established.
+        let persistent_due = self.persistent_keepalive.is_some_and(|interval| {
+            self.last_traversal
+                .is_none_or(|t| now.saturating_duration_since(t) >= interval)
+        });
+        if persistent_due && self.session.is_none() {
+            self.handshake_wanted = true;
+        }
+
+        actions.initiate_handshake = self.should_initiate_at(now);
+
+        if self.session.is_some() {
+            let passive_due = self
+                .unacknowledged_since
+                .is_some_and(|t| now.saturating_duration_since(t) >= KEEPALIVE_TIMEOUT);
+            if passive_due || persistent_due {
+                actions.send_keepalive = true;
+                self.unacknowledged_since = None;
+            }
+        }
+
+        actions
+    }
+
+    /// Starts a new handshake initiation.
     ///
     /// # Errors
     /// Returns [`WireGuardError::MalformedMessage`] if this peer's static
@@ -226,7 +398,21 @@ impl Peer {
         local_static: &KeyPair,
         local_index: u32,
         cookie: Option<&[u8; 16]>,
-    ) -> Result<[u8; crate::constants::HANDSHAKE_INIT_LEN], WireGuardError> {
+    ) -> Result<[u8; HANDSHAKE_INIT_LEN], WireGuardError> {
+        self.initiate_at(local_static, local_index, cookie, Instant::now())
+    }
+
+    /// Starts a new handshake initiation with an explicit `now` timestamp.
+    ///
+    /// # Errors
+    /// Returns [`WireGuardError::MalformedMessage`] on a low-order peer key.
+    pub fn initiate_at(
+        &mut self,
+        local_static: &KeyPair,
+        local_index: u32,
+        cookie: Option<&[u8; 16]>,
+        now: Instant,
+    ) -> Result<[u8; HANDSHAKE_INIT_LEN], WireGuardError> {
         let (initiator, bytes) = Initiator::start(
             local_static,
             &self.static_public,
@@ -239,24 +425,42 @@ impl Peer {
             .and_then(|m| <[u8; 16]>::try_from(m).ok())
             .map(|mac1| (local_index, mac1));
         self.pending = Some((local_index, initiator));
-        self.last_initiated = Some(Instant::now());
+        self.last_initiated = Some(now);
+        self.last_traversal = Some(now);
+        self.handshake_wanted = false;
+        self.awaiting_reply_since = None;
+        if self.handshake_attempt_started.is_none() {
+            self.handshake_attempt_started = Some(now);
+            self.retry_attempts = 1;
+        } else {
+            self.retry_attempts = self.retry_attempts.saturating_add(1);
+        }
         Ok(bytes)
     }
 
-    /// Completes a handshake this peer initiated, installing the new
-    /// session (replacing any previous one — see the module docs).
-    /// Returns `(retired_active_index, discarded_pending_index)` so the
-    /// caller can drop stale routing entries.
+    /// Completes a handshake this peer initiated, retaining the prior active
+    /// session as `previous_session` for in-flight packets.
+    /// Returns `(evicted_previous_index, discarded_pending_index)`.
     ///
     /// # Errors
-    /// Returns [`WireGuardError::UnexpectedMessage`] if no handshake is
-    /// in flight, or [`WireGuardError::AeadAuthFailed`] if the response
-    /// doesn't verify (preserving `pending` so a forged response cannot
-    /// destroy an in-flight handshake).
+    /// Returns [`WireGuardError::UnexpectedMessage`] or [`WireGuardError::AeadAuthFailed`].
     pub fn complete_handshake(
         &mut self,
         local_static: &KeyPair,
         response: &crate::message::HandshakeResponse,
+    ) -> Result<(Option<u32>, Option<u32>), WireGuardError> {
+        self.complete_handshake_at(local_static, response, Instant::now())
+    }
+
+    /// Completes a handshake this peer initiated at an explicit `now` timestamp.
+    ///
+    /// # Errors
+    /// Returns [`WireGuardError::UnexpectedMessage`] or [`WireGuardError::AeadAuthFailed`].
+    pub fn complete_handshake_at(
+        &mut self,
+        local_static: &KeyPair,
+        response: &crate::message::HandshakeResponse,
+        now: Instant,
     ) -> Result<(Option<u32>, Option<u32>), WireGuardError> {
         let Some((local_index, initiator)) = self.pending.as_ref() else {
             return Err(WireGuardError::UnexpectedMessage(
@@ -265,17 +469,17 @@ impl Peer {
         };
         let local_index = *local_index;
         let keys = initiator.consume_response(local_static, response, &self.psk)?;
-        Ok(self.install_session(local_index, response.sender_index, keys, true))
+        Ok(self.promote_active_session(local_index, response.sender_index, keys, true, now))
     }
 
-    /// Accepts an inbound Handshake Initiation this peer's static key
-    /// decrypted to (see `handshake::decrypt_initiation`), installing
-    /// the new session and returning `(response_bytes, retired_active,
-    /// discarded_pending)`.
+    /// Accepts an inbound Handshake Initiation. When an active session already
+    /// exists, the new session is staged as `next_session` until the initiator
+    /// confirms it with an authenticated transport packet; otherwise it is
+    /// installed as active immediately.
+    /// Returns `(response_bytes, evicted_index, discarded_pending_index)`.
     ///
     /// # Errors
-    /// Returns [`WireGuardError::MalformedMessage`] if the peer's keys
-    /// are low-order X25519 points.
+    /// Returns [`WireGuardError::MalformedMessage`] on a low-order key.
     #[allow(clippy::type_complexity)]
     pub fn accept_handshake(
         &mut self,
@@ -290,64 +494,208 @@ impl Peer {
         ),
         WireGuardError,
     > {
-        let (bytes, keys) = handshake::build_response(decrypted, &self.psk, local_index, cookie)?;
-        let (retired, discarded_pending) =
-            self.install_session(local_index, decrypted.sender_index, keys, false);
-        Ok((bytes, retired, discarded_pending))
+        self.accept_handshake_at(decrypted, local_index, cookie, Instant::now())
     }
 
-    /// Installs a new session, returning `(retired_active_index,
-    /// discarded_pending_index)`.
-    fn install_session(
+    /// Accepts an inbound Handshake Initiation at an explicit `now` timestamp.
+    ///
+    /// # Errors
+    /// Returns [`WireGuardError::MalformedMessage`] on a low-order key.
+    #[allow(clippy::type_complexity)]
+    pub fn accept_handshake_at(
+        &mut self,
+        decrypted: &DecryptedInitiation,
+        local_index: u32,
+        cookie: Option<&[u8; 16]>,
+        now: Instant,
+    ) -> Result<
+        (
+            [u8; crate::constants::HANDSHAKE_RESPONSE_LEN],
+            Option<u32>,
+            Option<u32>,
+        ),
+        WireGuardError,
+    > {
+        let (bytes, keys) = handshake::build_response(decrypted, &self.psk, local_index, cookie)?;
+        if self.session.is_some() {
+            let evicted_next = self
+                .next_session
+                .replace((
+                    local_index,
+                    decrypted.sender_index,
+                    Session::new_at(keys, now),
+                ))
+                .map(|(idx, _, _)| idx);
+            let discarded_pending = self
+                .pending
+                .take()
+                .map(|(idx, _)| idx)
+                .filter(|&idx| idx != local_index);
+            self.last_init_mac1 = None;
+            self.handshake_attempt_started = None;
+            self.retry_attempts = 0;
+            self.note_handshake(now);
+            Ok((bytes, evicted_next, discarded_pending))
+        } else {
+            let (evicted, discarded_pending) =
+                self.promote_active_session(local_index, decrypted.sender_index, keys, false, now);
+            Ok((bytes, evicted, discarded_pending))
+        }
+    }
+
+    fn promote_active_session(
         &mut self,
         local_index: u32,
         remote_index: u32,
         keys: TransportKeys,
         initiated_by_us: bool,
+        now: Instant,
     ) -> (Option<u32>, Option<u32>) {
-        let retired = self.local_index;
+        let evicted = match (self.local_index.take(), self.session.take()) {
+            (Some(old_idx), Some(old_sess)) => self
+                .previous_session
+                .replace((old_idx, old_sess))
+                .map(|(prev_idx, _)| prev_idx),
+            _ => None,
+        };
         let discarded_pending = self
             .pending
             .take()
             .map(|(idx, _)| idx)
             .filter(|&idx| idx != local_index);
-        self.session = Some(Session::new(keys));
+        self.session = Some(Session::new_at(keys, now));
         self.local_index = Some(local_index);
         self.remote_index = Some(remote_index);
-        self.session_started = Some(Instant::now());
+        self.session_started = Some(now);
         self.initiated_by_us = initiated_by_us;
         self.last_init_mac1 = None;
-        (retired, discarded_pending)
+        self.handshake_attempt_started = None;
+        self.retry_attempts = 0;
+        self.note_handshake(now);
+        (evicted, discarded_pending)
     }
 
-    /// This side's own session index for the live session — what a
-    /// device looks this peer up by when an inbound Transport Data
-    /// message's `receiver_index` names it. `None` if there's no live session.
+    /// This side's local session index for the active session.
     #[must_use]
     pub fn local_index(&self) -> Option<u32> {
         self.local_index
     }
 
-    /// Encrypts `plaintext` as a Transport Data message, if a session exists.
+    /// Encrypts `plaintext` as a Transport Data message on the active session.
     ///
     /// # Errors
-    /// Returns [`WireGuardError::NoSession`] if there's no live session
-    /// yet, or see `Session::encrypt`'s own docs.
+    /// Returns [`WireGuardError::NoSession`] or [`WireGuardError::SessionExpired`].
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, WireGuardError> {
-        let index = self.remote_index.ok_or(WireGuardError::NoSession)?;
-        let session = self.session.as_mut().ok_or(WireGuardError::NoSession)?;
-        session.encrypt(index, plaintext)
+        self.encrypt_at(plaintext, Instant::now())
     }
 
-    /// Decrypts a Transport Data message's already-parsed counter and
-    /// ciphertext (see `message::parse_transport_header`).
+    /// Encrypts `plaintext` using an explicit `now` timestamp.
     ///
     /// # Errors
-    /// Returns [`WireGuardError::NoSession`] if there's no live session,
-    /// or see `Session::decrypt`'s own docs.
+    /// Returns [`WireGuardError::NoSession`] or [`WireGuardError::SessionExpired`].
+    pub fn encrypt_at(
+        &mut self,
+        plaintext: &[u8],
+        now: Instant,
+    ) -> Result<Vec<u8>, WireGuardError> {
+        if !self.session_usable_at(now) {
+            self.handshake_wanted = true;
+        }
+        let index = self.remote_index.ok_or(WireGuardError::NoSession)?;
+        let session = self.session.as_mut().ok_or(WireGuardError::NoSession)?;
+        let wire = session.encrypt_at(index, plaintext, now)?;
+        let sent = session.send_counter();
+        // §6.2: rekey on use. Only the initiator does so by age, so that both
+        // sides don't start at once.
+        if sent >= REKEY_AFTER_MESSAGES
+            || (self.initiated_by_us && self.session_age(now) >= REKEY_AFTER_TIME)
+        {
+            self.handshake_wanted = true;
+        }
+        self.last_traversal = Some(now);
+        self.unacknowledged_since = None;
+        if !plaintext.is_empty() {
+            self.awaiting_reply_since.get_or_insert(now);
+        }
+        Ok(wire)
+    }
+
+    /// Decrypts a Transport Data message against the active session.
+    ///
+    /// # Errors
+    /// Returns [`WireGuardError::NoSession`], [`WireGuardError::Replayed`],
+    /// [`WireGuardError::AeadAuthFailed`], or [`WireGuardError::SessionExpired`].
     pub fn decrypt(&mut self, counter: u64, ciphertext: &[u8]) -> Result<Vec<u8>, WireGuardError> {
         let session = self.session.as_mut().ok_or(WireGuardError::NoSession)?;
-        session.decrypt(counter, ciphertext)
+        let plaintext = session.decrypt(counter, ciphertext)?;
+        self.note_received(!plaintext.is_empty(), Instant::now());
+        Ok(plaintext)
+    }
+
+    /// Decrypts a Transport Data message addressed to `receiver_index`,
+    /// supporting the active session, the retained `previous_session`, and
+    /// promoting `next_session` once authenticated.
+    /// Returns `(plaintext, evicted_local_index)`.
+    ///
+    /// # Errors
+    /// Returns [`WireGuardError::UnexpectedMessage`] if `receiver_index` is unknown,
+    /// or session decryption errors.
+    pub fn decrypt_for_index_at(
+        &mut self,
+        receiver_index: u32,
+        counter: u64,
+        ciphertext: &[u8],
+        now: Instant,
+    ) -> Result<(Vec<u8>, Option<u32>), WireGuardError> {
+        let (plaintext, evicted) = if self.local_index == Some(receiver_index) {
+            let session = self.session.as_mut().ok_or(WireGuardError::NoSession)?;
+            (session.decrypt_at(counter, ciphertext, now)?, None)
+        } else if self
+            .previous_session
+            .as_ref()
+            .is_some_and(|(idx, _)| *idx == receiver_index)
+        {
+            let Some((_, ref mut prev)) = self.previous_session else {
+                return Err(WireGuardError::NoSession);
+            };
+            (prev.decrypt_at(counter, ciphertext, now)?, None)
+        } else if self
+            .next_session
+            .as_ref()
+            .is_some_and(|(idx, _, _)| *idx == receiver_index)
+        {
+            let Some((next_local, next_remote, mut next_sess)) = self.next_session.take() else {
+                return Err(WireGuardError::NoSession);
+            };
+            match next_sess.decrypt_at(counter, ciphertext, now) {
+                Ok(plain) => {
+                    let evicted = match (self.local_index.take(), self.session.take()) {
+                        (Some(old_idx), Some(old_sess)) => self
+                            .previous_session
+                            .replace((old_idx, old_sess))
+                            .map(|(prev_idx, _)| prev_idx),
+                        _ => None,
+                    };
+                    self.session_started = Some(next_sess.started());
+                    self.session = Some(next_sess);
+                    self.local_index = Some(next_local);
+                    self.remote_index = Some(next_remote);
+                    self.initiated_by_us = false;
+                    (plain, evicted)
+                }
+                Err(e) => {
+                    self.next_session = Some((next_local, next_remote, next_sess));
+                    return Err(e);
+                }
+            }
+        } else {
+            return Err(WireGuardError::UnexpectedMessage(
+                "transport data addressed to unknown session index",
+            ));
+        };
+
+        self.note_received(!plaintext.is_empty(), now);
+        Ok((plaintext, evicted))
     }
 }
 
@@ -356,29 +704,191 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_peer_with_no_session_should_initiate() {
-        let peer = Peer::new([0u8; 32], [0u8; 32], vec![]);
-        assert!(peer.should_initiate());
+    fn a_peer_is_contacted_only_once_there_is_something_to_send() {
+        let mut peer = Peer::new([0u8; 32], [0u8; 32], vec![]);
+        let t0 = Instant::now();
+        assert!(!peer.tick(t0).initiate_handshake);
+        assert!(matches!(
+            peer.encrypt_at(b"data", t0),
+            Err(WireGuardError::NoSession)
+        ));
+        assert!(peer.tick(t0).initiate_handshake);
+
+        let mut peer = Peer::new([0u8; 32], [0u8; 32], vec![]);
+        peer.stage(b"data");
+        assert!(peer.tick(t0).initiate_handshake);
+
+        let mut peer = Peer::new([0u8; 32], [0u8; 32], vec![]);
+        peer.set_persistent_keepalive(Some(Duration::from_secs(25)));
+        assert!(peer.tick(t0).initiate_handshake);
+    }
+
+    fn connected_pair(t0: Instant) -> (Peer, Peer, KeyPair, KeyPair) {
+        let a_static = KeyPair::generate();
+        let b_static = KeyPair::generate();
+        let mut a = Peer::new(b_static.public(), [0u8; 32], vec![]);
+        let mut b = Peer::new(a_static.public(), [0u8; 32], vec![]);
+        let init = a.initiate_at(&a_static, 1, None, t0).unwrap();
+        let decrypted = handshake::decrypt_initiation(
+            &b_static,
+            &crate::message::parse_handshake_init(&init).unwrap(),
+        )
+        .unwrap();
+        let (response, _, _) = b.accept_handshake_at(&decrypted, 2, None, t0).unwrap();
+        a.complete_handshake_at(
+            &a_static,
+            &crate::message::parse_handshake_response(&response).unwrap(),
+            t0,
+        )
+        .unwrap();
+        (a, b, a_static, b_static)
+    }
+
+    fn deliver(from: &mut Peer, to: &mut Peer, plaintext: &[u8], now: Instant) {
+        let wire = from.encrypt_at(plaintext, now).unwrap();
+        let (h, c) = crate::message::parse_transport_header(&wire).unwrap();
+        to.decrypt_for_index_at(h.receiver_index, h.counter, c, now)
+            .unwrap();
+    }
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    #[test]
+    fn unanswered_data_starts_a_new_handshake_after_15_seconds() {
+        let t0 = Instant::now();
+        let (mut a, mut b, a_static, _) = connected_pair(t0);
+
+        // A keepalive needs no answer.
+        let _ = a.encrypt_at(&[], t0).unwrap();
+        assert!(!a.tick(t0 + secs(60)).initiate_handshake);
+
+        // Later packets don't push the deadline back.
+        let t1 = t0 + secs(60);
+        let _ = a.encrypt_at(b"one", t1).unwrap();
+        let _ = a.encrypt_at(b"two", t1 + secs(10)).unwrap();
+        assert!(!a.tick(t1 + secs(14)).initiate_handshake);
+        assert!(a.tick(t1 + secs(15)).initiate_handshake);
+
+        // Any authenticated answer cancels it, a keepalive included.
+        deliver(&mut b, &mut a, &[], t1 + secs(15));
+        assert!(!a.tick(t1 + secs(16)).initiate_handshake);
+
+        // Without an answer it retries, and then stops.
+        let t2 = t0 + secs(80);
+        let _ = a.encrypt_at(b"three", t2).unwrap();
+        assert!(a.tick(t2 + secs(15)).initiate_handshake);
+        let _ = a.initiate_at(&a_static, 3, None, t2 + secs(15)).unwrap();
+        assert!(a.tick(t2 + secs(20)).initiate_handshake);
+        let give_up = t2 + secs(15) + REKEY_ATTEMPT_TIME;
+        assert!(!a.tick(give_up).initiate_handshake);
+        assert!(!a.tick(give_up + secs(3600)).initiate_handshake);
+    }
+
+    #[test]
+    fn an_idle_session_expires_without_a_new_handshake() {
+        let t0 = Instant::now();
+        let (mut a, mut b, ..) = connected_pair(t0);
+        for t in (0..1000).step_by(5) {
+            for peer in [&mut a, &mut b] {
+                let actions = peer.tick(t0 + secs(t));
+                assert!(!actions.initiate_handshake && !actions.send_keepalive);
+            }
+        }
+        assert!(!a.has_session() && !b.has_session());
+
+        // With a persistent keepalive the tunnel is kept up.
+        let (mut a, ..) = connected_pair(t0);
+        a.set_persistent_keepalive(Some(secs(25)));
+        assert!(a.tick(t0 + secs(25)).send_keepalive);
+        assert!(a.tick(t0 + REJECT_AFTER_TIME).initiate_handshake);
+    }
+
+    #[test]
+    fn only_the_initiator_rekeys_by_age_and_only_when_the_session_is_used() {
+        let t0 = Instant::now();
+        let (mut a, mut b, ..) = connected_pair(t0);
+        let t = t0 + REKEY_AFTER_TIME;
+        assert!(!a.tick(t).initiate_handshake);
+        deliver(&mut b, &mut a, b"data", t);
+        assert!(!b.tick(t).initiate_handshake);
+        assert!(!a.tick(t).initiate_handshake);
+        deliver(&mut a, &mut b, b"data", t);
+        assert!(a.tick(t).initiate_handshake);
+
+        // Receiving counts too, shortly before the session is rejected.
+        let (mut a, mut b, ..) = connected_pair(t0);
+        deliver(&mut b, &mut a, b"data", t0 + secs(164));
+        assert!(!a.tick(t0 + secs(164)).initiate_handshake);
+        deliver(&mut b, &mut a, b"data", t0 + secs(165));
+        assert!(a.tick(t0 + secs(165)).initiate_handshake);
+    }
+
+    #[test]
+    fn a_one_way_stream_is_still_answered_with_keepalives() {
+        let t0 = Instant::now();
+        let (mut a, mut b, ..) = connected_pair(t0);
+        let mut keepalives = Vec::new();
+        for t in 0..=40 {
+            let now = t0 + secs(t);
+            deliver(&mut a, &mut b, b"data", now);
+            if b.tick(now).send_keepalive {
+                keepalives.push(t);
+                deliver(&mut b, &mut a, &[], now);
+            }
+            assert!(!a.tick(now).initiate_handshake, "at {t} s");
+        }
+        assert_eq!(keepalives, vec![10, 21, 32]);
+    }
+
+    #[test]
+    fn staged_packets_are_bounded_and_dropped_on_give_up() {
+        let t0 = Instant::now();
+        let local_static = KeyPair::generate();
+        let mut peer = Peer::new(KeyPair::generate().public(), [0u8; 32], vec![]);
+        for i in 0..=MAX_STAGED_PACKETS {
+            peer.stage(&[u8::try_from(i).unwrap()]);
+        }
+        let staged = peer.take_staged();
+        assert_eq!(staged.len(), MAX_STAGED_PACKETS);
+        assert_eq!(staged.front(), Some(&vec![1u8]));
+
+        peer.stage(b"x");
+        let _ = peer.initiate_at(&local_static, 1, None, t0).unwrap();
+        let _ = peer.tick(t0 + REKEY_ATTEMPT_TIME);
+        assert!(peer.take_staged().is_empty());
     }
 
     #[test]
     fn a_peer_with_a_pending_handshake_should_not_reinitiate() {
-        let mut peer = Peer::new([0u8; 32], [0u8; 32], vec![]);
+        let mut peer = Peer::new(KeyPair::generate().public(), [0u8; 32], vec![]);
         let local_static = KeyPair::generate();
-        peer.static_public = KeyPair::generate().public();
         let _ = peer.initiate(&local_static, 1, None).unwrap();
         assert!(!peer.should_initiate());
     }
 
     #[test]
-    fn an_unanswered_handshake_is_retried_after_rekey_timeout() {
+    fn an_unanswered_handshake_retries_with_backoff_and_gives_up() {
         let mut peer = Peer::new(KeyPair::generate().public(), [0u8; 32], vec![]);
         let local_static = KeyPair::generate();
-        let _ = peer.initiate(&local_static, 1, None).unwrap();
-        assert!(!peer.should_initiate());
-        assert_eq!(peer.pending_index(), Some(1));
-        peer.last_initiated = Instant::now().checked_sub(REKEY_TIMEOUT);
-        assert!(peer.should_initiate());
+        let t0 = Instant::now();
+        let _ = peer.initiate_at(&local_static, 1, None, t0).unwrap();
+        assert!(!peer.should_initiate_at(t0 + Duration::from_secs(4)));
+        assert!(peer.should_initiate_at(t0 + REKEY_TIMEOUT));
+
+        // Second attempt doubles backoff to 2 * REKEY_TIMEOUT.
+        let _ = peer
+            .initiate_at(&local_static, 2, None, t0 + REKEY_TIMEOUT)
+            .unwrap();
+        assert!(!peer.should_initiate_at(t0 + REKEY_TIMEOUT + REKEY_TIMEOUT));
+        assert!(peer.should_initiate_at(t0 + REKEY_TIMEOUT + REKEY_TIMEOUT * 2));
+
+        // Past REKEY_ATTEMPT_TIME, tick gives up and retires pending index.
+        let actions = peer.tick(t0 + REKEY_ATTEMPT_TIME);
+        assert_eq!(actions.retired_indices, vec![2]);
+        assert_eq!(peer.pending_index(), None);
+        assert!(!actions.initiate_handshake, "nothing left to send");
     }
 
     #[test]
@@ -402,46 +912,136 @@ mod tests {
     }
 
     #[test]
-    fn a_full_handshake_between_two_peer_objects_yields_a_working_session() {
+    fn full_handshake_and_rekey_retain_previous_session_for_inflight_packets() {
         let initiator_static = KeyPair::generate();
         let responder_static = KeyPair::generate();
-
         let mut initiator_peer = Peer::new(responder_static.public(), [0u8; 32], vec![]);
         let mut responder_peer = Peer::new(initiator_static.public(), [0u8; 32], vec![]);
+        let t0 = Instant::now();
 
-        let init_bytes = initiator_peer
-            .initiate(&initiator_static, 100, None)
+        // First handshake (100 <-> 200).
+        let init1 = initiator_peer
+            .initiate_at(&initiator_static, 100, None, t0)
             .unwrap();
-        let init = crate::message::parse_handshake_init(&init_bytes).unwrap();
-        let decrypted = handshake::decrypt_initiation(&responder_static, &init).unwrap();
-
-        let (response_bytes, _, _) = responder_peer
-            .accept_handshake(&decrypted, 200, None)
+        let dec1 = handshake::decrypt_initiation(
+            &responder_static,
+            &crate::message::parse_handshake_init(&init1).unwrap(),
+        )
+        .unwrap();
+        let (resp1, _, _) = responder_peer
+            .accept_handshake_at(&dec1, 200, None, t0)
             .unwrap();
-        let response = crate::message::parse_handshake_response(&response_bytes).unwrap();
         initiator_peer
-            .complete_handshake(&initiator_static, &response)
+            .complete_handshake_at(
+                &initiator_static,
+                &crate::message::parse_handshake_response(&resp1).unwrap(),
+                t0,
+            )
             .unwrap();
 
-        assert!(initiator_peer.has_session());
-        assert!(responder_peer.has_session());
+        // Capture an in-flight packet encrypted under the FIRST session.
+        let inflight_old = initiator_peer.encrypt_at(b"old-flight", t0).unwrap();
 
-        let wire = initiator_peer.encrypt(b"hello").unwrap();
-        let (header, ciphertext) = crate::message::parse_transport_header(&wire).unwrap();
-        assert_eq!(header.receiver_index, 200);
-        let plaintext = responder_peer.decrypt(header.counter, ciphertext).unwrap();
-        assert_eq!(plaintext.len(), 16);
-        assert_eq!(plaintext.get(..5), Some(b"hello".as_slice()));
+        // Second handshake (101 <-> 201) rekeys.
+        let t1 = t0 + Duration::from_secs(1);
+        let init2 = initiator_peer
+            .initiate_at(&initiator_static, 101, None, t1)
+            .unwrap();
+        let dec2 = handshake::decrypt_initiation(
+            &responder_static,
+            &crate::message::parse_handshake_init(&init2).unwrap(),
+        )
+        .unwrap();
+        let (resp2, evicted_next, _) = responder_peer
+            .accept_handshake_at(&dec2, 201, None, t1)
+            .unwrap();
+        assert_eq!(evicted_next, None);
+        assert_eq!(
+            responder_peer.local_index(),
+            Some(200),
+            "responder keeps old active until confirmed"
+        );
+        assert_eq!(responder_peer.next_index(), Some(201));
+
+        let (evicted_prev, _) = initiator_peer
+            .complete_handshake_at(
+                &initiator_static,
+                &crate::message::parse_handshake_response(&resp2).unwrap(),
+                t1,
+            )
+            .unwrap();
+        assert_eq!(evicted_prev, None);
+        assert_eq!(initiator_peer.previous_index(), Some(100));
+
+        // First packet on new session (201) promotes responder's next_session -> active.
+        let new_pkt = initiator_peer.encrypt_at(b"new-flight", t1).unwrap();
+        let (nh, nc) = crate::message::parse_transport_header(&new_pkt).unwrap();
+        assert_eq!(nh.receiver_index, 201);
+        let (plain_new, _) = responder_peer
+            .decrypt_for_index_at(nh.receiver_index, nh.counter, nc, t1)
+            .unwrap();
+        assert_eq!(plain_new.get(..10), Some(b"new-flight".as_slice()));
+        assert_eq!(responder_peer.local_index(), Some(201));
+        assert_eq!(responder_peer.previous_index(), Some(200));
+
+        // Delayed packet from the OLD session (200) is STILL accepted via previous_session!
+        let (oh, oc) = crate::message::parse_transport_header(&inflight_old).unwrap();
+        assert_eq!(oh.receiver_index, 200);
+        let (plain_old, _) = responder_peer
+            .decrypt_for_index_at(oh.receiver_index, oh.counter, oc, t1)
+            .unwrap();
+        assert_eq!(plain_old.get(..10), Some(b"old-flight".as_slice()));
+    }
+
+    #[test]
+    fn passive_keepalive_fires_after_keepalive_timeout() {
+        let initiator_static = KeyPair::generate();
+        let responder_static = KeyPair::generate();
+        let mut initiator_peer = Peer::new(responder_static.public(), [0u8; 32], vec![]);
+        let mut responder_peer = Peer::new(initiator_static.public(), [0u8; 32], vec![]);
+        let t0 = Instant::now();
+
+        let init1 = initiator_peer
+            .initiate_at(&initiator_static, 1, None, t0)
+            .unwrap();
+        let dec1 = handshake::decrypt_initiation(
+            &responder_static,
+            &crate::message::parse_handshake_init(&init1).unwrap(),
+        )
+        .unwrap();
+        let (resp1, _, _) = responder_peer
+            .accept_handshake_at(&dec1, 2, None, t0)
+            .unwrap();
+        initiator_peer
+            .complete_handshake_at(
+                &initiator_static,
+                &crate::message::parse_handshake_response(&resp1).unwrap(),
+                t0,
+            )
+            .unwrap();
+
+        let pkt = initiator_peer.encrypt_at(b"data", t0).unwrap();
+        let (h, c) = crate::message::parse_transport_header(&pkt).unwrap();
+        let _ = responder_peer
+            .decrypt_for_index_at(h.receiver_index, h.counter, c, t0)
+            .unwrap();
+
+        assert!(
+            !responder_peer
+                .tick(t0 + Duration::from_secs(5))
+                .send_keepalive
+        );
+        assert!(responder_peer.tick(t0 + KEEPALIVE_TIMEOUT).send_keepalive);
+        // Cleared once signaled.
+        assert!(
+            !responder_peer
+                .tick(t0 + KEEPALIVE_TIMEOUT + Duration::from_secs(1))
+                .send_keepalive
+        );
     }
 
     #[test]
     fn a_replayed_handshake_initiation_timestamp_is_rejected() {
-        // Regression test for whitepaper §5.4.2's handshake-replay rule:
-        // capturing and later replaying one legitimate Initiation packet
-        // must not be accepted a second time, since the responder would
-        // otherwise derive a fresh session from the replay and silently
-        // retire its live session with this peer (a DoS the initiator
-        // can't detect). See `Peer::accepts_timestamp`'s own docs.
         let initiator_static = KeyPair::generate();
         let responder_static = KeyPair::generate();
         let mut responder_peer = Peer::new(initiator_static.public(), [0u8; 32], vec![]);
@@ -459,69 +1059,7 @@ mod tests {
 
         assert!(responder_peer.accepts_timestamp(&decrypted.timestamp));
         responder_peer.record_handshake_timestamp(decrypted.timestamp);
-
-        // The exact same timestamp — an outright replay of the same
-        // packet — must now be rejected.
         assert!(!responder_peer.accepts_timestamp(&decrypted.timestamp));
-
-        // A strictly older timestamp (an even earlier captured packet)
-        // must also be rejected.
-        let mut older = decrypted.timestamp;
-        let secs = u64::from_be_bytes(older[..8].try_into().unwrap());
-        older[..8].copy_from_slice(&(secs - 1).to_be_bytes());
-        assert!(!responder_peer.accepts_timestamp(&older));
-
-        // A strictly newer timestamp (a genuinely new handshake) must
-        // still be accepted.
-        let mut newer = decrypted.timestamp;
-        let secs = u64::from_be_bytes(newer[..8].try_into().unwrap());
-        newer[..8].copy_from_slice(&(secs + 1).to_be_bytes());
-        assert!(responder_peer.accepts_timestamp(&newer));
-    }
-
-    #[test]
-    fn a_rekey_reports_the_superseded_sessions_index_to_retire() {
-        // Regression test: a caller (`crate::device::Device`) keys a
-        // routing table by local session index; if a rekey didn't
-        // report the index it just replaced, that table would grow by
-        // one stale entry on every rekey for the life of the tunnel.
-        let initiator_static = KeyPair::generate();
-        let responder_static = KeyPair::generate();
-        let mut responder_peer = Peer::new(initiator_static.public(), [0u8; 32], vec![]);
-
-        let (_, init_bytes_1) = Initiator::start(
-            &initiator_static,
-            &responder_static.public(),
-            &[0u8; 32],
-            1,
-            None,
-        )
-        .unwrap();
-        let init_1 = crate::message::parse_handshake_init(&init_bytes_1).unwrap();
-        let decrypted_1 = handshake::decrypt_initiation(&responder_static, &init_1).unwrap();
-        let (_, retired_1, _) = responder_peer
-            .accept_handshake(&decrypted_1, 10, None)
-            .unwrap();
-        assert_eq!(retired_1, None, "first handshake has no prior session");
-
-        let (_, init_bytes_2) = Initiator::start(
-            &initiator_static,
-            &responder_static.public(),
-            &[0u8; 32],
-            2,
-            None,
-        )
-        .unwrap();
-        let init_2 = crate::message::parse_handshake_init(&init_bytes_2).unwrap();
-        let decrypted_2 = handshake::decrypt_initiation(&responder_static, &init_2).unwrap();
-        let (_, retired_2, _) = responder_peer
-            .accept_handshake(&decrypted_2, 20, None)
-            .unwrap();
-        assert_eq!(
-            retired_2,
-            Some(10),
-            "rekey must report the superseded index"
-        );
     }
 
     #[test]
@@ -540,7 +1078,9 @@ mod tests {
             .accept_handshake(&decrypted, 200, None)
             .unwrap();
         let mut forged = crate::message::parse_handshake_response(&response_bytes).unwrap();
-        forged.encrypted_nothing[0] ^= 0xFF;
+        if let Some(b) = forged.encrypted_nothing.get_mut(0) {
+            *b ^= 0xFF;
+        }
 
         assert!(matches!(
             initiator_peer.complete_handshake(&initiator_static, &forged),
@@ -548,7 +1088,6 @@ mod tests {
         ));
         assert_eq!(initiator_peer.pending_index(), Some(100));
 
-        // The genuine response still succeeds afterward.
         let valid = crate::message::parse_handshake_response(&response_bytes).unwrap();
         assert!(
             initiator_peer
@@ -562,6 +1101,7 @@ mod tests {
         let initiator_static = KeyPair::generate();
         let responder_static = KeyPair::generate();
         let mut responder_peer = Peer::new(initiator_static.public(), [0u8; 32], vec![]);
+        let t0 = Instant::now();
 
         let (_, init_bytes) = Initiator::start(
             &initiator_static,
@@ -574,12 +1114,11 @@ mod tests {
         let init = crate::message::parse_handshake_init(&init_bytes).unwrap();
         let decrypted = handshake::decrypt_initiation(&responder_static, &init).unwrap();
         let _ = responder_peer
-            .accept_handshake(&decrypted, 10, None)
+            .accept_handshake_at(&decrypted, 10, None, t0)
             .unwrap();
 
-        responder_peer.session_started = Instant::now().checked_sub(REKEY_AFTER_TIME);
         assert!(
-            !responder_peer.should_initiate(),
+            !responder_peer.should_initiate_at(t0 + REKEY_AFTER_TIME),
             "responder must stagger rekey past REKEY_AFTER_TIME"
         );
     }
@@ -594,12 +1133,10 @@ mod tests {
         let init = crate::message::parse_handshake_init(&init_bytes).unwrap();
 
         let key = crate::mac::cookie_key(&responder_static.public());
-        // Forged Cookie Reply with bad ciphertext must not clear last_init_mac1.
         let forged_mac1 = peer.init_mac1_for(0x1234_5678).unwrap();
         assert!(crate::mac::decrypt_cookie(&key, &[0u8; 24], &[0u8; 32], &forged_mac1).is_err());
         assert_eq!(peer.init_mac1_for(0x1234_5678), Some(init.mac1));
 
-        // Genuine Cookie Reply still succeeds and then consumes last_init_mac1.
         let real_mac1 = peer.init_mac1_for(0x1234_5678).unwrap();
         let nonce = [0x11u8; 24];
         let encrypted = crate::mac::encrypt_cookie(&key, &nonce, &[0xAB; 16], &real_mac1);

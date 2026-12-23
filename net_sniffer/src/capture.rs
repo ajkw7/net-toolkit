@@ -21,10 +21,7 @@ struct CaptureInterface {
 
 #[cfg(any(not(target_os = "windows"), feature = "npcap"))]
 use crate::ethernet;
-use crate::{
-    cli::Args, flow::FlowTable, pcap::PcapWriter, pcapng::PcapNgWriter,
-    quic::QuicConnectionTracker, stats::Stats,
-};
+use crate::{cli::Args, context::SniffContext, pcap::PcapWriter, pcapng::PcapNgWriter};
 
 /// Either capture-file format this crate can write, selected by
 /// [`PcapOutput::create`] from the `--write` path's extension — so the
@@ -78,11 +75,7 @@ pub struct CaptureEngine {
     #[cfg_attr(all(target_os = "windows", not(feature = "npcap")), allow(dead_code))]
     args: Args,
     #[cfg_attr(all(target_os = "windows", not(feature = "npcap")), allow(dead_code))]
-    stats: Arc<Stats>,
-    #[cfg_attr(all(target_os = "windows", not(feature = "npcap")), allow(dead_code))]
-    flows: Arc<FlowTable>,
-    #[cfg_attr(all(target_os = "windows", not(feature = "npcap")), allow(dead_code))]
-    quic_tracker: Arc<QuicConnectionTracker>,
+    ctx: SniffContext,
     // Shared so run()'s Ctrl+C handler can also flush it before exit.
     #[cfg_attr(all(target_os = "windows", not(feature = "npcap")), allow(dead_code))]
     pcap: Arc<Mutex<Option<PcapOutput>>>,
@@ -92,9 +85,7 @@ impl CaptureEngine {
     /// Selects an interface (or `args.interface` if set) and builds an engine for it.
     pub fn new(
         args: Args,
-        stats: Arc<Stats>,
-        flows: Arc<FlowTable>,
-        quic_tracker: Arc<QuicConnectionTracker>,
+        ctx: SniffContext,
         pcap: Arc<Mutex<Option<PcapOutput>>>,
     ) -> Result<Self> {
         let interface = select_interface(args.interface.as_deref())?;
@@ -102,9 +93,7 @@ impl CaptureEngine {
         Ok(Self {
             interface,
             args,
-            stats,
-            flows,
-            quic_tracker,
+            ctx,
             pcap,
         })
     }
@@ -166,13 +155,13 @@ impl CaptureEngine {
     ) -> Result<()> {
         while running.load(Ordering::SeqCst) {
             if let Some(limit) = self.args.max_packets
-                && self.stats.total() >= limit
+                && self.ctx.stats.total() >= limit
             {
                 break;
             }
             match rx.next() {
                 Ok(frame) => {
-                    self.stats.packet();
+                    self.ctx.stats.packet();
 
                     {
                         let mut pcap = self.pcap.lock().unwrap_or_else(|poisoned| {
@@ -186,16 +175,10 @@ impl CaptureEngine {
                         }
                     }
 
-                    ethernet::handle_frame(
-                        frame,
-                        &self.args,
-                        &self.stats,
-                        &self.flows,
-                        &self.quic_tracker,
-                    );
+                    ethernet::handle_frame(frame, &self.args, &self.ctx);
 
                     if let Some(limit) = self.args.max_packets
-                        && self.stats.total() >= limit
+                        && self.ctx.stats.total() >= limit
                     {
                         break;
                     }

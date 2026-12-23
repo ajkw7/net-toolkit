@@ -24,6 +24,7 @@ pub struct Stats {
     dhcp: AtomicU64,
     http: AtomicU64,
     tls: AtomicU64,
+    ech: AtomicU64,
     quic: AtomicU64,
 
     bytes: AtomicU64,
@@ -58,6 +59,7 @@ impl Stats {
             dhcp: AtomicU64::new(0),
             http: AtomicU64::new(0),
             tls: AtomicU64::new(0),
+            ech: AtomicU64::new(0),
             quic: AtomicU64::new(0),
 
             bytes: AtomicU64::new(0),
@@ -125,6 +127,16 @@ impl Stats {
         Self::inc(&self.tls);
     }
 
+    /// Increments the count of observed TLS/QUIC Encrypted Client Hello (ECH) handshakes.
+    pub fn ech(&self) {
+        Self::inc(&self.ech);
+    }
+
+    /// Returns the number of observed ECH handshakes.
+    pub fn ech_count(&self) -> u64 {
+        self.ech.load(Ordering::Relaxed)
+    }
+
     pub fn bytes(&self, n: u64) {
         self.bytes.fetch_add(n, Ordering::Relaxed);
     }
@@ -181,6 +193,7 @@ impl Stats {
         println!("DHCP     : {}", self.dhcp.load(Ordering::Relaxed));
         println!("HTTP     : {}", self.http.load(Ordering::Relaxed));
         println!("TLS      : {}", self.tls.load(Ordering::Relaxed));
+        println!("ECH      : {}", self.ech.load(Ordering::Relaxed));
         println!("QUIC     : {}", self.quic.load(Ordering::Relaxed));
     }
 }

@@ -1,5 +1,5 @@
 //! The crate's single error type, so callers don't need to depend on
-//! `dns-parser`'s or `socket2`'s error types themselves.
+//! `socket2`'s error types themselves.
 
 use thiserror::Error;
 

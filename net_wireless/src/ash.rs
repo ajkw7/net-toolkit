@@ -489,6 +489,10 @@ pub struct AshHost<T> {
     pending_frames: VecDeque<Frame>,
 }
 
+/// Most frames [`AshHost`] keeps for later. An NCP that sends `DATA` faster
+/// than the caller asks for it would otherwise use up all memory.
+const MAX_PENDING_FRAMES: usize = 256;
+
 impl<T: Read + Write> AshHost<T> {
     /// [`AshHost::connect_with_window`] with `DEFAULT_WINDOW_SIZE` (1 — stop-and-wait).
     pub fn connect(io: T) -> Result<Self, SerialDriverError> {
@@ -531,6 +535,21 @@ impl<T: Read + Write> AshHost<T> {
     fn read_wire_frame(&mut self) -> Result<Frame, SerialDriverError> {
         let raw = read_frame(&mut self.io, &mut self.flow_paused)?;
         Frame::decode(&raw)
+    }
+
+    fn check_pending_capacity(&self) -> Result<(), SerialDriverError> {
+        if self.pending_frames.len() >= MAX_PENDING_FRAMES {
+            return Err(SerialDriverError::Malformed(
+                "too many unread ASH frames; receive_data must be called more often".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn stash_frame(&mut self, frame: Frame) -> Result<(), SerialDriverError> {
+        self.check_pending_capacity()?;
+        self.pending_frames.push_back(frame);
+        Ok(())
     }
 
     fn read_one_frame(&mut self) -> Result<Frame, SerialDriverError> {
@@ -576,7 +595,7 @@ impl<T: Read + Write> AshHost<T> {
             match read_frame(&mut self.io, &mut self.flow_paused) {
                 Ok(raw) => {
                     let frame = Frame::decode(&raw)?;
-                    self.pending_frames.push_back(frame);
+                    self.stash_frame(frame)?;
                 }
                 Err(SerialDriverError::Timeout) => {} // still paused (or not); keep checking
                 Err(e) => return Err(e),
@@ -592,6 +611,8 @@ impl<T: Read + Write> AshHost<T> {
     /// `MAX_RETRANSMITS` times. Always stop-and-wait, regardless of
     /// `window_size` — use [`AshHost::send_batch`] to actually pipeline.
     pub fn send_data(&mut self, payload: &[u8]) -> Result<(), SerialDriverError> {
+        // Each call can add only a few (see `MAX_STRAY_FRAMES`).
+        self.check_pending_capacity()?;
         let frm_num = self.next_frm_num;
         let acknowledges_us = (frm_num + 1) % 8;
         let mut retransmit = false;
@@ -695,7 +716,11 @@ impl<T: Read + Write> AshHost<T> {
                 Ok(Frame::Ack { ack_num }) => apply_cumulative_ack(&mut window, ack_num),
                 Ok(data @ Frame::Data { ack_num, .. }) => {
                     apply_cumulative_ack(&mut window, ack_num);
-                    self.pending_frames.push_back(data);
+                    let stashed = self.stash_frame(data);
+                    if let (Err(_), Some(&(f, _))) = (&stashed, window.front()) {
+                        self.next_frm_num = f;
+                    }
+                    stashed?;
                 }
                 Ok(Frame::Nak { ack_num }) => {
                     apply_cumulative_ack(&mut window, ack_num);
@@ -1458,6 +1483,62 @@ mod tests {
         let mut host = AshHost::connect(&mut transport).unwrap();
         host.send_data(&[9]).unwrap();
         assert_eq!(host.receive_data().unwrap(), vec![0x55]);
+    }
+
+    /// `count` peer DATA frames, each acknowledging one more of ours.
+    fn acknowledging_data(count: usize) -> Vec<u8> {
+        let mut bytes = rstack_bytes();
+        for n in 0..count {
+            bytes.extend(
+                Frame::Data {
+                    frm_num: (n % 8) as u8,
+                    ack_num: ((n + 1) % 8) as u8,
+                    retransmit: false,
+                    payload: vec![0x55],
+                }
+                .encode(),
+            );
+        }
+        bytes
+    }
+
+    #[test]
+    fn unread_peer_data_is_bounded() {
+        let count = MAX_PENDING_FRAMES + 1;
+        let mut transport = MockTransport::new(&acknowledging_data(count));
+        let mut host = AshHost::connect(&mut transport).unwrap();
+        let payloads = vec![&[1u8][..]; count];
+        assert!(matches!(
+            host.send_batch(&payloads),
+            Err(SerialDriverError::Malformed(_))
+        ));
+        assert_eq!(host.pending_frames.len(), MAX_PENDING_FRAMES);
+        assert!(matches!(
+            host.send_data(&[1]),
+            Err(SerialDriverError::Malformed(_))
+        ));
+
+        // Nothing was lost, and reading makes room again.
+        for _ in 0..MAX_PENDING_FRAMES {
+            assert_eq!(host.receive_data().unwrap(), [0x55]);
+        }
+        assert!(host.pending_frames.is_empty());
+    }
+
+    #[test]
+    fn unread_peer_data_is_bounded_while_flow_paused() {
+        let mut inbound = rstack_bytes();
+        inbound.push(XOFF);
+        inbound.extend(acknowledging_data(1));
+        let mut transport = MockTransport::new(&inbound);
+        let mut host = AshHost::connect(&mut transport).unwrap();
+        host.flow_paused = true;
+        host.pending_frames = vec![Frame::Rst; MAX_PENDING_FRAMES].into();
+        assert!(matches!(
+            host.wait_while_flow_paused(),
+            Err(SerialDriverError::Malformed(_))
+        ));
+        assert_eq!(host.pending_frames.len(), MAX_PENDING_FRAMES);
     }
 
     #[test]

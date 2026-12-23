@@ -22,13 +22,6 @@ cargo test --workspace
 ```
 
 - If dependencies changed, also run `cargo deny check` (enforces `deny.toml`).
-- If `rns_bridge/` changed:
-
-```sh
-ruff check rns_bridge
-mypy --config-file rns_bridge/pyproject.toml rns_bridge
-python -m pytest rns_bridge/tests
-```
 
 ## Security
 
@@ -37,5 +30,4 @@ Every tool parses or reacts to untrusted input (raw packets, `sshd` logs, remote
 ## Commits and PRs
 
 - Keep commits scoped to one crate or concern where practical.
-- Update the affected crate's section in [CHANGELOG.md](CHANGELOG.md) under `[Unreleased]` for user-visible changes.
 - Add doc comments and, where appropriate, a doctest or `examples/` entry for new public APIs.

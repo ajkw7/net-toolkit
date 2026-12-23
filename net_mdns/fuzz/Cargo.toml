@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-dns-parser = "0.8"
+net_dns = { path = "../../net_dns" }
 
 [dependencies.net_mdns]
 path = ".."

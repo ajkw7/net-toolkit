@@ -33,10 +33,10 @@ allow = [
     "BSD-3-Clause",
     "BSL-1.0",
     "CC0-1.0",
-    # `webpki-roots`' own license for its compiled-in Mozilla root cert
-    # bundle (net_resolver) — a data-licensing agreement, not a
-    # software copyleft: permissive, no share-alike obligation, only
-    # requires preserving the license notice.
+    # `webpki-roots`' own license for its optional compiled-in Mozilla
+    # root cert bundle (net_resolver `--features webpki-roots`) — a
+    # data-licensing agreement, not a software copyleft: permissive, no
+    # share-alike obligation, only requires preserving the license notice.
     "CDLA-Permissive-2.0",
     "ISC",
     "MIT",

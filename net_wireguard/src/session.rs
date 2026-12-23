@@ -119,18 +119,41 @@ pub struct Session {
 impl Session {
     /// Starts a new session from a handshake's derived keys, with both
     /// counters at zero and its [`REJECT_AFTER_TIME`] clock starting now.
+    #[allow(dead_code)]
     #[must_use]
     pub fn new(keys: TransportKeys) -> Self {
+        Self::new_at(keys, Instant::now())
+    }
+
+    /// Starts a new session with an explicit `now` timestamp.
+    #[must_use]
+    pub fn new_at(keys: TransportKeys, now: Instant) -> Self {
         Self {
             keys,
             send_counter: 0,
             replay_window: ReplayWindow::new(),
-            started: Instant::now(),
+            started: now,
         }
     }
 
-    fn expired(&self) -> bool {
-        self.send_counter >= REJECT_AFTER_MESSAGES || self.started.elapsed() >= REJECT_AFTER_TIME
+    /// Number of transport messages encrypted so far on this session.
+    #[must_use]
+    pub fn send_counter(&self) -> u64 {
+        self.send_counter
+    }
+
+    /// Timestamp when this session was established.
+    #[must_use]
+    pub fn started(&self) -> Instant {
+        self.started
+    }
+
+    /// Whether this session has exceeded [`REJECT_AFTER_MESSAGES`] or
+    /// [`REJECT_AFTER_TIME`] as of `now`.
+    #[must_use]
+    pub fn expired_at(&self, now: Instant) -> bool {
+        self.send_counter >= REJECT_AFTER_MESSAGES
+            || now.saturating_duration_since(self.started) >= REJECT_AFTER_TIME
     }
 
     /// Encrypts `plaintext` as a complete Transport Data message
@@ -143,12 +166,26 @@ impl Session {
     /// [`REJECT_AFTER_TIME`] — the whitepaper requires refusing to send
     /// more either way; the caller must establish a new session (a new
     /// handshake) first.
+    #[allow(dead_code)]
     pub fn encrypt(
         &mut self,
         receiver_index: u32,
         plaintext: &[u8],
     ) -> Result<Vec<u8>, WireGuardError> {
-        if self.expired() {
+        self.encrypt_at(receiver_index, plaintext, Instant::now())
+    }
+
+    /// Encrypts `plaintext` using an explicit `now` timestamp.
+    ///
+    /// # Errors
+    /// Returns [`WireGuardError::SessionExpired`] if expired at `now`.
+    pub fn encrypt_at(
+        &mut self,
+        receiver_index: u32,
+        plaintext: &[u8],
+        now: Instant,
+    ) -> Result<Vec<u8>, WireGuardError> {
+        if self.expired_at(now) {
             return Err(WireGuardError::SessionExpired);
         }
         let counter = self.send_counter;
@@ -187,10 +224,23 @@ impl Session {
     /// Returns [`WireGuardError::Replayed`] if `counter` is a replay or
     /// too old, [`WireGuardError::AeadAuthFailed`] if the tag doesn't
     /// verify, or [`WireGuardError::SessionExpired`] past the message
-    /// count or age limit (mirrors [`Self::encrypt`]'s own limit,
-    /// applied to the receive side).
+    /// count or age limit.
     pub fn decrypt(&mut self, counter: u64, ciphertext: &[u8]) -> Result<Vec<u8>, WireGuardError> {
-        if self.expired() || counter >= REJECT_AFTER_MESSAGES {
+        self.decrypt_at(counter, ciphertext, Instant::now())
+    }
+
+    /// Decrypts one Transport Data message using an explicit `now` timestamp.
+    ///
+    /// # Errors
+    /// Returns [`WireGuardError::Replayed`], [`WireGuardError::AeadAuthFailed`],
+    /// or [`WireGuardError::SessionExpired`].
+    pub fn decrypt_at(
+        &mut self,
+        counter: u64,
+        ciphertext: &[u8],
+        now: Instant,
+    ) -> Result<Vec<u8>, WireGuardError> {
+        if self.expired_at(now) || counter >= REJECT_AFTER_MESSAGES {
             return Err(WireGuardError::SessionExpired);
         }
         if !self.replay_window.will_accept(counter) {

@@ -1,13 +1,12 @@
 #![no_main]
 
-use dns_parser::Packet;
 use libfuzzer_sys::fuzz_target;
+use net_dns::Packet;
 use net_mdns::record::{fuzz_merge_records_for_service, fuzz_merge_records_into};
 use std::collections::HashMap;
 
-// `Packet::parse` is `dns_parser`'s own wire-format decode (an already
-// widely-used external dependency); what this crate wrote itself, and
-// what previously had a real RFC 6762 §10.1 goodbye-handling bug, is
+// `Packet::parse` is `net_dns`'s wire-format decode, which must survive
+// any bytes. What previously had a real RFC 6762 §10.1 goodbye-handling bug, is
 // `merge_records_into`'s own record-walking logic downstream of that
 // parse. Feeding it real (if arbitrary) parsed records, across repeated
 // calls that accumulate into the same maps the way a real multi-packet

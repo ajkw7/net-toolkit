@@ -1,27 +1,19 @@
-use std::{net::IpAddr, sync::Arc};
+use std::net::IpAddr;
 
 use etherparse::UdpHeaderSlice;
 
 use crate::{
     cli::{Args, ProtocolFilter},
-    colors, dhcp, dns,
-    flow::{FlowKey, FlowTable, Protocol},
-    quic::{self, QuicConnectionTracker},
-    stats::Stats,
-    util,
+    colors,
+    context::SniffContext,
+    dhcp, dns,
+    flow::{FlowKey, Protocol},
+    quic, util,
 };
 
 /// Parses a UDP datagram, logs it (or hands off to a more specific
 /// dissector), and updates flow tracking.
-pub fn handle_udp(
-    src: IpAddr,
-    dst: IpAddr,
-    packet: &[u8],
-    args: &Args,
-    stats: &Arc<Stats>,
-    flows: &Arc<FlowTable>,
-    quic_tracker: &QuicConnectionTracker,
-) {
+pub fn handle_udp(src: IpAddr, dst: IpAddr, packet: &[u8], args: &Args, ctx: &SniffContext) {
     if !args.protocol_enabled(&ProtocolFilter::Udp)
         && !args.protocol_enabled(&ProtocolFilter::Dns)
         && !args.protocol_enabled(&ProtocolFilter::Mdns)
@@ -74,11 +66,12 @@ pub fn handle_udp(
         sport,
         dport,
     };
-    if dispatch_specific_protocol(endpoints, payload, args, stats, quic_tracker) {
-        stats.udp();
-        flows.update(
+    if dispatch_specific_protocol(endpoints, payload, args, ctx) {
+        ctx.stats.udp();
+        ctx.flows.update_with_dns(
             FlowKey::new(Protocol::Udp, src, Some(sport), dst, Some(dport)),
             payload.len(),
+            &ctx.dns_cache,
         );
         if args.hex && !payload.is_empty() {
             util::hex_dump(payload, args.hex_limit);
@@ -91,10 +84,11 @@ pub fn handle_udp(
         return;
     }
 
-    stats.udp();
-    flows.update(
+    ctx.stats.udp();
+    ctx.flows.update_with_dns(
         FlowKey::new(Protocol::Udp, src, Some(sport), dst, Some(dport)),
         payload.len(),
+        &ctx.dns_cache,
     );
 
     // Hide multicast discovery noise
@@ -123,8 +117,7 @@ fn dispatch_specific_protocol(
     endpoints: quic::Endpoints,
     payload: &[u8],
     args: &Args,
-    stats: &Arc<Stats>,
-    quic_tracker: &QuicConnectionTracker,
+    ctx: &SniffContext,
 ) -> bool {
     let quic::Endpoints {
         src,
@@ -134,20 +127,21 @@ fn dispatch_specific_protocol(
     } = endpoints;
 
     let is_dns = sport == 53 || dport == 53;
-    if is_dns && dns::handle_dns(src, dst, payload, args, stats) {
+    if is_dns && dns::handle_dns(src, dst, payload, args, ctx) {
         return true;
     }
 
     let is_mdns = sport == 5353 || dport == 5353;
-    if is_mdns && dns::handle_mdns(src, dst, payload, args, stats) {
+    if is_mdns && dns::handle_mdns(src, dst, payload, args, ctx) {
         return true;
     }
 
     let is_dhcp = matches!(sport, 67 | 68) || matches!(dport, 67 | 68);
-    if is_dhcp && dhcp::handle_dhcp(src, dst, sport, dport, payload, args, stats) {
+    if is_dhcp && dhcp::handle_dhcp(src, dst, sport, dport, payload, args, &ctx.stats) {
         return true;
     }
 
-    let is_quic = sport == 443 || dport == 443;
-    is_quic && quic::handle_quic(endpoints, payload, args, stats, quic_tracker)
+    let is_quic_port = matches!(sport, 443 | 853 | 8443) || matches!(dport, 443 | 853 | 8443);
+    let is_quic = is_quic_port || ctx.quic.recognizes_flow(src, sport, dst, dport);
+    is_quic && quic::handle_quic(endpoints, payload, args, ctx)
 }

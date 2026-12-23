@@ -402,7 +402,24 @@ fn udp_checksum(header: &Ipv6Header, src_port: u16, dst_port: u16, udp_payload: 
 /// claiming `next_header: 17`, but [`compress`] never fails outright,
 /// so this just skips the optimization and falls back to a plain
 /// inline next-header instead.
+/// Options controlling optional RFC 6282 compression behaviors.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompressOptions {
+    /// Elide the UDP checksum (`C=1`, RFC 6282 §4.3.3). Callers must only
+    /// enable this when upper-layer integrity protection is guaranteed;
+    /// [`decompress`] recomputes the checksum from the IPv6 pseudo-header.
+    pub elide_udp_checksum: bool,
+}
+
+const EID_NESTED_IPV6: u8 = 7;
+const PROTO_IPV6: u8 = 41;
+const MAX_IPV6_NESTING: usize = 4;
+
 fn nhc_udp(payload: &[u8]) -> Option<(Vec<u8>, &[u8])> {
+    nhc_udp_with_options(payload, CompressOptions::default())
+}
+
+fn nhc_udp_with_options(payload: &[u8], options: CompressOptions) -> Option<(Vec<u8>, &[u8])> {
     let udp_header = payload.get(..8)?;
     let src_port = u16::from_be_bytes(udp_header.get(0..2)?.try_into().ok()?);
     let dst_port = u16::from_be_bytes(udp_header.get(2..4)?.try_into().ok()?);
@@ -414,10 +431,18 @@ fn nhc_udp(payload: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     }
 
     let (p, port_bytes) = compress_ports(src_port, dst_port);
-    let mut nhc = Vec::with_capacity(1 + port_bytes.len() + 2);
-    nhc.push(0xF0 | p); // 11110, C=0, P
+    let c_bit = if options.elide_udp_checksum {
+        0x04
+    } else {
+        0x00
+    };
+    let mut nhc =
+        Vec::with_capacity(1 + port_bytes.len() + if options.elide_udp_checksum { 0 } else { 2 });
+    nhc.push(0xF0 | c_bit | p);
     nhc.extend_from_slice(&port_bytes);
-    nhc.extend_from_slice(checksum);
+    if !options.elide_udp_checksum {
+        nhc.extend_from_slice(checksum);
+    }
     Some((nhc, udp_payload))
 }
 
@@ -488,6 +513,9 @@ enum NextHeaderTail {
         dst_port: u16,
         checksum: Option<u16>,
     },
+    /// RFC 6282 §4.2 `EID=7` (`0xEE`, `NH=0`): next bytes are a nested
+    /// `LOWPAN_IPHC` header representing an encapsulated IPv6 packet (proto 41).
+    NestedIpv6,
 }
 
 /// The Next Header field's decoded form: zero or more chained
@@ -543,6 +571,17 @@ impl NextHeaderField {
                 ));
             }
             let eid = (dispatch >> 1) & 0b111;
+            if eid == EID_NESTED_IPV6 {
+                if dispatch & 1 != 0 {
+                    return Err(CodecError::InvalidHeader(
+                        "EID=7 nested IPv6 NHC must have NH=0".into(),
+                    ));
+                }
+                return Ok(Self {
+                    ext_layers,
+                    tail: NextHeaderTail::NestedIpv6,
+                });
+            }
             let Some(protocol) = eid_to_protocol(eid) else {
                 return Err(CodecError::InvalidHeader(format!(
                     "unsupported IPv6 extension header NHC EID {eid}"
@@ -637,6 +676,12 @@ impl NextHeaderField {
                 body.extend_from_slice(&checksum.to_be_bytes());
                 body.extend_from_slice(udp_payload);
                 (17, body)
+            }
+            NextHeaderTail::NestedIpv6 => {
+                let rest = data
+                    .get(idx..)
+                    .expect("idx <= data.len(), checked by the caller");
+                (PROTO_IPV6, rest.to_vec())
             }
         };
 
@@ -735,6 +780,138 @@ fn parse_plain_ext_header(next_header: u8, payload: &[u8]) -> Option<(u8, &[u8],
     Some((inner_next, options, rest))
 }
 
+fn parse_plain_ipv6_packet(bytes: &[u8]) -> Option<(Ipv6Header, &[u8])> {
+    let hdr = bytes.get(..40)?;
+    let vtc_fl = u32::from_be_bytes(hdr.get(0..4)?.try_into().ok()?);
+    if (vtc_fl >> 28) != 6 {
+        return None;
+    }
+    let payload_len = usize::from(u16::from_be_bytes(hdr.get(4..6)?.try_into().ok()?));
+    let body = bytes.get(40..)?;
+    if payload_len != body.len() {
+        return None;
+    }
+    let traffic_class = ((vtc_fl >> 20) & 0xFF) as u8;
+    let flow_label = vtc_fl & 0x000F_FFFF;
+    let next_header = *hdr.get(6)?;
+    let hop_limit = *hdr.get(7)?;
+    let src_bytes: [u8; 16] = hdr.get(8..24)?.try_into().ok()?;
+    let dst_bytes: [u8; 16] = hdr.get(24..40)?.try_into().ok()?;
+    Some((
+        Ipv6Header {
+            traffic_class,
+            flow_label,
+            next_header,
+            hop_limit,
+            src: Ipv6Addr::from(src_bytes),
+            dst: Ipv6Addr::from(dst_bytes),
+        },
+        body,
+    ))
+}
+
+fn serialize_ipv6_header(header: &Ipv6Header, payload_len: usize) -> Result<[u8; 40], CodecError> {
+    let plen = u16::try_from(payload_len)
+        .map_err(|_| CodecError::InvalidHeader("nested IPv6 payload exceeds 65535 bytes".into()))?;
+    let mut out = [0u8; 40];
+    let vtc_fl =
+        (6u32 << 28) | (u32::from(header.traffic_class) << 20) | (header.flow_label & 0x000F_FFFF);
+    if let Some(s) = out.get_mut(0..4) {
+        s.copy_from_slice(&vtc_fl.to_be_bytes());
+    }
+    if let Some(s) = out.get_mut(4..6) {
+        s.copy_from_slice(&plen.to_be_bytes());
+    }
+    if let Some(b) = out.get_mut(6) {
+        *b = header.next_header;
+    }
+    if let Some(b) = out.get_mut(7) {
+        *b = header.hop_limit;
+    }
+    if let Some(s) = out.get_mut(8..24) {
+        s.copy_from_slice(&header.src.octets());
+    }
+    if let Some(s) = out.get_mut(24..40) {
+        s.copy_from_slice(&header.dst.octets());
+    }
+    Ok(out)
+}
+
+fn compress_ext_chain(
+    mut next_header: u8,
+    mut payload: &[u8],
+    options: CompressOptions,
+    src_l2: Option<&L2Addr>,
+    dst_l2: Option<&L2Addr>,
+    contexts: &AddressContexts,
+    nesting_left: usize,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut nhc = Vec::new();
+    let mut encoded_any = false;
+
+    for layer in 1..=MAX_NHC_EXT_HEADERS {
+        if let Some((inner_next, ext_opts, rest)) = parse_plain_ext_header(next_header, payload)
+            && let Some(eid) = protocol_to_eid(next_header)
+        {
+            let can_chain_ext = parse_plain_ext_header(inner_next, rest).is_some()
+                && protocol_to_eid(inner_next).is_some();
+            let can_chain_udp = inner_next == 17 && nhc_udp_with_options(rest, options).is_some();
+            let can_chain_ipv6 = nesting_left > 0
+                && inner_next == PROTO_IPV6
+                && parse_plain_ipv6_packet(rest).is_some();
+            // What follows the last layer that `NextHeaderField::read` accepts
+            // must stay uncompressed.
+            let can_chain = can_chain_ext || can_chain_udp || can_chain_ipv6;
+            let layer_nh = u8::from(layer < MAX_NHC_EXT_HEADERS && can_chain);
+            nhc.push(0xE0 | (eid << 1) | layer_nh);
+            if layer_nh == 0 {
+                nhc.push(inner_next);
+            }
+            if eid != EID_FRAGMENT {
+                let length: u8 = ext_opts.len().try_into().ok()?;
+                nhc.push(length);
+            }
+            nhc.extend_from_slice(ext_opts);
+            encoded_any = true;
+            next_header = inner_next;
+            payload = rest;
+            if layer_nh == 0 {
+                return Some((nhc, payload.to_vec()));
+            }
+            continue;
+        }
+        break;
+    }
+
+    if next_header == PROTO_IPV6
+        && nesting_left > 0
+        && let Some((inner_hdr, inner_body)) = parse_plain_ipv6_packet(payload)
+    {
+        nhc.push(0xE0 | (EID_NESTED_IPV6 << 1)); // EID=7, NH=0
+        let inner_wire = compress_inner(
+            &inner_hdr,
+            inner_body,
+            src_l2,
+            dst_l2,
+            contexts,
+            options,
+            nesting_left - 1,
+        );
+        nhc.extend_from_slice(&inner_wire);
+        return Some((nhc, Vec::new()));
+    }
+
+    if next_header == 17
+        && let Some((udp_nhc, udp_payload)) = nhc_udp_with_options(payload, options)
+    {
+        nhc.extend_from_slice(&udp_nhc);
+        return Some((nhc, udp_payload.to_vec()));
+    }
+
+    encoded_any.then(|| (nhc, payload.to_vec()))
+}
+
+#[allow(dead_code)]
 fn nhc_ext_header(next_header: u8, payload: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let (inner_next, options, rest) = parse_plain_ext_header(next_header, payload)?;
     let eid = protocol_to_eid(next_header)?;
@@ -962,14 +1139,54 @@ fn encode_multicast(addr: &Ipv6Addr, contexts: &AddressContexts) -> AddressEncod
     }
 }
 
-/// Compresses `header` per RFC 6282 IPHC and appends `payload` — NHC-UDP
-/// compressed first if applicable (RFC 6282 §4.3.3).
+/// Compresses `header` per RFC 6282 IPHC with default options.
 pub fn compress(
     header: &Ipv6Header,
     payload: &[u8],
     src_l2: Option<&L2Addr>,
     dst_l2: Option<&L2Addr>,
     contexts: &AddressContexts,
+) -> Vec<u8> {
+    compress_with_options(
+        header,
+        payload,
+        src_l2,
+        dst_l2,
+        contexts,
+        CompressOptions::default(),
+    )
+}
+
+/// Compresses `header` per RFC 6282 IPHC with configurable [`CompressOptions`],
+/// supporting chained extension headers, optional `C=1` elided UDP checksum,
+/// and iterative `EID=7` nested IPv6 headers (up to `MAX_IPV6_NESTING`).
+pub fn compress_with_options(
+    header: &Ipv6Header,
+    payload: &[u8],
+    src_l2: Option<&L2Addr>,
+    dst_l2: Option<&L2Addr>,
+    contexts: &AddressContexts,
+    options: CompressOptions,
+) -> Vec<u8> {
+    compress_inner(
+        header,
+        payload,
+        src_l2,
+        dst_l2,
+        contexts,
+        options,
+        MAX_IPV6_NESTING,
+    )
+}
+
+fn compress_inner(
+    header: &Ipv6Header,
+    payload: &[u8],
+    src_l2: Option<&L2Addr>,
+    dst_l2: Option<&L2Addr>,
+    contexts: &AddressContexts,
+    options: CompressOptions,
+    nesting_left: usize,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(2 + payload.len());
 
@@ -982,13 +1199,15 @@ pub fn compress(
         _ => (0b00, true),
     };
 
-    let nhc: Option<(Vec<u8>, Vec<u8>)> =
-        nhc_ext_header(header.next_header, payload).or_else(|| {
-            (header.next_header == 17)
-                .then(|| nhc_udp(payload))
-                .flatten()
-                .map(|(bytes, udp_payload)| (bytes, udp_payload.to_vec()))
-        });
+    let nhc = compress_ext_chain(
+        header.next_header,
+        payload,
+        options,
+        src_l2,
+        dst_l2,
+        contexts,
+        nesting_left,
+    );
     let nh = u8::from(nhc.is_some());
     let byte0 = 0x60 | (tf << 3) | (nh << 2) | hlim;
 
@@ -1221,6 +1440,94 @@ pub fn decompress<'a>(
     dst_l2: Option<&L2Addr>,
     contexts: &AddressContexts,
 ) -> Result<(Ipv6Header, std::borrow::Cow<'a, [u8]>), CodecError> {
+    let (outer_header, outer_payload, nested_layers) =
+        decompress_single_layer(data, src_l2, dst_l2, contexts)?;
+    if !nested_layers {
+        return Ok((outer_header, outer_payload));
+    }
+
+    // Iteratively unwrap EID=7 nested IPv6 headers (bounded by MAX_IPV6_NESTING).
+    let mut layers: Vec<(Ipv6Header, Vec<u8>)> = Vec::new();
+    let mut current_bytes = outer_payload.into_owned();
+    let mut outer_ext_prefix: Vec<u8> = Vec::new();
+    let current_header = outer_header;
+    if current_header.next_header != PROTO_IPV6 {
+        // Preserve outer extension headers that precede the nested IPv6 header.
+        let mut cursor = current_bytes.as_slice();
+        let mut nh = current_header.next_header;
+        for _ in 0..MAX_NHC_EXT_HEADERS {
+            if let Some((inner_next, _opts, rest)) = parse_plain_ext_header(nh, cursor) {
+                let consumed = cursor.len() - rest.len();
+                outer_ext_prefix.extend_from_slice(cursor.get(..consumed).unwrap_or(&[]));
+                cursor = rest;
+                nh = inner_next;
+                if nh == PROTO_IPV6 {
+                    current_bytes = cursor.to_vec();
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    for depth in 0..MAX_IPV6_NESTING {
+        let (inner_hdr, inner_payload, more_nested) =
+            decompress_single_layer(&current_bytes, src_l2, dst_l2, contexts)?;
+        if !more_nested {
+            let mut inner_full = serialize_ipv6_header(&inner_hdr, inner_payload.len())?.to_vec();
+            inner_full.extend_from_slice(&inner_payload);
+            let mut acc = inner_full;
+            for (hdr, ext_prefix) in layers.into_iter().rev() {
+                let mut layer_body = ext_prefix;
+                layer_body.extend_from_slice(&acc);
+                let mut serialized = serialize_ipv6_header(&hdr, layer_body.len())?.to_vec();
+                serialized.extend_from_slice(&layer_body);
+                acc = serialized;
+            }
+            outer_ext_prefix.extend_from_slice(&acc);
+            return Ok((current_header, std::borrow::Cow::Owned(outer_ext_prefix)));
+        }
+        if depth + 1 == MAX_IPV6_NESTING {
+            return Err(CodecError::InvalidHeader(
+                "nested IPv6 header exceeds maximum nesting depth".into(),
+            ));
+        }
+        let mut inner_ext_prefix = Vec::new();
+        let mut next_bytes = inner_payload.into_owned();
+        if inner_hdr.next_header != PROTO_IPV6 {
+            let mut cursor = next_bytes.as_slice();
+            let mut nh = inner_hdr.next_header;
+            for _ in 0..MAX_NHC_EXT_HEADERS {
+                if let Some((inext, _opts, rest)) = parse_plain_ext_header(nh, cursor) {
+                    let consumed = cursor.len() - rest.len();
+                    inner_ext_prefix.extend_from_slice(cursor.get(..consumed).unwrap_or(&[]));
+                    cursor = rest;
+                    nh = inext;
+                    if nh == PROTO_IPV6 {
+                        next_bytes = cursor.to_vec();
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        layers.push((inner_hdr, inner_ext_prefix));
+        current_bytes = next_bytes;
+    }
+
+    Err(CodecError::InvalidHeader(
+        "nested IPv6 header exceeds maximum nesting depth".into(),
+    ))
+}
+
+fn decompress_single_layer<'a>(
+    data: &'a [u8],
+    src_l2: Option<&L2Addr>,
+    dst_l2: Option<&L2Addr>,
+    contexts: &AddressContexts,
+) -> Result<(Ipv6Header, std::borrow::Cow<'a, [u8]>, bool), CodecError> {
     let Some(&[byte0, byte1]) = data.get(0..2) else {
         return Err(CodecError::Truncated);
     };
@@ -1251,14 +1558,12 @@ pub fn decompress<'a>(
         Some(field) => field,
         None => NextHeaderField::read(d.nh, data, &mut idx)?,
     };
+    let is_nested = matches!(next_header_field.tail, NextHeaderTail::NestedIpv6);
     debug_assert!(
         idx <= data.len(),
         "parsed index must stay within the input slice"
     );
 
-    // `next_header` filled in provisionally — `finish` below returns the
-    // real value (17 for the `Udp` case), and doesn't otherwise read
-    // this field, so the placeholder never leaks into the result.
     let mut header = Ipv6Header {
         traffic_class,
         flow_label,
@@ -1269,7 +1574,7 @@ pub fn decompress<'a>(
     };
     let (next_header, rest) = next_header_field.finish(data, idx, &header)?;
     header.next_header = next_header;
-    Ok((header, rest))
+    Ok((header, rest, is_nested))
 }
 
 /// The IPHC base's two dispatch bytes (RFC 6282 §3.1), decoded into their
@@ -2409,5 +2714,156 @@ mod tests {
             rest.as_ref(),
             &[59, 0x00, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44, 0xAA]
         );
+    }
+
+    #[test]
+    fn compress_with_options_elides_udp_checksum_and_decompress_recomputes_it() {
+        let l2 = L2Addr::Short([0x12, 0x34]);
+        let hdr = Ipv6Header {
+            traffic_class: 0,
+            flow_label: 0,
+            next_header: 17,
+            hop_limit: 64,
+            src: link_local_from_l2(&l2),
+            dst: link_local_from_l2(&l2),
+        };
+        let app = b"elide";
+        let udp_len = (8 + app.len()) as u16;
+        let expected_cksum = udp_checksum(&hdr, 0xF0B1, 0xF0B2, app);
+        let mut udp = Vec::new();
+        udp.extend_from_slice(&0xF0B1u16.to_be_bytes());
+        udp.extend_from_slice(&0xF0B2u16.to_be_bytes());
+        udp.extend_from_slice(&udp_len.to_be_bytes());
+        udp.extend_from_slice(&expected_cksum.to_be_bytes());
+        udp.extend_from_slice(app);
+
+        let compressed = compress_with_options(
+            &hdr,
+            &udp,
+            Some(&l2),
+            Some(&l2),
+            &no_contexts(),
+            CompressOptions {
+                elide_udp_checksum: true,
+            },
+        );
+        let with_cksum = compress(&hdr, &udp, Some(&l2), Some(&l2), &no_contexts());
+        assert_eq!(compressed.len() + 2, with_cksum.len());
+
+        let (dec_hdr, dec_payload) =
+            decompress(&compressed, Some(&l2), Some(&l2), &no_contexts()).unwrap();
+        assert_eq!(dec_hdr, hdr);
+        assert_eq!(dec_payload.as_ref(), udp.as_slice());
+    }
+
+    #[test]
+    fn compress_chains_multiple_extension_headers_and_udp() {
+        let l2 = L2Addr::Short([0xAA, 0xBB]);
+        let hdr = Ipv6Header {
+            traffic_class: 0,
+            flow_label: 0,
+            next_header: PROTO_HOP_BY_HOP,
+            hop_limit: 64,
+            src: link_local_from_l2(&l2),
+            dst: link_local_from_l2(&l2),
+        };
+        // Hop-by-Hop (next=60, len=0 -> 8B) + DestOpts (next=17, len=0 -> 8B) + UDP
+        let mut payload = vec![
+            PROTO_DESTINATION_OPTIONS,
+            0,
+            0x01,
+            0x04,
+            0,
+            0,
+            0,
+            0,
+            17,
+            0,
+            0x01,
+            0x04,
+            0,
+            0,
+            0,
+            0,
+        ];
+        payload.extend_from_slice(&0xF0B1u16.to_be_bytes());
+        payload.extend_from_slice(&0xF0B2u16.to_be_bytes());
+        payload.extend_from_slice(&10u16.to_be_bytes());
+        payload.extend_from_slice(&0x1234u16.to_be_bytes());
+        payload.extend_from_slice(b"ok");
+
+        let wire = compress(&hdr, &payload, Some(&l2), Some(&l2), &no_contexts());
+        // Both extension headers and UDP are compressed (shorter than raw payload + 2 IPHC bytes).
+        assert!(wire.len() < payload.len());
+        let (dec_hdr, dec_payload) =
+            decompress(&wire, Some(&l2), Some(&l2), &no_contexts()).unwrap();
+        assert_eq!(dec_hdr, hdr);
+        assert_eq!(dec_payload.as_ref(), payload.as_slice());
+    }
+
+    #[test]
+    fn long_extension_header_chains_round_trip() {
+        let udp = [0xF0, 0xB1, 0xF0, 0xB2, 0, 10, 0x12, 0x34, b'o', b'k'];
+        for count in 1..=MAX_NHC_EXT_HEADERS + 2 {
+            let mut hdr = sample_header(0, 0, 64);
+            hdr.next_header = PROTO_DESTINATION_OPTIONS;
+            let mut payload = Vec::new();
+            for n in 1..=count {
+                let next = if n == count {
+                    17
+                } else {
+                    PROTO_DESTINATION_OPTIONS
+                };
+                payload.extend(plain_ext_header(next, &[0x01, 0x04, 0, 0, 0, 0]));
+            }
+            payload.extend_from_slice(&udp);
+
+            let wire = compress(&hdr, &payload, None, None, &no_contexts());
+            let (dec_hdr, dec_payload) = decompress(&wire, None, None, &no_contexts())
+                .unwrap_or_else(|err| unreachable!("{count} headers: {err}"));
+            assert_eq!(dec_hdr, hdr, "{count} headers");
+            assert_eq!(dec_payload.as_ref(), payload.as_slice(), "{count} headers");
+        }
+    }
+
+    #[test]
+    fn eid7_nested_ipv6_round_trips_and_enforces_depth_bound() {
+        let l2 = L2Addr::Short([0x01, 0x02]);
+        let inner_hdr = Ipv6Header {
+            traffic_class: 0,
+            flow_label: 0,
+            next_header: 59,
+            hop_limit: 64,
+            src: link_local_from_l2(&l2),
+            dst: link_local_from_l2(&l2),
+        };
+        let inner_body = b"tunneled";
+        let mut inner_pkt = serialize_ipv6_header(&inner_hdr, inner_body.len())
+            .unwrap()
+            .to_vec();
+        inner_pkt.extend_from_slice(inner_body);
+
+        let outer_hdr = Ipv6Header {
+            traffic_class: 0,
+            flow_label: 0,
+            next_header: PROTO_IPV6,
+            hop_limit: 64,
+            src: link_local_from_l2(&l2),
+            dst: link_local_from_l2(&l2),
+        };
+        let wire = compress(&outer_hdr, &inner_pkt, Some(&l2), Some(&l2), &no_contexts());
+        assert!(wire.len() < 40 + inner_pkt.len());
+        let (dec_hdr, dec_payload) =
+            decompress(&wire, Some(&l2), Some(&l2), &no_contexts()).unwrap();
+        assert_eq!(dec_hdr, outer_hdr);
+        assert_eq!(dec_payload.as_ref(), inner_pkt.as_slice());
+
+        // Construct a chain exceeding MAX_IPV6_NESTING and verify clean rejection.
+        let mut deep = vec![0x7Eu8, 0x33, 0xEE];
+        for _ in 0..=MAX_IPV6_NESTING {
+            deep.extend_from_slice(&[0x7Eu8, 0x33, 0xEE]);
+        }
+        deep.extend_from_slice(&[0x7Au8, 0x33, 59]);
+        assert!(decompress(&deep, Some(&l2), Some(&l2), &no_contexts()).is_err());
     }
 }

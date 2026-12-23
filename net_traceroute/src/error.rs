@@ -6,12 +6,12 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum TracerouteError {
-    /// Opening the raw ICMP socket failed — almost always a permissions
-    /// problem: a raw socket needs root (Unix) or an elevated/Administrator
-    /// process (Windows).
+    /// Opening a socket failed — raw ICMP/ICMPv6 (and raw TCP on Unix)
+    /// sockets require root/`CAP_NET_RAW` on Unix or an
+    /// elevated/Administrator process on Windows.
     #[error(
-        "opening a raw ICMP socket failed (needs root/CAP_NET_RAW on Unix, \
-         an elevated process on Windows): {0}"
+        "opening a traceroute socket failed (raw ICMP/ICMPv6 sockets need \
+         root/CAP_NET_RAW on Unix, an elevated process on Windows): {0}"
     )]
     SocketSetup(std::io::Error),
 

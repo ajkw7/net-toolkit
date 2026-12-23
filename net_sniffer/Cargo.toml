@@ -24,14 +24,26 @@ workspace = true
 # requires the Npcap runtime actually installed, with "WinPcap
 # API-compatible Mode" enabled during setup — see the README.
 npcap = ["dep:pnet"]
+# Builds the `net_sniffer` program. Off by default so that users of the
+# library don't build what only the program needs.
+cli = ["dep:env_logger"]
+
+[[bin]]
+name = "net_sniffer"
+required-features = ["cli"]
+
+[[test]]
+name = "cli"
+required-features = ["cli"]
 
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
 etherparse = { workspace = true }
-dns-parser = { workspace = true }
+net_dns = { workspace = true }
 colored = { workspace = true }
 ctrlc = { workspace = true }
+env_logger = { workspace = true, optional = true }
 log = { workspace = true }
 # QUIC Initial-packet decryption (RFC 9001 §5): keys are derived from
 # public material (the client's Destination Connection ID), not a real

@@ -1,13 +1,12 @@
-//! Typed shapes for the line-delimited JSON protocol spoken with
-//! `rns_bridge/bridge.py` over stdin/stdout. Kept as plain serde
-//! structs/enums so `bridge_client.rs` never hand-parses JSON.
+//! Commands and events exchanged with [`crate::node::RnsNode`]. The serde
+//! shapes are those of the line-delimited JSON protocol the node's
+//! predecessor, a Python helper process, spoke over stdin/stdout.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// A request sent to the bridge. `cmd` selects the handler; `params`
-/// carries its arguments as a flat JSON object (matches `bridge.py`'s
-/// `**params` dispatch).
+/// carries its arguments as a flat JSON object.
 #[derive(Debug, Serialize)]
 pub struct Request {
     /// Correlates this request to its `Inbound::Response`.
@@ -28,8 +27,8 @@ pub enum Inbound {
     Response {
         /// The `Request.id` this replies to.
         // `None` when the bridge couldn't parse the request enough to read
-        // an id (bridge.py's `_respond` is called with `req_id=None`) —
-        // either way there's no pending request to correlate it to.
+        // an id, so
+        // there's no pending request to correlate it to.
         id: Option<u64>,
         /// Whether the command succeeded.
         ok: bool,
@@ -45,7 +44,7 @@ pub enum Inbound {
 }
 
 /// An unprompted message from the bridge: announces and link/resource
-/// lifecycle. Mirrors `bridge.py`'s `_event` calls.
+/// lifecycle.
 #[derive(Debug, Deserialize, Clone)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
@@ -86,16 +85,16 @@ pub enum Event {
         /// The link this resource is being offered over.
         link_id: String,
         /// The sender's filename (basename only), as declared in its
-        /// `file_offer` request — see `rns_bridge/bridge.py`'s
-        /// `_on_file_offer` and `chunked_transfer.py`'s module doc for
-        /// why the name is known at this point, unlike a bare RNS
-        /// `ResourceAdvertisement` (size and hashes only). `Option` as a
-        /// hedge against a peer bridge that omits it rather than a case
-        /// this bridge's own `_on_file_offer` ever produces — it never
-        /// emits this event at all for a `file_offer` missing one.
+        /// `file_offer` request, unlike a bare RNS `ResourceAdvertisement`
+        /// (size and hashes only). Always `Some` from this crate's node,
+        /// which rejects a `file_offer` without a name.
         file_name: Option<String>,
         /// Transfer size in bytes.
         size: u64,
+        /// Verified sender identity hash (32 lowercase hex digits), if the
+        /// sender proved its identity on the link via `LINKIDENTIFY`.
+        #[serde(default)]
+        sender_identity: Option<String>,
     },
     /// Periodic progress update for an in-flight send or receive.
     #[serde(rename = "resource.progress")]
@@ -104,9 +103,8 @@ pub enum Event {
         resource_id: String,
         /// Fraction complete; not clamped by the bridge to `0.0..=1.0` (see `ProgressBar::update`).
         progress: f64,
-        /// Which chunk (`rns_bridge/chunked_transfer.py`) is in flight,
-        /// 0-based. `None` from a bridge too old to send it — treat as
-        /// file-level progress only, not an error.
+        /// Which chunk ([`crate::chunked_transfer`]) is in flight, 0-based.
+        /// `None` means file-level progress only, not an error.
         #[serde(default)]
         chunk_index: Option<u64>,
         /// How many chunks this transfer was split into. `None` under
@@ -175,7 +173,7 @@ impl TransferProgress {
     }
 }
 
-/// `Request.cmd` values understood by `bridge.py`'s dispatch table.
+/// `Request.cmd` values understood by [`crate::node::RnsNode::handle_command`].
 pub mod cmd {
     /// Opens a Link to a peer's destination hash.
     pub const LINK_OPEN: &str = "link.open";

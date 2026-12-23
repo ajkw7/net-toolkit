@@ -1,4 +1,4 @@
-# net_wireless Fuzz Targets
+# net_wireless fuzz targets
 
 [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) harness for untrusted wire-byte parsers (also covered by `proptest` in `../tests/property_parsing.rs`):
 

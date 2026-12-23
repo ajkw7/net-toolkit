@@ -20,17 +20,22 @@ cargo clippy --workspace --all-targets -- -D warnings
 echo "==> cargo test --workspace"
 cargo test --workspace
 
+# Loads net_ssh_guard's XDP program into the running kernel, so it needs
+# root. Only the test program runs under sudo, not cargo.
+if [ "$(uname -s)" = Linux ]; then
+    echo "==> net_ssh_guard XDP tests in the kernel (as root)"
+    as_root=(sudo)
+    [ "$(id -u)" -eq 0 ] && as_root=(env)
+    cargo --config "target.'cfg(target_os = \"linux\")'.runner = '${as_root[*]}'" \
+        test -p net_ssh_guard --test xdp_kernel -- --ignored
+else
+    echo "==> SKIPPED: net_ssh_guard XDP tests need Linux"
+fi
+
 # Not covered by build/clippy/test/fmt: a rustdoc intra-doc link
 # (`` [`item`] ``) pointing at something private/renamed/removed only
 # surfaces here.
 echo "==> cargo doc --workspace --no-deps"
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-
-if command -v python3 &>/dev/null; then
-    echo "==> pytest rns_bridge/tests"
-    python3 -m pytest rns_bridge/tests -q
-else
-    echo "==> skipping rns_bridge tests: python3 not found on PATH" >&2
-fi
 
 echo "==> all checks passed"

@@ -1,4 +1,4 @@
-# net_traceroute Fuzz Targets
+# net_traceroute fuzz targets
 
 [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) harness for `packet::parse_reply` (exposed under `cfg(fuzzing)`), parsing raw IPv4 ICMP replies (Time Exceeded, Echo Reply, Destination Unreachable) and embedded probe payloads.
 

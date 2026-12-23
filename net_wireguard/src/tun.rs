@@ -7,10 +7,11 @@
 //! provisioning note.
 
 use crate::error::WireGuardError;
-use std::net::Ipv4Addr;
+use ipnetwork::IpNetwork;
+use std::net::{IpAddr, Ipv4Addr};
 use tun_rs::{DeviceBuilder, InterruptEvent, SyncDevice};
 
-/// A real TUN network interface, ready to carry IPv4 traffic.
+/// A real TUN network interface, ready to carry IPv4 and IPv6 traffic.
 ///
 /// Reads/writes go through `tun-rs`'s `interruptible` feature
 /// (`recv_intr`/`send_intr`) rather than the plain blocking
@@ -33,24 +34,50 @@ impl Tun {
     /// Returns [`WireGuardError::TunSetup`] if creating or configuring
     /// the interface fails — almost always a permissions problem (needs
     /// root/Administrator) or, on Windows, a missing `wintun.dll`.
+    #[allow(dead_code)]
     pub fn create(
         name: &str,
         address: Ipv4Addr,
         prefix_len: u8,
         mtu: u16,
     ) -> Result<Self, WireGuardError> {
-        let device = DeviceBuilder::new()
-            .name(name)
-            .ipv4(address, prefix_len, None)
-            .mtu(mtu)
+        let net = IpNetwork::V4(
+            ipnetwork::Ipv4Network::new(address, prefix_len)
+                .map_err(|e| WireGuardError::TunSetup(e.to_string()))?,
+        );
+        Self::create_with_addresses(name, &[net], mtu)
+    }
+
+    /// Creates and brings up a TUN interface configured with one or more
+    /// IPv4 and/or IPv6 CIDR addresses.
+    ///
+    /// # Errors
+    /// Returns [`WireGuardError::TunSetup`] if creating or configuring the
+    /// interface fails.
+    pub fn create_with_addresses(
+        name: &str,
+        addresses: &[IpNetwork],
+        mtu: u16,
+    ) -> Result<Self, WireGuardError> {
+        if addresses.is_empty() {
+            return Err(WireGuardError::TunSetup(
+                "at least one TUN address is required".to_string(),
+            ));
+        }
+        let mut builder = DeviceBuilder::new().name(name).mtu(mtu);
+        for net in addresses {
+            match net.ip() {
+                IpAddr::V4(v4) => {
+                    builder = builder.ipv4(v4, net.prefix(), None);
+                }
+                IpAddr::V6(v6) => {
+                    builder = builder.ipv6(v6, net.prefix());
+                }
+            }
+        }
+        let device = builder
             .build_sync()
             .map_err(|e| WireGuardError::TunSetup(e.to_string()))?;
-        // Required on Unix for `recv_intr`/`send_intr` to honor an
-        // interrupt reliably (tun-rs's own docs: without it, the
-        // poll()-then-read()/write() retry those methods do internally
-        // isn't guaranteed to notice the interrupt promptly). Windows'
-        // interrupt mechanism doesn't use this — `set_nonblocking`
-        // isn't even defined on that platform's `SyncDevice`.
         #[cfg(unix)]
         device
             .set_nonblocking(true)

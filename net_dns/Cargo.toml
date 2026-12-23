@@ -1,0 +1,14 @@
+[package]
+name = "net_dns"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "A small DNS (RFC 1035) and mDNS message parser that tolerates record types it doesn't know."
+readme = "README.md"
+keywords = ["dns", "mdns", "parser", "network", "protocol"]
+categories = ["network-programming", "parser-implementations"]
+
+[lints]
+workspace = true

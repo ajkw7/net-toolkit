@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "net_dns",
     "net_mdns",
     "net_rf_mapper",
     "net_resolver",
@@ -8,11 +9,12 @@ members = [
     "net_scanner",
     "net_sniffer",
     "net_ssh_guard",
-    "net_ssh_guard/bpf-sys",
+    "net_ssh_guard/ebpf-common",
     "net_traceroute",
     "net_wireguard",
     "net_wireless",
 ]
+exclude = ["net_ssh_guard/ebpf"]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,7 +23,7 @@ license = "Apache-2.0"
 repository = "https://github.com/ajkw7/net_toolkit"
 # Floor is the toolchain this workspace is actually built and tested
 # with (`rustc --version`), not a bisected minimum — lower may work.
-rust-version = "1.97"
+rust-version = "1.98"
 
 [workspace.dependencies]
 anyhow = "1"
@@ -30,7 +32,7 @@ colored = "3.1"
 ctrlc = "3.5"
 etherparse = "0.21"
 pnet = "0.35"
-dns-parser = "0.8"
+net_dns = { path = "net_dns", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2.0.20"
@@ -39,7 +41,7 @@ env_logger = "0.11"
 regex = "1"
 notify = "8.2"
 toml = "1.1"
-maxminddb = "0.30"
+maxminddb = "0.34"
 ipnetwork = "0.21"
 wgpu = "30"
 # Default features minus `wayland-csd-adwaita`, plus
@@ -59,8 +61,6 @@ winit = { version = "0.30", default-features = false, features = [
     "wayland-csd-adwaita-notitle",
 ] }
 bytemuck = { version = "1.25", features = ["derive"] }
-libbpf-rs = "0.27.0"
-libbpf-cargo = "0.27.0"
 # No default features: a virtual manifest like this one can't carry
 # per-target `[dependencies]` tables (only real package manifests can),
 # so each consuming crate declares exactly the nix features it needs —

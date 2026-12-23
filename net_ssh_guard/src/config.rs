@@ -22,7 +22,7 @@ pub struct SshConfig {
 
 /// Optional in-kernel (XDP/eBPF) SYN-flood auto-ban, alongside the
 /// nftables blocking driven by log parsing. `syn_threshold: 0` (the
-/// default) leaves it disabled — matching `ssh_monitor.bpf.c`'s own
+/// default) leaves it disabled — matching the eBPF program's own
 /// "threshold == 0 means disabled" convention — so an existing config
 /// file that doesn't mention `[xdp]` at all keeps today's behavior
 /// exactly.
@@ -95,7 +95,8 @@ pub struct Config {
     #[serde(default = "default_ipv4_mask")]
     pub ipv4_mask: u8,
 
-    /// Prefix length an IPv6 ban covers (default `/128`).
+    /// Prefix length IPv6 attempts are counted and banned by (default `/64`,
+    /// or `subnet_mask_v6` if that is longer).
     #[serde(default = "default_ipv6_mask")]
     pub ipv6_mask: u8,
 
@@ -148,27 +149,17 @@ pub struct Config {
     pub xdp: XdpConfig,
 }
 
-/// Mirrors `MAX_MONITORED_PORTS` in `bpf.rs`/`ssh_monitor.bpf.c`; kept
-/// separate because this file must build even where `bpf.rs`'s Linux-only
-/// module (which owns the real constant) isn't compiled.
-const MAX_XDP_PORTS: usize = 16;
-
-// Enforces the doc comment above at compile time, on Linux (the only
-// platform where `bpf::MAX_MONITORED_PORTS` exists): editing one constant
-// without the other now fails the build instead of letting `xdp.ports`
-// validate against a limit `encode_guard_config` won't actually honor.
-#[cfg(target_os = "linux")]
-const _: () = assert!(
-    MAX_XDP_PORTS == crate::bpf::MAX_MONITORED_PORTS,
-    "MAX_XDP_PORTS (config.rs) must match MAX_MONITORED_PORTS (bpf.rs)"
-);
+/// Shared with the Aya eBPF program via `net_ssh_guard_ebpf_common`.
+const MAX_XDP_PORTS: usize = net_ssh_guard_ebpf_common::MAX_MONITORED_PORTS;
 
 fn default_ipv4_mask() -> u8 {
     32
 }
 
 fn default_ipv6_mask() -> u8 {
-    128
+    // One host usually has a whole /64 (RFC 4291 §2.5.1), and can use a new
+    // address for every attempt.
+    64
 }
 
 fn default_subnet_mask() -> u8 {
@@ -231,7 +222,7 @@ impl Default for Config {
 /// single host (`/32` or `/128`). IPv4-mapped IPv6 addresses/prefixes
 /// (`::ffff:a.b.c.d`, prefix >= 96) are canonicalized to IPv4 so they match
 /// `parser::parse`'s canonicalized `FailedLogin::ip`.
-fn parse_allowlist_entry(entry: &str) -> Result<IpNetwork> {
+pub(crate) fn parse_allowlist_entry(entry: &str) -> Result<IpNetwork> {
     let net = entry
         .trim()
         .parse::<IpNetwork>()
@@ -293,6 +284,13 @@ impl Config {
 
         let mut config: Self =
             toml::from_str(&data).with_context(|| format!("parsing config file {path}"))?;
+
+        // A config written for the old /128 default must keep loading.
+        let explicit =
+            toml::from_str::<toml::Table>(&data).is_ok_and(|table| table.contains_key("ipv6_mask"));
+        if !explicit {
+            config.ipv6_mask = config.ipv6_mask.max(config.subnet_mask_v6);
+        }
 
         config.merge_nested();
         config.validate()?;

@@ -1,4 +1,4 @@
-# net_resolver Fuzz Targets
+# net_resolver fuzz targets
 
 [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) harness for `http` and `message` parsers (exposed under `cfg(fuzzing)`):
 

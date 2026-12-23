@@ -7,6 +7,10 @@ window_seconds = 60
 # block only the attacking host
 ipv4_mask = 32
 
+# Count and block IPv6 by /64: one host usually has a whole /64 to choose
+# addresses from. 128 blocks single addresses only.
+ipv6_mask = 64
+
 # disabled by default
 subnet_threshold = 0
 

@@ -1,22 +1,12 @@
-use std::sync::Arc;
-
 use etherparse::{EtherType, Ethernet2HeaderSlice, SingleVlanHeaderSlice};
 
-use crate::{
-    arp, cli::Args, flow::FlowTable, ipv4, ipv6, quic::QuicConnectionTracker, stats::Stats,
-};
+use crate::{arp, cli::Args, context::SniffContext, ipv4, ipv6};
 
 /// Max VLAN tags to unwrap (single 0x8100 or QinQ double-tagged) —
 /// bounded so attacker-controlled bytes can't spin this loop forever.
 const MAX_VLAN_TAGS: u8 = 2;
 
-pub fn handle_frame(
-    frame: &[u8],
-    args: &Args,
-    stats: &Arc<Stats>,
-    flows: &Arc<FlowTable>,
-    quic_tracker: &QuicConnectionTracker,
-) {
+pub fn handle_frame(frame: &[u8], args: &Args, ctx: &SniffContext) {
     let eth = match Ethernet2HeaderSlice::from_slice(frame) {
         Ok(h) => h,
         Err(_) => return,
@@ -30,7 +20,7 @@ pub fn handle_frame(
 
     // Counted here (not in handle_ipv4/handle_ipv6) so non-IP traffic
     // still contributes to the byte total.
-    stats.bytes(frame.len() as u64);
+    ctx.stats.bytes(frame.len() as u64);
 
     let mut ether_type = eth.ether_type();
     let mut payload = frame
@@ -60,15 +50,15 @@ pub fn handle_frame(
 
     match ether_type {
         EtherType::IPV4 => {
-            ipv4::handle_ipv4(payload, args, stats, flows, quic_tracker);
+            ipv4::handle_ipv4(payload, args, ctx);
         }
 
         EtherType::ARP => {
-            arp::handle_arp(payload, args, stats);
+            arp::handle_arp(payload, args, &ctx.stats);
         }
 
         EtherType::IPV6 => {
-            ipv6::handle_ipv6(payload, args, stats, flows, quic_tracker);
+            ipv6::handle_ipv6(payload, args, ctx);
         }
 
         _ => {
@@ -138,56 +128,32 @@ mod tests {
 
     #[test]
     fn plain_ipv4_frame_reaches_ipv4_dispatch() {
-        let stats = Arc::new(Stats::new());
-        let flows = Arc::new(FlowTable::new());
-        let quic_tracker = QuicConnectionTracker::new();
+        let ctx = SniffContext::new();
         let args = test_args();
 
-        handle_frame(
-            &plain_ipv4_udp_frame(),
-            &args,
-            &stats,
-            &flows,
-            &quic_tracker,
-        );
+        handle_frame(&plain_ipv4_udp_frame(), &args, &ctx);
 
-        assert_eq!(stats.ipv4_count(), 1);
+        assert_eq!(ctx.stats.ipv4_count(), 1);
     }
 
     #[test]
     fn single_vlan_tagged_ipv4_frame_still_reaches_ipv4_dispatch() {
-        let stats = Arc::new(Stats::new());
-        let flows = Arc::new(FlowTable::new());
-        let quic_tracker = QuicConnectionTracker::new();
+        let ctx = SniffContext::new();
         let args = test_args();
 
-        handle_frame(
-            &single_vlan_ipv4_udp_frame(),
-            &args,
-            &stats,
-            &flows,
-            &quic_tracker,
-        );
+        handle_frame(&single_vlan_ipv4_udp_frame(), &args, &ctx);
 
-        assert_eq!(stats.ipv4_count(), 1);
+        assert_eq!(ctx.stats.ipv4_count(), 1);
     }
 
     #[test]
     fn double_vlan_tagged_ipv4_frame_still_reaches_ipv4_dispatch() {
-        let stats = Arc::new(Stats::new());
-        let flows = Arc::new(FlowTable::new());
-        let quic_tracker = QuicConnectionTracker::new();
+        let ctx = SniffContext::new();
         let args = test_args();
 
-        handle_frame(
-            &double_vlan_ipv4_udp_frame(),
-            &args,
-            &stats,
-            &flows,
-            &quic_tracker,
-        );
+        handle_frame(&double_vlan_ipv4_udp_frame(), &args, &ctx);
 
-        assert_eq!(stats.ipv4_count(), 1);
+        assert_eq!(ctx.stats.ipv4_count(), 1);
     }
 
     #[test]
@@ -195,13 +161,11 @@ mod tests {
         let mut frame = single_vlan_ipv4_udp_frame();
         frame.truncate(14 + 2); // 14-byte Ethernet2 header + partial VLAN tag
 
-        let stats = Arc::new(Stats::new());
-        let flows = Arc::new(FlowTable::new());
-        let quic_tracker = QuicConnectionTracker::new();
+        let ctx = SniffContext::new();
         let args = test_args();
 
-        handle_frame(&frame, &args, &stats, &flows, &quic_tracker);
+        handle_frame(&frame, &args, &ctx);
 
-        assert_eq!(stats.ipv4_count(), 0);
+        assert_eq!(ctx.stats.ipv4_count(), 0);
     }
 }
