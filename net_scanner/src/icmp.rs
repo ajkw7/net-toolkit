@@ -285,14 +285,25 @@ fn next_recv_slice(deadline: Option<Instant>) -> Option<Duration> {
     }
 }
 
+/// `EHOSTDOWN`, for which `ErrorKind` has no name. macOS returns it for a while
+/// after an address on the local network didn't answer ARP.
+const HOST_DOWN: i32 = if cfg!(windows) {
+    10064
+} else if cfg!(any(target_os = "linux", target_os = "android")) {
+    112
+} else {
+    64 // macOS and the BSDs
+};
+
 fn is_unreachable_send_err(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        ErrorKind::PermissionDenied
-            | ErrorKind::NetworkUnreachable
-            | ErrorKind::HostUnreachable
-            | ErrorKind::AddrNotAvailable
-    )
+    e.raw_os_error() == Some(HOST_DOWN)
+        || matches!(
+            e.kind(),
+            ErrorKind::PermissionDenied
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::HostUnreachable
+                | ErrorKind::AddrNotAvailable
+        )
 }
 
 fn is_benign_recv_err(e: &std::io::Error) -> bool {
@@ -515,6 +526,13 @@ pub fn fuzz_parse_reply_v6(raw: &[u8], expected_id: u16) -> Option<u16> {
 mod tests {
     use super::*;
     use etherparse::IpNumber;
+
+    #[test]
+    fn a_host_that_is_down_does_not_end_the_scan() {
+        let host_down = std::io::Error::from_raw_os_error(HOST_DOWN);
+        assert!(is_unreachable_send_err(&host_down), "{host_down}");
+        assert!(!is_unreachable_send_err(&ErrorKind::BrokenPipe.into()));
+    }
 
     fn wrap_in_ipv4(source: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
         let payload_len = u16::try_from(payload.len()).unwrap();

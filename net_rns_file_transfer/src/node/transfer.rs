@@ -426,14 +426,19 @@ impl Core {
     ) -> Option<Vec<u64>> {
         let dir = &self.config.receive_dir;
         chunked_transfer::touch_partial(dir, &offer.file_id);
-        let mut have = chunked_transfer::existing_chunks(dir, &offer.file_id, offer.chunk_count);
+        let resumable = || {
+            chunked_transfer::resumable_chunks(
+                dir,
+                &offer.file_id,
+                offer.chunk_count,
+                offer.file_size,
+            )
+        };
+        let mut have = resumable();
         if have.len() as u64 == offer.chunk_count {
             match self.finalize_offered(link, &resource_id, &offer) {
                 OfferedOutcome::Settled => return Some(have),
-                OfferedOutcome::Unusable => {
-                    have =
-                        chunked_transfer::existing_chunks(dir, &offer.file_id, offer.chunk_count);
-                }
+                OfferedOutcome::Unusable => have = resumable(),
                 OfferedOutcome::Failed => {
                     self.emit_failed(resource_id);
                     return None;
@@ -555,9 +560,15 @@ impl Core {
                 || index >= expecting.chunk_count
                 || expecting.received.contains(&index)
                 || len > self.config.chunk_size
-                || expecting.bytes_received.saturating_add(len) > expecting.file_size
             {
                 log::warn!("received a chunk that does not belong to the offered file");
+                return None;
+            }
+            if expecting.bytes_received.saturating_add(len) > expecting.file_size {
+                // The chunks staged earlier can be of another size without it
+                // showing in the offer. Kept, they would fail every new attempt.
+                log::warn!("received a chunk that does not fit the ones already here");
+                chunked_transfer::discard_staging(&self.config.receive_dir, &expecting.file_id);
                 return None;
             }
             expecting.file_id.clone()

@@ -10,7 +10,7 @@
 //!   tiebreaking (Authority Section rdata compared against a competing
 //!   prober's, deferring a second and re-probing on a loss) — but a
 //!   conflict against an *already established* responder (a real,
-//!   non-probe response) still fails [`Responder::new`] outright (see
+//!   non-probe response with other records than ours) still fails [`Responder::new`] outright (see
 //!   [`MdnsError::NameConflict`]): the RFC says a probing host "MUST
 //!   defer to the existing host" unconditionally there, so no tiebreak
 //!   applies.
@@ -498,7 +498,7 @@ fn probe_for_conflicts(
                     continue;
                 }
 
-                if let Some(conflict) = find_conflicting_name(&packet, names) {
+                if let Some(conflict) = find_conflicting_name(records, &packet, names)? {
                     return Err(MdnsError::NameConflict(conflict));
                 }
             }
@@ -507,22 +507,44 @@ fn probe_for_conflicts(
     }
 }
 
-/// The first name among `names` that `packet` (a response) has a non-goodbye
-/// record for, if any — evidence that some other host already answers for it.
-fn find_conflicting_name(packet: &Packet, names: &[String]) -> Option<String> {
-    packet
-        .answers
-        .iter()
-        .chain(&packet.nameservers)
-        .chain(&packet.additional)
-        .filter(|record| record.ttl > 0)
-        .find_map(|record| {
-            let record_name = record.name.to_string();
-            names
-                .iter()
-                .find(|&n| names_equal(n, &record_name))
-                .cloned()
-        })
+/// The first name among `names` that some other host already answers for, going
+/// by `packet` (a response): it has a non-goodbye record for the name that isn't
+/// one of ours. Identical records are no conflict, whoever sends them (RFC 6762
+/// §9), and neither is the NSEC record that may come with them.
+fn find_conflicting_name(
+    records: &[ServiceRecord],
+    packet: &Packet,
+    names: &[String],
+) -> Result<Option<String>, MdnsError> {
+    for name in names {
+        let ours = record::proposed_records_for(records, name)?;
+        let mut identical = false;
+        let mut nsec = false;
+        for theirs in packet
+            .answers
+            .iter()
+            .chain(&packet.nameservers)
+            .chain(&packet.additional)
+            .filter(|rr| rr.ttl > 0 && names_equal(name, &rr.name.to_string()))
+        {
+            if matches!(theirs.data, RData::Nsec { .. }) {
+                nsec = true;
+            } else if record::proposed_record_from_rdata(theirs).is_some_and(|theirs| {
+                ours.iter().any(|ours| {
+                    (ours.rrclass, ours.rrtype, &ours.rdata)
+                        == (theirs.rrclass, theirs.rrtype, &theirs.rdata)
+                })
+            }) {
+                identical = true;
+            } else {
+                return Ok(Some(name.clone()));
+            }
+        }
+        if nsec && !identical {
+            return Ok(Some(name.clone()));
+        }
+    }
+    Ok(None)
 }
 
 /// RFC 6762 §8.2: checks `packet` (an incoming *query*, another host's
@@ -813,10 +835,67 @@ mod tests {
         let packet = Packet::parse(&response).unwrap();
 
         let names = vec!["My Printer._ipp._tcp.local".to_string()];
+        let ours = [record_with_port("My Printer", "myhost.local", 632)];
         assert_eq!(
-            find_conflicting_name(&packet, &names),
+            find_conflicting_name(&ours, &packet, &names).unwrap(),
             Some("My Printer._ipp._tcp.local".to_string())
         );
+    }
+
+    #[test]
+    fn find_conflicting_name_accepts_identical_records_of_another_responder() {
+        let ours = record_with("My Printer", "myhost.local");
+        let names = claimed_names(std::slice::from_ref(&ours));
+        let conflict = |theirs: &ServiceRecord| {
+            let response = record::build_response(theirs, OTHER_TTL_SECS).unwrap();
+            let packet = Packet::parse(&response).unwrap();
+            find_conflicting_name(std::slice::from_ref(&ours), &packet, &names).unwrap()
+        };
+        assert_eq!(conflict(&ours), None);
+
+        // The host's own responder, which knows nothing of our service.
+        let mut theirs = record_with("Other Service", "MyHost.local");
+        assert_eq!(conflict(&theirs), None);
+        theirs.addresses_v4.push(V4::new(192, 168, 1, 43));
+        assert_eq!(conflict(&theirs), Some("myhost.local".to_string()));
+        theirs.addresses_v4 = vec![V4::new(192, 168, 1, 43)];
+        assert_eq!(conflict(&theirs), Some("myhost.local".to_string()));
+    }
+
+    #[test]
+    fn find_conflicting_name_accepts_an_nsec_record_only_with_identical_records() {
+        let ours = [record_with("My Printer", "myhost.local")];
+        let names = ["myhost.local".to_string()];
+        for (host, expected) in [
+            ("myhost.local", None),
+            ("otherhost.local", Some("myhost.local".to_string())),
+        ] {
+            let theirs = record_with("Other Service", host);
+            let mut response = record::build_response(&theirs, OTHER_TTL_SECS).unwrap();
+            // "myhost.local" has nothing but an A record.
+            record::write_name(&mut response, "myhost.local").unwrap();
+            response.extend_from_slice(&47u16.to_be_bytes());
+            response.extend_from_slice(&0x8001u16.to_be_bytes());
+            response.extend_from_slice(&120u32.to_be_bytes());
+            let mut rdata = Vec::new();
+            record::write_name(&mut rdata, "myhost.local").unwrap();
+            rdata.extend_from_slice(&[0, 1, 0x40]);
+            response.extend_from_slice(&u16::try_from(rdata.len()).unwrap().to_be_bytes());
+            response.extend_from_slice(&rdata);
+            // One more record in the last section.
+            *response.get_mut(11).unwrap() += 1;
+            let packet = Packet::parse(&response).unwrap();
+            assert!(
+                packet
+                    .additional
+                    .iter()
+                    .any(|rr| matches!(rr.data, RData::Nsec { .. }))
+            );
+            assert_eq!(
+                find_conflicting_name(&ours, &packet, &names).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -826,7 +905,10 @@ mod tests {
         let packet = Packet::parse(&response).unwrap();
 
         let names = vec!["My Printer._ipp._tcp.local".to_string()];
-        assert_eq!(find_conflicting_name(&packet, &names), None);
+        assert_eq!(
+            find_conflicting_name(&[record], &packet, &names).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -852,7 +934,7 @@ mod tests {
         let packet = Packet::parse(&goodbye).unwrap();
 
         let names = vec!["My Printer._ipp._tcp.local".to_string()];
-        assert_eq!(find_conflicting_name(&packet, &names), None);
+        assert_eq!(find_conflicting_name(&[], &packet, &names).unwrap(), None);
     }
 
     #[test]

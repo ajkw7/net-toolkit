@@ -78,7 +78,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: bpf-linker@0.13.0
-      - run: cargo check --workspace --all-targets
+      # Named here because rust-toolchain.toml would otherwise replace the MSRV toolchain.
+      - run: cargo +${{ steps.msrv.outputs.version }} check --workspace --all-targets
 
   deny:
     runs-on: ubuntu-latest

@@ -121,6 +121,34 @@ fn memory_interface_multi_chunk_verified_sender_transfer() {
     );
 }
 
+/// Sends files of which the receiver has chunks of another size than the
+/// sender's 2048 bytes.
+fn resend_with_another_chunk_size(
+    session: &mut Session,
+    link_id: &str,
+    source_dir: &Path,
+    received: &Path,
+) {
+    // 2400 also splits the file into 3 chunks, so the difference only shows once
+    // a new chunk arrives.
+    for (name, staged_size, attempts) in [("larger.bin", 4096, 1), ("similar.bin", 2400, 2)] {
+        let file = source_dir.join(name);
+        let data: Vec<u8> = (0..5000).map(|i| ((i + staged_size) % 241) as u8).collect();
+        std::fs::write(&file, &data).unwrap();
+        let file_id = chunked_transfer::file_id_for(&file).unwrap();
+        for i in 0..5000 / staged_size {
+            let chunk = chunked_transfer::chunk_bytes(&file, i, staged_size).unwrap();
+            chunked_transfer::write_chunk(received, &file_id, i, &chunk).unwrap();
+        }
+        for attempt in 1..=attempts {
+            session.start_next_file(link_id, &file).unwrap();
+            session.run(true, Arc::new(AtomicBool::new(true))).unwrap();
+            assert_eq!(session.sender_succeeded(), attempt == attempts, "{name}");
+        }
+        assert_eq!(std::fs::read(received.join(name)).unwrap(), data);
+    }
+}
+
 #[test]
 fn tcp_loopback_transfer_zero_byte_and_resume_and_reject_and_oversized() {
     let server = TcpServerInterface::bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -207,7 +235,11 @@ fn tcp_loopback_transfer_zero_byte_and_resume_and_reject_and_oversized() {
         resume_data
     );
 
-    // 3. Rejected transfer
+    // 3. Chunks staged with another chunk size
+    let received = dir_b.path().join("received");
+    resend_with_another_chunk_size(&mut session_a, &link_id, dir_a.path(), &received);
+
+    // 4. Rejected transfer
     *allow_name.lock().unwrap() = "reject".to_string();
     let reject_file = dir_a.path().join("reject_me.bin");
     std::fs::write(&reject_file, b"nope").unwrap();
@@ -218,7 +250,7 @@ fn tcp_loopback_transfer_zero_byte_and_resume_and_reject_and_oversized() {
     assert!(!session_a.sender_succeeded(), "rejected transfer must fail");
     assert!(!dir_b.path().join("received").join("reject_me.bin").exists());
 
-    // 4. Oversized file rejection (receiver max_resource_size is 16 KiB)
+    // 5. Oversized file rejection (receiver max_resource_size is 16 KiB)
     let big_file = dir_a.path().join("too_big.bin");
     std::fs::write(&big_file, vec![0xABu8; 20 * 1024]).unwrap();
     session_a.start_next_file(&link_id, &big_file).unwrap();

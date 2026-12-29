@@ -55,6 +55,10 @@ pub const REJECT_AFTER_TIME: Duration = Duration::from_secs(180);
 pub const REKEY_ATTEMPT_TIME: Duration = Duration::from_secs(90);
 /// Minimum spacing between handshake-initiation retransmissions.
 pub const REKEY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound of the random delay added to a handshake timer, so that two peers
+/// don't keep initiating at the same time (whitepaper §6.1; the value is the
+/// Linux implementation's).
+pub const REKEY_TIMEOUT_JITTER_MAX: Duration = Duration::from_millis(333);
 /// Send a keepalive if nothing else was sent this long after last
 /// receiving authenticated data.
 pub const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);

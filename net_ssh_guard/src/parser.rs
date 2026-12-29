@@ -2,8 +2,8 @@ use regex::Regex;
 use std::net::IpAddr;
 use std::sync::OnceLock;
 
-static LOGIN_RE: OnceLock<Result<Regex, regex::Error>> = OnceLock::new();
-static LOGIN_COLON_RE: OnceLock<Result<Regex, regex::Error>> = OnceLock::new();
+static FAILED_RE: OnceLock<Result<Regex, regex::Error>> = OnceLock::new();
+static SOURCE_RE: OnceLock<Result<Regex, regex::Error>> = OnceLock::new();
 static ACCEPTED_RE: OnceLock<Result<Regex, regex::Error>> = OnceLock::new();
 static SSHD_PREFIX_RE: OnceLock<Result<Regex, regex::Error>> = OnceLock::new();
 
@@ -42,7 +42,7 @@ fn sshd_prefix_regex() -> Option<&'static Regex> {
 }
 
 /// Strips a leading syslog/journald prefix up to the first `sshd` tag so
-/// `LOGIN_RE` can anchor at `^Failed ` without letting an attacker-controlled
+/// `FAILED_RE` can anchor at `^Failed ` without letting an attacker-controlled
 /// username containing `sshd: Failed ...` spoof the prefix.
 fn strip_sshd_prefix(line: &str) -> &str {
     if line.starts_with("Failed ") {
@@ -57,7 +57,7 @@ fn strip_sshd_prefix(line: &str) -> &str {
     }
 }
 
-fn login_regex() -> Option<&'static Regex> {
+fn failed_regex() -> Option<&'static Regex> {
     // sshd logs a failure line for *every* auth method it rejects, not
     // just "password": OpenSSH's auth_log() (auth.c) emits "Failed
     // <method> for ... from <ip> port <n> ssh2" where <method> is
@@ -70,33 +70,26 @@ fn login_regex() -> Option<&'static Regex> {
     // the "keyboard-interactive/pam" slash form) while keeping the same
     // anchor. Reference: fail2ban's sshd filter (`filter.d/sshd.conf`)
     // uses the equivalent `Failed \S+ for .* from <HOST>` for the same
-    // reason.
-    //
-    // The username (logged verbatim for "invalid user" attempts) is
-    // attacker-controlled and can itself contain " from <ip>" — e.g.
-    // "x from 1.2.3.4" would hijack a lazy match and misattribute the
-    // attempt to a forged IP. Both anchoring at `^Failed ` (after
-    // stripping the syslog header up to the first `sshd:` tag) and using
-    // greedy `.*` up to sshd's fixed `port <n> ssh2(?::|\s|$)` suffix
-    // ensure an attacker cannot inject a forged "Failed ... ssh2" inside
-    // an `Invalid user` or `Connection closed` line.
-    match LOGIN_RE.get_or_init(|| {
-        Regex::new(r"^Failed (\S+) for .* from ([0-9a-fA-F:.]+) port (\d+) ssh2(?::|\s|$)")
-    }) {
-        Ok(regex) => {
-            // Guards the anti-spoofing invariants above: the pattern must
-            // stay anchored at both the `^Failed ` start and the fixed
-            // `port \d+ ssh2` suffix, or a future edit could reopen the
-            // username-spoofing hole.
-            debug_assert!(
-                regex.as_str().starts_with(r"^Failed ")
-                    && regex.as_str().contains(r"port (\d+) ssh2"),
-                "login regex must stay anchored at ^Failed and on the literal port/ssh2 suffix"
-            );
-            Some(regex)
-        }
+    // reason. Anchoring at `^Failed ` (after stripping the syslog header up
+    // to the first `sshd:` tag) keeps an attacker from injecting a forged
+    // "Failed ... ssh2" inside an `Invalid user` or `Connection closed` line.
+    match FAILED_RE.get_or_init(|| Regex::new(r"^Failed (\S+) for (invalid user )?")) {
+        Ok(regex) => Some(regex),
         Err(err) => {
             eprintln!("failed to compile SSH login regex: {err}");
+            None
+        }
+    }
+}
+
+/// Matches what sshd writes after the user name. Nothing but `: ` and the key
+/// details can follow its `ssh2`.
+fn source_regex() -> Option<&'static Regex> {
+    match SOURCE_RE.get_or_init(|| Regex::new(r" from ([0-9a-fA-F:.]+) port (\d+) ssh2(?::|\s*$)"))
+    {
+        Ok(regex) => Some(regex),
+        Err(err) => {
+            eprintln!("failed to compile SSH source address regex: {err}");
             None
         }
     }
@@ -147,18 +140,24 @@ fn parse_accepted(payload: &str) -> Option<IpAddr> {
     Some(ip.to_canonical())
 }
 
+/// The line is `Failed <method> for [invalid user ]<user> from <ip> port <n>
+/// ssh2[: <key details>]`, and a client can write a second source address into
+/// either variable part: the name of a user that doesn't exist, or the ID of a
+/// certificate it made itself. sshd cuts a name at `:`, so the first match of
+/// `SOURCE_RE` is the real one. That is only relied on for accounts that exist,
+/// whose names the client can't choose; any other line with two addresses is
+/// not attributed to anyone, rather than risk banning a bystander.
 fn parse_failed(payload: &str, count: usize) -> Option<FailedLogin> {
-    // Prefer a match ending with `ssh2:` (before key/cert metadata) so trailing
-    // certificate IDs after `ssh2:` cannot spoof `from <ip> port <n> ssh2`.
-    let colon_re = LOGIN_COLON_RE
-        .get_or_init(|| Regex::new(r"^Failed (\S+) for .* from ([0-9a-fA-F:.]+) port (\d+) ssh2:"))
-        .as_ref()
-        .ok();
-    let caps = colon_re
-        .and_then(|re| re.captures(payload))
-        .or_else(|| login_regex()?.captures(payload))?;
+    let failed = failed_regex()?.captures(payload)?;
+    // An empty name leaves two spaces, the second of which begins the match.
+    let user_onwards = payload.get(failed.get(0)?.end()..)?;
+    let mut sources = source_regex()?.captures_iter(user_onwards);
+    let source = sources.next()?;
+    if failed.get(2).is_some() && sources.next().is_some() {
+        return None;
+    }
 
-    let ip: IpAddr = caps.get(2)?.as_str().parse().ok()?;
+    let ip: IpAddr = source.get(1)?.as_str().parse().ok()?;
     // `::ffff:a.b.c.d` is the same host as `a.b.c.d`: without this it
     // would slip past an IPv4 allowlist entry and be banned in the wrong
     // address family (an IPv6 set element doesn't match IPv4 traffic).
@@ -166,8 +165,8 @@ fn parse_failed(payload: &str, count: usize) -> Option<FailedLogin> {
 
     Some(FailedLogin {
         ip,
-        port: caps.get(3)?.as_str().parse().ok()?,
-        publickey: caps.get(1)?.as_str() == "publickey",
+        port: source.get(2)?.as_str().parse().ok()?,
+        publickey: failed.get(1)?.as_str() == "publickey",
         count,
     })
 }
@@ -334,5 +333,60 @@ mod tests {
         )
         .unwrap();
         assert_eq!(spoofed_cert.ip, "203.0.113.5".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn key_details_cannot_forge_the_source_ip() {
+        for (line, ip) in [
+            (
+                "Failed publickey for root from 198.51.100.66 port 5555 ssh2: ED25519-CERT ID x from 203.0.113.7 port 22 ssh2: y (serial 0) CA ED25519 SHA256:abc",
+                "198.51.100.66",
+            ),
+            (
+                "Failed publickey for root from 198.51.100.66 port 5555 ssh2: ED25519-CERT ID x from 203.0.113.7 port 22 ssh2",
+                "198.51.100.66",
+            ),
+            (
+                "Failed publickey for root from 2001:db8::66 port 5555 ssh2: ED25519-CERT ID x from 2001:db8::7 port 22 ssh2: y (serial 0) CA ED25519 SHA256:abc",
+                "2001:db8::66",
+            ),
+            (
+                "Failed publickey for EXAMPLE\\jane doe from 198.51.100.66 port 5555 ssh2: ED25519-CERT ID x from 203.0.113.7 port 22 ssh2: y (serial 0) CA ED25519 SHA256:abc",
+                "198.51.100.66",
+            ),
+        ] {
+            let login = parse(line).unwrap();
+            assert_eq!(login.ip, ip.parse::<IpAddr>().unwrap(), "{line}");
+            assert_eq!((login.port, login.publickey), (5555, true), "{line}");
+        }
+    }
+
+    #[test]
+    fn an_ambiguous_source_of_an_invalid_user_is_not_attributed() {
+        for line in [
+            "Failed password for invalid user x from 203.0.113.7 port 1 ssh2: y from 198.51.100.66 port 5555 ssh2",
+            "Failed password for invalid user x from 2001:db8::7 port 1 ssh2: y from 2001:db8::66 port 5555 ssh2",
+            "Failed publickey for invalid user x from 198.51.100.66 port 5555 ssh2: ED25519-CERT ID x from 203.0.113.7 port 22 ssh2: y (serial 0) CA ED25519 SHA256:abc",
+        ] {
+            assert!(parse(line).is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn names_that_only_resemble_a_source_do_not_hide_an_invalid_user() {
+        for line in [
+            "Failed password for invalid user x from 203.0.113.7 from 198.51.100.66 port 5555 ssh2",
+            "Failed password for invalid user x from 203.0.113.7 port 1 ssh2 from 198.51.100.66 port 5555 ssh2",
+            "Failed password for invalid user  from 198.51.100.66 port 5555 ssh2",
+            "Failed publickey for invalid user x from 198.51.100.66 port 5555 ssh2: RSA SHA256:abc",
+        ] {
+            let login = parse(line).unwrap();
+            assert_eq!(
+                login.ip,
+                "198.51.100.66".parse::<IpAddr>().unwrap(),
+                "{line}"
+            );
+            assert_eq!(login.port, 5555, "{line}");
+        }
     }
 }

@@ -942,6 +942,7 @@ impl<'a, T: Read + Write> RfcommSession<'a, T> {
         for _ in 0..MAX_FRAME_ROUNDS {
             let frame = self.recv_frame_answering_mcc()?;
             if frame.dlci != 0 || frame.frame_type != FRAME_UIH {
+                self.handle_other_dlc_frame(frame)?;
                 continue;
             }
             let Some((got_type, cr, payload)) = decode_mcc(&frame.info) else {
@@ -996,6 +997,17 @@ impl<'a, T: Read + Write> RfcommSession<'a, T> {
         Ok(peer_pn)
     }
 
+    /// Registers a data channel whose SABM was just answered, so that nothing
+    /// the peer sends on it is lost, and exchanges MSC on it.
+    fn finish_open(&mut self, dlci: u8, state: DlcState) -> Result<(), SerialDriverError> {
+        self.dlcs.insert(dlci, state);
+        let exchanged = self.exchange_msc(dlci);
+        if exchanged.is_err() {
+            self.dlcs.remove(&dlci);
+        }
+        exchanged
+    }
+
     /// Sends our own MSC command and answers the peer's, in whichever
     /// order they arrive — the same bounded dual-wait shape as
     /// [`crate::l2cap::L2capChannel`]'s Configuration exchange.
@@ -1010,6 +1022,12 @@ impl<'a, T: Read + Write> RfcommSession<'a, T> {
             }
             let frame = self.recv_frame_answering_mcc()?;
             if frame.dlci != 0 || frame.frame_type != FRAME_UIH {
+                self.handle_other_dlc_frame(frame)?;
+                if !self.dlcs.contains_key(&dlci) {
+                    return Err(SerialDriverError::CommandFailed(format!(
+                        "peer closed DLCI {dlci} while it was being opened"
+                    )));
+                }
                 continue;
             }
             let Some((cmd_type, cr, payload)) = decode_mcc(&frame.info) else {
@@ -1080,9 +1098,8 @@ impl<'a, T: Read + Write> RfcommSession<'a, T> {
         )?;
         self.await_u_frame_session(dlci, FRAME_UA)?;
 
-        self.exchange_msc(dlci)?;
         let max_mtu = DEFAULT_FRAME_MTU.min(self.channel.peer_mtu().saturating_sub(6).max(1));
-        self.dlcs.insert(
+        self.finish_open(
             dlci,
             DlcState {
                 cfc_enabled,
@@ -1091,7 +1108,7 @@ impl<'a, T: Read + Write> RfcommSession<'a, T> {
                 mtu: peer_pn.mtu.min(max_mtu),
                 inbox: std::collections::VecDeque::new(),
             },
-        );
+        )?;
         Ok(())
     }
 
@@ -1151,8 +1168,7 @@ impl<'a, T: Read + Write> RfcommSession<'a, T> {
             &encode_u_frame(dlci, addr_cr(self.initiator, FRAME_UA), FRAME_UA, true),
         )?;
 
-        self.exchange_msc(dlci)?;
-        self.dlcs.insert(
+        self.finish_open(
             dlci,
             DlcState {
                 cfc_enabled,
@@ -1161,7 +1177,7 @@ impl<'a, T: Read + Write> RfcommSession<'a, T> {
                 mtu: response.mtu,
                 inbox: std::collections::VecDeque::new(),
             },
-        );
+        )?;
         Ok(dlci >> 1)
     }
 
@@ -1805,6 +1821,54 @@ mod tests {
         session.close_channel(SERVER_CHANNEL).unwrap();
         assert!(!session.is_channel_open(SERVER_CHANNEL));
         session.close().unwrap();
+    }
+
+    #[test]
+    fn data_on_an_open_channel_survives_opening_another() {
+        // Where the peer's frame arrives among its answers for the second channel.
+        for position in 0..4 {
+            let mut inbound = l2cap_handshake_bytes();
+            inbound.extend(data_frame(&peer_u_frame(false, 0, FRAME_UA)));
+            for channel in [1u8, 2] {
+                let dlci = channel << 1;
+                let pn = PnParams {
+                    dlci,
+                    flow_ctrl: 0,
+                    priority: 0,
+                    ack_timer: 0,
+                    mtu: DEFAULT_FRAME_MTU,
+                    max_retrans: 0,
+                    credits: 0,
+                };
+                let msc = encode_msc(dlci, DEFAULT_V24_SIGNALS);
+                let mut frames = vec![
+                    peer_mcc_frame(false, false, MCC_PN, &encode_pn(pn)),
+                    peer_u_frame(false, dlci, FRAME_UA),
+                    peer_mcc_frame(false, false, MCC_MSC, &[]),
+                    peer_mcc_frame(false, true, MCC_MSC, &msc),
+                ];
+                if channel == 2 {
+                    frames.insert(position, peer_data_frame(false, 2, b"early"));
+                    // Data on the new channel, sent as soon as it exists.
+                    frames.insert(4, peer_data_frame(false, dlci, b"first"));
+                }
+                for frame in frames {
+                    inbound.extend(data_frame(&frame));
+                }
+            }
+            inbound.extend(data_frame(&peer_data_frame(false, 2, b"later")));
+
+            let mut transport = MockTransport::new(&inbound);
+            let mut hci = HciController::new(&mut transport);
+            let mut mux = l2cap::L2capMux::new(&mut hci, ACL_HANDLE);
+            let channel = mux.connect_channel(l2cap::PSM_RFCOMM).unwrap();
+            let mut session = RfcommSession::open(mux, channel, true).unwrap();
+            session.open_channel(1).unwrap();
+            session.open_channel(2).unwrap();
+            assert_eq!(session.recv(1).unwrap(), b"early", "position {position}");
+            assert_eq!(session.recv(2).unwrap(), b"first", "position {position}");
+            assert_eq!(session.recv(1).unwrap(), b"later", "position {position}");
+        }
     }
 
     const L2CAP_CODE_CONNECTION_REQUEST: u8 = 0x02;

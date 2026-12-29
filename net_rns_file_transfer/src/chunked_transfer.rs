@@ -205,6 +205,68 @@ pub fn existing_chunks(out_dir: &Path, file_id: &str, chunk_count: u64) -> Vec<u
     out
 }
 
+/// Lists the staged chunks that a transfer of `file_size` bytes in `chunk_count`
+/// chunks can keep. The sender may have used another chunk size when they were
+/// staged; they are deleted if their lengths show that.
+pub(crate) fn resumable_chunks(
+    out_dir: &Path,
+    file_id: &str,
+    chunk_count: u64,
+    file_size: u64,
+) -> Vec<u64> {
+    let have = existing_chunks(out_dir, file_id, chunk_count);
+    let lengths = have.iter().map(|&i| {
+        let path = chunk_path(out_dir, file_id, i).ok()?;
+        Some((i, fs::metadata(path).ok()?.len()))
+    });
+    let fits = lengths
+        .collect::<Option<Vec<_>>>()
+        .is_some_and(|lengths| lengths_fit(&lengths, chunk_count, file_size));
+    if fits {
+        return have;
+    }
+    discard_staging(out_dir, file_id);
+    Vec::new()
+}
+
+/// Returns `true` iff some chunk size splits `file_size` bytes into `chunk_count`
+/// chunks with these `(index, length)` pairs among them.
+fn lengths_fit(lengths: &[(u64, u64)], chunk_count: u64, file_size: u64) -> bool {
+    let Some(&(index, len)) = lengths.first() else {
+        return true;
+    };
+    let before_last = chunk_count.saturating_sub(1);
+    // The first chunk listed gives away the chunk size.
+    let chunk_size = if index < before_last || before_last == 0 {
+        len
+    } else {
+        file_size.saturating_sub(len) / before_last
+    };
+    let Some(last_len) = before_last
+        .checked_mul(chunk_size)
+        .and_then(|start| file_size.checked_sub(start))
+    else {
+        return false;
+    };
+    // Only an empty file has an empty chunk.
+    last_len <= chunk_size
+        && (last_len > 0 || file_size == 0)
+        && lengths.iter().all(|&(i, len)| {
+            len == if i == before_last {
+                last_len
+            } else {
+                chunk_size
+            }
+        })
+}
+
+/// Deletes everything staged for `file_id`.
+pub(crate) fn discard_staging(out_dir: &Path, file_id: &str) {
+    if let Ok(dir) = staging_dir(out_dir, file_id) {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
 /// Atomically writes one chunk to staging via a temp file + rename.
 pub fn write_chunk(
     out_dir: &Path,
@@ -662,6 +724,45 @@ mod tests {
             assert!(!is_safe_file_id(bad), "{bad:?}");
         }
         assert!(is_safe_file_id(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn only_chunks_of_a_matching_size_are_resumable() {
+        let dir = tempfile::tempdir().unwrap();
+        // 5000 bytes in 3 chunks: any chunk size from 1667 to 2499.
+        for (staged, resumable) in [
+            (&[][..], true),
+            (&[(0, 2048)][..], true),
+            (&[(0, 2048), (1, 2048), (2, 904)][..], true),
+            (&[(2, 904)][..], true),
+            (&[(1, 1667), (2, 1666)][..], true),
+            (&[(0, 4096)][..], false),
+            (&[(0, 1024), (1, 1024)][..], false),
+            (&[(0, 2500)][..], false),
+            (&[(0, 2048), (1, 2100)][..], false),
+            (&[(0, 2048), (2, 900)][..], false),
+            (&[(2, 905)][..], false),
+            (&[(2, 0)][..], false),
+        ] {
+            for &(i, len) in staged {
+                write_chunk(dir.path(), "fid", i, &vec![0; len]).unwrap();
+            }
+            let expected: Vec<u64> = if resumable {
+                staged.iter().map(|&(i, _)| i).collect()
+            } else {
+                Vec::new()
+            };
+            let got = resumable_chunks(dir.path(), "fid", 3, 5000);
+            assert_eq!(got, expected, "{staged:?}");
+            assert_eq!(existing_chunks(dir.path(), "fid", 3), expected);
+            discard_staging(dir.path(), "fid");
+        }
+
+        write_chunk(dir.path(), "one", 0, b"abc").unwrap();
+        assert_eq!(resumable_chunks(dir.path(), "one", 1, 3), [0]);
+        assert!(resumable_chunks(dir.path(), "one", 1, 4).is_empty());
+        write_chunk(dir.path(), "empty", 0, b"").unwrap();
+        assert_eq!(resumable_chunks(dir.path(), "empty", 1, 0), [0]);
     }
 
     #[test]
